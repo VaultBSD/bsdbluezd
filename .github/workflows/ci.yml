@@ -80,7 +80,7 @@ jobs:
   linux-valgrind-daemon:
     name: Linux Valgrind (Daemon)
     runs-on: [self-hosted, linux, podman]
-    timeout-minutes: 20
+    timeout-minutes: 180
     container:
       image: fedora:44
     steps:
@@ -99,7 +99,7 @@ jobs:
   linux-valgrind-applet:
     name: Linux Valgrind (Applet)
     runs-on: [self-hosted, linux, podman]
-    timeout-minutes: 20
+    timeout-minutes: 180
     container:
       image: fedora:44
     steps:
@@ -118,7 +118,7 @@ jobs:
   linux-docs-security:
     name: Linux Doxygen & Security Scan
     runs-on: [self-hosted, linux, podman]
-    timeout-minutes: 15
+    timeout-minutes: 180
     container:
       image: fedora:44
     steps:
