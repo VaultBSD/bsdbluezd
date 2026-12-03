@@ -252,7 +252,7 @@ jobs:
           sync: rsync
           copyback: true
           cache-after-prepare: true
-          cache-after-prepare-key-suffix: bsdbluezd-${{ matrix.slug }}-v1
+          cache-after-prepare-key-suffix: bsdbluezd-${{ matrix.slug }}-v2
           prepare: |
             set -eu
             export ASSUME_ALWAYS_YES=yes
@@ -314,7 +314,7 @@ jobs:
               pkg-static clean -a -y
             else
               pkg update -q
-              pkg install -y pkg git-lite meson ninja pkgconf dbus bash perl5 p5-libwww
+              pkg install -y pkg git-lite meson ninja pkgconf dbus qt6-base desktop-file-utils python3 bash perl5 p5-libwww
               dbus-uuidgen --ensure
               if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
                 rm -rf /usr/ports
@@ -371,7 +371,7 @@ jobs:
 
             if [ "$TARGET_ABI" = "FreeBSD:16:amd64" ]; then
               pkg update -f
-              pkg install -y git-lite meson ninja pkgconf dbus bash perl5 p5-libwww
+              pkg install -y git-lite meson ninja pkgconf dbus qt6-base desktop-file-utils python3 bash perl5 p5-libwww
               dbus-uuidgen --ensure
               if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
                 rm -rf /usr/ports
@@ -385,13 +385,16 @@ jobs:
             git config --global --add safe.directory "$REPO_DIR"
             git config --global --add safe.directory /usr/ports
 
-            CXX=c++ meson setup build-rel
+            CXX=c++ meson setup build-rel -Dapplet=true
             ninja -C build-rel
-            meson test -C build-rel --print-errorlogs
+            QT_QPA_PLATFORM=offscreen meson test -C build-rel --print-errorlogs
 
-            rm -rf /usr/ports/comms/bsdbluezd
-            mkdir -p /usr/ports/comms/bsdbluezd /usr/ports/distfiles /usr/ports/packages
+            rm -rf /usr/ports/comms/bsdbluezd /usr/ports/comms/bsdbluez-applet "$REPO_DIR/release-artifacts"
+            mkdir -p /usr/ports/comms/bsdbluezd /usr/ports/comms/bsdbluez-applet \
+              /usr/ports/distfiles /usr/ports/packages \
+              "$REPO_DIR/release-artifacts/bsdbluezd" "$REPO_DIR/release-artifacts/bsdbluez-applet"
             cp -R ports/comms/bsdbluezd/* /usr/ports/comms/bsdbluezd/
+            cp -R ports/comms/bsdbluez-applet/* /usr/ports/comms/bsdbluez-applet/
             cp .release-distfiles/*.tar.gz /usr/ports/distfiles/
 
             cd /usr/ports/comms/bsdbluezd
@@ -403,16 +406,29 @@ jobs:
             test -n "$PKG_FILE" && test -f "$PKG_FILE"
             tar -xOf "$PKG_FILE" +COMPACT_MANIFEST | grep -Eq "\"abi\"[[:space:]]*:[[:space:]]*\"${TARGET_ABI}\""
             pkg add -f "$PKG_FILE"
-            pkg check -d bsdbluezd
-            /usr/local/sbin/bsdbluezd --version
-            pkg delete -y bsdbluezd
 
-            rm -rf "$REPO_DIR/release-artifacts"
-            mkdir -p "$REPO_DIR/release-artifacts"
+            cd /usr/ports/comms/bsdbluez-applet
+            sed -i "" "s/^DISTVERSION=.*/DISTVERSION=	${VERSION}/" Makefile
+            make makesum
+            make DEVELOPER=yes BATCH=yes clean stage check-plist stage-qa package
+
+            APPLET_PKG=$(make -V WRKDIR_PKGFILE)
+            test -n "$APPLET_PKG" && test -f "$APPLET_PKG"
+            tar -xOf "$APPLET_PKG" +COMPACT_MANIFEST | grep -Eq "\"abi\"[[:space:]]*:[[:space:]]*\"${TARGET_ABI}\""
+            pkg add -f "$APPLET_PKG"
+
+            pkg check -d bsdbluezd bsdbluez-applet
+            /usr/local/sbin/bsdbluezd --version
+            QT_QPA_PLATFORM=offscreen /usr/local/bin/bsdbluez-applet --version
+            pkg delete -y bsdbluez-applet bsdbluezd
+
             cp "$PKG_FILE" "$REPO_DIR/release-artifacts/bsdbluezd-${VERSION}--${MATRIX_SLUG}.pkg"
-            cp Makefile distinfo "$REPO_DIR/release-artifacts/"
-            make clean
-            ls -la "$REPO_DIR/release-artifacts/"
+            cp "$APPLET_PKG" "$REPO_DIR/release-artifacts/bsdbluez-applet-${VERSION}--${MATRIX_SLUG}.pkg"
+            cp /usr/ports/comms/bsdbluezd/Makefile /usr/ports/comms/bsdbluezd/distinfo "$REPO_DIR/release-artifacts/bsdbluezd/"
+            cp /usr/ports/comms/bsdbluez-applet/Makefile /usr/ports/comms/bsdbluez-applet/distinfo "$REPO_DIR/release-artifacts/bsdbluez-applet/"
+            make -C /usr/ports/comms/bsdbluez-applet clean
+            make -C /usr/ports/comms/bsdbluezd clean
+            ls -laR "$REPO_DIR/release-artifacts/"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -438,18 +454,21 @@ jobs:
         with:
           path: dl
 
-      - name: Update port Makefile and distinfo on main
+      - name: Update port Makefiles and distinfo on main
         env:
           RELEASE_TAG: ${{ needs.semantic-version.outputs.tag }}
         run: |
           set -euo pipefail
-          cp dl/release-pkg-releng-15.1/Makefile ports/comms/bsdbluezd/Makefile
-          cp dl/release-pkg-releng-15.1/distinfo ports/comms/bsdbluezd/distinfo
+          cp dl/release-pkg-releng-15.1/bsdbluezd/Makefile ports/comms/bsdbluezd/Makefile
+          cp dl/release-pkg-releng-15.1/bsdbluezd/distinfo ports/comms/bsdbluezd/distinfo
+          cp dl/release-pkg-releng-15.1/bsdbluez-applet/Makefile ports/comms/bsdbluez-applet/Makefile
+          cp dl/release-pkg-releng-15.1/bsdbluez-applet/distinfo ports/comms/bsdbluez-applet/distinfo
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet -- ports/comms/bsdbluezd; then
-            git add ports/comms/bsdbluezd/Makefile ports/comms/bsdbluezd/distinfo
-            git commit -m "chore(release): update port to ${RELEASE_TAG} [skip ci] [skip release]"
+          if ! git diff --quiet -- ports/comms/bsdbluezd ports/comms/bsdbluez-applet; then
+            git add ports/comms/bsdbluezd/Makefile ports/comms/bsdbluezd/distinfo \
+              ports/comms/bsdbluez-applet/Makefile ports/comms/bsdbluez-applet/distinfo
+            git commit -m "chore(release): update ports to ${RELEASE_TAG} [skip ci] [skip release]"
             git pull --rebase origin main
             git push origin main
           fi
@@ -469,10 +488,10 @@ jobs:
           cp dl/release-pkg-*/*.pkg release-upload/
 
           shopt -s nullglob
-          pkgs=(release-upload/bsdbluezd-*.pkg)
+          pkgs=(release-upload/bsdbluezd-*.pkg release-upload/bsdbluez-applet-*.pkg)
           shopt -u nullglob
-          if [ "${#pkgs[@]}" -ne 4 ]; then
-            echo "::error::Expected 4 built packages (one per target), found ${#pkgs[@]}: ${pkgs[*]:-none}" >&2
+          if [ "${#pkgs[@]}" -ne 8 ]; then
+            echo "::error::Expected 8 built packages (4 targets x 2 ports), found ${#pkgs[@]}: ${pkgs[*]:-none}" >&2
             exit 1
           fi
 

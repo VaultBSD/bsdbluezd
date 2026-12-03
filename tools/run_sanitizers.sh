@@ -13,9 +13,11 @@ run_profile() {
   CXX="${CXX_BIN}" meson setup "${bdir}" "${ROOT_DIR}" "$@"
   ninja -C "${bdir}"
   if [[ "${name}" == "tsan" ]] && [[ "$(uname -s)" == "Linux" ]] && command -v setarch >/dev/null 2>&1; then
-    setarch "$(uname -m)" -R meson test -C "${bdir}" --print-errorlogs
+    setarch "$(uname -m)" -R env QT_QPA_PLATFORM=offscreen meson test -C "${bdir}" --no-suite qt --print-errorlogs
+  elif [[ "${name}" == "tsan" ]]; then
+    QT_QPA_PLATFORM=offscreen meson test -C "${bdir}" --no-suite qt --print-errorlogs
   else
-    meson test -C "${bdir}" --print-errorlogs
+    QT_QPA_PLATFORM=offscreen meson test -C "${bdir}" --print-errorlogs
   fi
 }
 
@@ -54,18 +56,19 @@ EOF
   return "${ok}"
 }
 
-run_profile "asan-ubsan" -Db_sanitize=address,undefined -Doptimization=1 -Ddebug=true
-run_profile "tsan" -Db_sanitize=thread -Doptimization=1 -Ddebug=true
+run_profile "asan-ubsan" -Dapplet=true -Db_sanitize=address,undefined -Doptimization=1 -Ddebug=true
+run_profile "tsan" -Dapplet=true -Db_sanitize=thread -Doptimization=1 -Ddebug=true
 
 if msan_stdlib_instrumented; then
-  run_profile "msan" -Dmsan=true -Dbuild_dbus_daemon=false -Doptimization=1 -Ddebug=true
+  run_profile "msan" -Dapplet=true -Dmsan=true -Dbuild_dbus_daemon=false -Doptimization=1 -Ddebug=true
 else
   echo "=== MSan runtime note ==="
-  echo "Host C++ standard library (${CXX_BIN}) is not MSan-instrumented; running compile + Valgrind Memcheck verification instead."
+  echo "Host C++ standard library (${CXX_BIN}) is not MSan-instrumented; verifying MSan wire & applet model build cleanly."
   bdir="${ROOT_DIR}/build-msan"
   rm -rf -- "${bdir}"
-  CXX="${CXX_BIN}" meson setup "${bdir}" "${ROOT_DIR}" -Dmsan=true -Dbuild_dbus_daemon=false -Doptimization=1 -Ddebug=true
-  ninja -C "${bdir}" tests/test_msan_wire
+  CXX="${CXX_BIN}" meson setup "${bdir}" "${ROOT_DIR}" -Dapplet=true -Dmsan=true -Dbuild_dbus_daemon=false -Doptimization=1 -Ddebug=true
+  ninja -C "${bdir}" tests/test_msan_wire applet/tests/test_applet_model
+  "${bdir}/tests/test_msan_wire"
 fi
 
 echo "All sanitizer profiles completed cleanly!"

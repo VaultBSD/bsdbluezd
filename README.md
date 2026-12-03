@@ -1,8 +1,10 @@
-# bsdbluezd
+# bsdbluezd & bsdbluez-applet
 
-A modern C++23 FreeBSD Bluetooth daemon implementing the **`org.bluez` D-Bus API** directly on top of FreeBSD's Netgraph Bluetooth stack (`ng_btsocket`, `libbluetooth`, `libsdp`, `devd(8)`), designed for seamless desktop integration (including `VaultBSD/noctalia`) with Capsicum sandboxing.
+A modern C++23 FreeBSD Bluetooth daemon (**`bsdbluezd`**) implementing the **`org.bluez` D-Bus API** directly on top of FreeBSD's Netgraph Bluetooth stack (`ng_btsocket`, `libbluetooth`, `libsdp`, `devd(8)`), paired with a C++20-module Qt6 tray and manager applet (**`bsdbluez-applet`**) designed for seamless desktop integration (including `VaultBSD/noctalia` and KDE Plasma) with Capsicum sandboxing.
 
 ## Architecture
+
+### Daemon (`bsdbluezd`)
 
 `bsdbluezd` follows a strict layered, SOLID-aligned design separating pure wire/protocol logic from D-Bus IPC and FreeBSD platform syscalls:
 
@@ -29,62 +31,95 @@ A modern C++23 FreeBSD Bluetooth daemon implementing the **`org.bluez` D-Bus API
   - `org.bluez.ProfileManager1`
   - `org.freedesktop.DBus.Properties`, `Introspectable`, `Peer`, and standard `org.bluez.Error.*` replies
 
+### Qt6 Tray & GUI Applet (`bsdbluez-applet`)
+
+Built with `-Dapplet=true`, `bsdbluez-applet` is structured entirely with C++20 modules across three layers:
+
+- **`bsdbluez.applet.types` (`applet/src/types.cppm`)**
+  - Pure C++23 domain snapshots (`AdapterSnapshot`, `DeviceSnapshot`, `PairingPrompt`, `MenuNode`), CLI parser (`--bus system|session`, `--window`, `--tray-only`, `-V`/`--version`, `-h`/`--help`), strict D-Bus object path validation (`isValidObjectPath`), and UTF-8/C0/C1/bidi display text sanitizer (`sanitizeDisplayText`).
+- **`bsdbluez.applet.model` (`applet/src/model.cppm`)**
+  - Pure C++23 `AppletStateModel` managing adapter/device state, visual tray states (`Unavailable`, `Disabled`, `Ready`, `Discovering`, `Connected`), tooltip composition, and stable-ID `com.canonical.dbusmenu` trees.
+- **`bsdbluez.applet.qt` (`applet/src/qt_applet.cppm` + `applet/src/*.cpp`)**
+  - Uses `applet/src/dbus_metatypes.hpp` in the global module fragment (GMF) so Qt `Q_DECLARE_METATYPE(...)` specializations and `moc` codegen match identically across translation units before re-exporting type aliases from the module interface.
+  - **`org.kde.StatusNotifierItem` (`/StatusNotifierItem`)**: `SniService` registers with `org.kde.StatusNotifierWatcher` (re-registering on `NameOwnerChanged` / `serviceRegistered`), exposes 22px and 48px big-endian ARGB32 icon pixmaps, `ToolTip`, `Menu=/MenuBar`, and emits `NewIcon`/`NewStatus`/`NewTitle`/`NewToolTip` for Noctalia and KDE Plasma trays.
+  - **`com.canonical.dbusmenu` (`/MenuBar`)**: `DbusMenuService` serves `GetLayout`, `GetGroupProperties`, `GetProperty`, `Event`/`EventGroup`, `AboutToShow` (returning `false` with async refresh), and revision-gated `LayoutUpdated`.
+  - **`org.bluez.Agent1` (`/org/vaultbsd/bsdbluez/agent`)**: `BluezAgent` handles interactive PIN, passkey, display PIN/passkey, SSP confirmation, and service/pairing authorization prompts, rejecting pending calls cleanly on cancel or teardown.
+  - **QWidgets Fallback Window (`MainWindow`)**: displays adapter power/discoverable/scan controls, connected devices with `Battery1.Percentage`, available devices, connect/pair/disconnect/forget actions, and `PairingDialog` prompts.
+
 ## FreeBSD Security Model
 
 - **Default fail-closed authorization**: `--bus=system` defaults to `--auth=polkit` (falling back safely to `wheel`/`root` checks via `uid 0` + `libcasper` when queried; `--auth=none` is rejected on `--bus=system`).
 - **Capsicum capability mode**: drops ambient filesystem and namespace access after initialization (`cap_enter(2)`), keeping strictly right-limited directory/socket FDs and pre-initialized `libcasper` workers (`system.pwd`, `system.grp`) for UID/group checks.
 - **Hardened compilation**: `-Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion -Wformat=2 -fstack-protector-strong -Wl,-z,relro,-z,now`.
-- **Filesystem hygiene**: state root and device files enforce owner checks (`uid == 0 || uid == euid`), `0700`/`0600` permissions, `O_NOFOLLOW`, and atomic `renameat(2)`.
+- **Filesystem & input hygiene**: state root and device files enforce owner checks (`uid == 0 || uid == euid`), `0700`/`0600` permissions, `O_NOFOLLOW`, and atomic `renameat(2)`; remote Bluetooth strings and D-Bus object paths are strictly sanitized (`sanitizeDisplayText`, `isValidObjectPath`) and rendered with `Qt::PlainText`.
 
 ## Building & Running Tests
 
 ### Linux / Development Checks
 
 ```sh
-CXX=clang++ meson setup build
+# Build daemon + Qt6 applet and run all 14 tests
+CXX=clang++ meson setup build -Dapplet=true
 ninja -C build
-meson test -C build --print-errorlogs
+QT_QPA_PLATFORM=offscreen meson test -C build --print-errorlogs
 
 # Format, clang-tidy (WarningsAsErrors: '*'), and clangd checks
 ./tools/check_quality.sh build
 
-# LLVM source-based coverage (enforces >= 95% line coverage)
+# LLVM source-based coverage (enforces >= 95% daemon and >= 95.1% applet line coverage)
 CXX=clang++ ./tools/check_coverage.sh build-cov
+CXX=clang++ QT_QPA_PLATFORM=offscreen ./tools/check_applet_coverage.sh build-cov-applet
 
 # ASan+UBSan, TSan (with ASLR disabled via setarch -R), and MSan
 CXX=clang++ ./tools/run_sanitizers.sh
 
-# Valgrind Memcheck, Callgrind, and Massif profiling
+# Valgrind Memcheck, Callgrind, and Massif profiling (daemon & applet)
 CXX=clang++ ./tools/run_valgrind.sh build-vg
+CXX=clang++ ./tools/run_applet_valgrind.sh build-applet-vg
+
+# Security static analysis (clang-tidy CERT/analyzer, Clang --analyze, cppcheck)
+CXX=clang++ ./tools/check_security.sh build-sec
+
+# Clang LibFuzzer harnesses (fuzz_hci_eir, fuzz_hcsecd_config, fuzz_applet_parsers)
+CXX=clang++ FUZZ_SECONDS=15 ./tools/run_fuzzers.sh build-fuzz
+
+# Strict Doxygen API documentation build (WARN_AS_ERROR = YES)
+doxygen Doxyfile
 ```
 
 ### FreeBSD Native & Port Build
 
 ```sh
-CXX=c++ meson setup build-fbsd
+CXX=c++ meson setup build-fbsd -Dapplet=true
 ninja -C build-fbsd
-meson test -C build-fbsd --print-errorlogs
+QT_QPA_PLATFORM=offscreen meson test -C build-fbsd --print-errorlogs
 ```
 
-Enable via `rc.conf(5)` once installed from pkg / FreeBSD ports (`comms/bsdbluezd`):
+Enable the daemon via `rc.conf(5)` once installed from pkg / FreeBSD ports (`comms/bsdbluezd` and `comms/bsdbluez-applet`):
 
 ```sh
 sysrc bsdbluezd_enable=YES
 service bsdbluezd start
 ```
 
+`comms/bsdbluez-applet` depends on `comms/bsdbluezd` and installs `bin/bsdbluez-applet`, the desktop entry, XDG autostart entry, and `bsdbluez-applet(1)`.
+
 ## Verification Summary
 
 | Check | Result |
 | --- | --- |
-| Code Quality (`clang-format`, `clang-tidy`, `clangd`) | 0 errors, 0 warnings across all 27 C++23 files |
-| LLVM Source Coverage (`tools/check_coverage.sh`) | **95.48%** lines (`5635/5902`), **99.68%** functions, **94.40%** regions |
-| Sanitizers (ASan+UBSan, TSan, MSan) | All 10/10 Meson tests pass under ASan+UBSan and TSan (`0` leaks, `0` races); MSan wire build clean |
-| Valgrind Memcheck (Fedora 44 / Valgrind 3.27.1) | **0 errors, 0 definite/indirect leaks** across all 9 unit & integration test binaries |
-| Valgrind Callgrind / Massif (`bench_profile`, 50k iters) | `199,985,476 Ir` total; `77.74 KiB` (`79,608 B`) peak heap |
-| Release Benchmark (`-O2`, Clang `bench_profile`) | **7.52 ms** for 50,000 iterations (**150.4 ns/iter**) |
-| FreeBSD 15.1-RELEASE-p7 (`flowx13`, Clang 19.1.7) | 10/10 Meson tests passing (`dbus_integration` 0.19s); port `stage`/`check-plist`/`stage-qa`/`package`/`pkg check -d` clean (`443 KiB` pkg) |
-| Physical Hardware E2E (`ubt0hci` `B0:60:88:AE:1B:C1`) | Verified Capsicum `STAT=SC` + Casper `system.pwd`/`system.grp`, `/etc/bluetooth/hcsecd.conf` AirPods Pro 2 (`6C:12:70:1E:F8:90`) import, live `Discoverable` & `Powered` toggling in `hccontrol read_scan_enable`, `StartDiscovery`/`StopDiscovery`, and `AgentManager1` |
+| Code Quality (`tools/check_quality.sh`: `clang-format`, `clang-tidy`, `clangd`) | `0` errors, `0` warnings across all `44` C++23 / C++20 module files |
+| Security Static Scans (`tools/check_security.sh` on Fedora 44 / Clang 22.1.8) | `0` issues across `30` `src/` + `applet/src/` files (`clang-tidy` CERT/analyzer), Clang Static Analyzer `--analyze`, and `cppcheck` (`17` `src/` + `13` `applet/src/` files) |
+| Strict Doxygen (`doxygen Doxyfile` on Fedora 44) | Passed with `WARN_AS_ERROR = YES` (`0` warnings/errors) |
+| Daemon LLVM Coverage (`tools/check_coverage.sh`, Clang 23.1.5) | `10/10` tests pass; **95.31%** lines (`5634/5911`), **99.68%** functions (`309/310`), **94.26%** regions (`3812/4044`) |
+| Applet LLVM Coverage (`tools/check_applet_coverage.sh`, Clang 23.1.5) | `13/13` non-benchmark tests pass; **96.66%** lines (`2809/2906`), **92.22%** functions (`237/257`), **94.46%** regions (`1433/1517`), **83.49%** branches (`905/1084`) |
+| Sanitizers (`tools/run_sanitizers.sh`, Clang 23.1.5) | `14/14` Meson tests pass under ASan+UBSan (`0` leaks/errors); `11/11` non-Qt tests pass under TSan (`--no-suite qt` with `setarch -R`, `0` races); MSan builds `test_msan_wire` + `test_applet_model` cleanly and `test_msan_wire` passes |
+| LibFuzzer (`FUZZ_SECONDS=5 ./tools/run_fuzzers.sh`, ASan+UBSan) | **2,481,530** total runs across 3 harnesses (`fuzz_hci_eir` `1,978,488`, `fuzz_hcsecd_config` `433,233`, `fuzz_applet_parsers` `69,809`), `0` crashes, leaks, or UB |
+| Valgrind Memcheck (Fedora 44 / Valgrind 3.27.1) | **0 errors, 0 definite/indirect leaks** across all `9` daemon unit & integration test binaries and `test_applet_model` (`970` allocs/frees, `235,309` bytes) |
+| Valgrind Callgrind / Massif (Fedora 44 / Valgrind 3.27.1) | Daemon `bench_profile` (50k iters): `199,989,059 Ir`, `77.74 KiB` (`79,608 B`) peak heap; Applet `bench_applet --quick` (59 cases): `987,358,351 Ir`, `6.615 MiB` peak heap (snapshot 78) |
+| Release Benchmarks (`-O2`, Clang 23.1.5) | `bench_profile` **6.62 ms** for 50,000 iterations (**132.3 ns/iter**); `bench_applet --quick` all `59` cases pass (`types::isValidObjectPath` `14.2 ns/iter`, `model::tooltipBody` `236.4 ns/iter`, `ui::MainWindow::renderModel(20)` `914.9 us/iter`) |
+| FreeBSD 15.1 (`flowx13`, Clang 19.1.7 + Qt 6.11.3) | `14/14` Meson tests passing; dual-port `comms/bsdbluezd` + `comms/bsdbluez-applet` `stage`/`check-plist`/`stage-qa`/`package` and `pkg check -d` clean |
+| Physical Hardware E2E (`ubt0hci` `B0:60:88:AE:1B:C1`) | Verified Capsicum `STAT=SC` + Casper `system.pwd`/`system.grp`, `/etc/bluetooth/hcsecd.conf` AirPods Pro 2 (`6C:12:70:1E:F8:90`) import, live `Discoverable` & `Powered` toggling in `hccontrol read_scan_enable`, `StartDiscovery`/`StopDiscovery`, `AgentManager1`, and live `bsdbluez-applet` `SNI` (`/StatusNotifierItem`), `DBusMenu` (`/MenuBar`), `AirPods Pro 2`, `Discovering=true`, and clean `Quit` exit `0` |
 
 ## License
 

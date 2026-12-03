@@ -343,10 +343,10 @@ namespace bsdbluezd::hci {
   }
 
   std::optional<DecodedHciEvent> decodeHciEvent(std::span<const std::uint8_t> packet) {
-    std::size_t offset = 0U;
-    if (!packet.empty() && packet[0] == kHciPacketEvent) {
-      offset = 1U;
+    if (packet.empty()) {
+      return std::nullopt;
     }
+    const std::size_t offset = (packet[0] == kHciPacketEvent) ? 1U : 0U;
     if (packet.size() < offset + 2U) {
       return std::nullopt;
     }

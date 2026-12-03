@@ -1,0 +1,5 @@
+bsdbluez-applet is a C++23/C++20-modules Qt6 Bluetooth GUI manager and
+StatusNotifierItem tray applet compatible with VaultBSD/noctalia and
+KDE Plasma, using the org.bluez D-Bus API exposed by bsdbluezd.
+
+WWW: https://github.com/VaultBSD/bsdbluezd
