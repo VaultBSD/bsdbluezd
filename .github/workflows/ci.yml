@@ -18,7 +18,7 @@ jobs:
     name: Linux Clang Build & Coverage (>=95%)
     runs-on: [self-hosted, linux, podman]
     container:
-      image: archlinux:latest
+      image: docker.io/library/archlinux:latest
     steps:
       - name: Install toolchain, Qt6, and D-Bus dependencies
         run: |
@@ -36,7 +36,7 @@ jobs:
     name: Linux Sanitizers (${{ matrix.profile }})
     runs-on: [self-hosted, linux, podman]
     container:
-      image: archlinux:latest
+      image: docker.io/library/archlinux:latest
       options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
     strategy:
       fail-fast: false
@@ -82,7 +82,7 @@ jobs:
     runs-on: [self-hosted, linux, podman]
     timeout-minutes: 20
     container:
-      image: fedora:44
+      image: docker.io/library/fedora:44
     steps:
       - name: Install dependencies and Valgrind
         run: |
@@ -101,7 +101,7 @@ jobs:
     runs-on: [self-hosted, linux, podman]
     timeout-minutes: 20
     container:
-      image: fedora:44
+      image: docker.io/library/fedora:44
     steps:
       - name: Install dependencies, Qt6, and Valgrind
         run: |
@@ -120,7 +120,7 @@ jobs:
     runs-on: [self-hosted, linux, podman]
     timeout-minutes: 15
     container:
-      image: fedora:44
+      image: docker.io/library/fedora:44
     steps:
       - name: Install dependencies, Doxygen, and security scanners
         run: |
@@ -138,7 +138,7 @@ jobs:
     name: Linux LibFuzzer Smoke
     runs-on: [self-hosted, linux, podman]
     container:
-      image: archlinux:latest
+      image: docker.io/library/archlinux:latest
     steps:
       - name: Install Clang/LibFuzzer and Qt6 dependencies
         run: |
@@ -152,7 +152,7 @@ jobs:
     name: Format, clang-tidy, and clangd
     runs-on: [self-hosted, linux, podman]
     container:
-      image: archlinux:latest
+      image: docker.io/library/archlinux:latest
     steps:
       - name: Install Clang and Qt6 tooling
         run: |
