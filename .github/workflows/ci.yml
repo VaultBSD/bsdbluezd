@@ -346,6 +346,8 @@ jobs:
             git config --global --add safe.directory /usr/ports
 
             PORT_VER=$(make -C ports/comms/bsdbluezd -V DISTVERSION)
+            APPLET_PORT_VER=$(make -C ports/comms/bsdbluez-applet -V DISTVERSION)
+            test "$PORT_VER" = "$APPLET_PORT_VER"
             TARBALL="/tmp/bsdbluezd-${PORT_VER}.tar.gz"
             git archive --format=tar.gz --prefix="bsdbluezd-${PORT_VER}/" -o "$TARBALL" HEAD || \
               tar -czf "$TARBALL" --exclude='.git' --exclude='build*' -s ",^,bsdbluezd-${PORT_VER}/," .
