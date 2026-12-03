@@ -27,6 +27,11 @@ GH_TAGNAME=	v${DISTVERSION}
 WRKSRC=		${WRKDIR}/bsdbluezd-${DISTVERSION}
 MESON_ARGS=	-Dbuild_dbus_daemon=false -Dapplet=true -Dtests=false
 
+PLIST_FILES=	bin/bsdbluez-applet \
+		etc/xdg/autostart/bsdbluez-applet-autostart.desktop \
+		share/applications/bsdbluez-applet.desktop \
+		share/man/man1/bsdbluez-applet.1.gz
+
 post-install:
 	@${STRIP_CMD} ${STAGEDIR}${PREFIX}/bin/bsdbluez-applet
 
