@@ -82,7 +82,7 @@ t_bench = executable(
   include_directories: test_inc,
   cpp_args: common_cpp_args,
   link_args: common_link_args,
-  dependencies: [platform_dep],
+  dependencies: [platform_dep, cli11_dep],
 )
 test('bench_profile', t_bench)
 

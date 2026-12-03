@@ -91,6 +91,14 @@ endif
 
 inc = include_directories('include', 'src')
 threads_dep = dependency('threads')
+cli11_dep = dependency('CLI11', include_type: 'system', required: false)
+if not cli11_dep.found()
+  if cxx.has_header('CLI/CLI.hpp')
+    cli11_dep = declare_dependency()
+  else
+    cli11_dep = dependency('CLI11', fallback: ['cli11', 'cli11_dep'], include_type: 'system', required: true)
+  endif
+endif
 
 freebsd_deps = []
 if host_sys == 'freebsd'
@@ -143,11 +151,11 @@ core_lib = static_library(
   ),
   include_directories: inc,
   cpp_args: common_cpp_args,
-  dependencies: [wire_dep, threads_dep],
+  dependencies: [wire_dep, threads_dep, cli11_dep],
 )
 core_dep = declare_dependency(
   link_with: core_lib,
-  dependencies: [wire_dep, threads_dep],
+  dependencies: [wire_dep, threads_dep, cli11_dep],
   include_directories: inc,
 )
 

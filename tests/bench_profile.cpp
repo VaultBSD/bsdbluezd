@@ -6,6 +6,7 @@
 #include "tests/mock_backend.hpp"
 #include "tests/test_check.hpp"
 
+#include <CLI/CLI.hpp>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -13,8 +14,20 @@
 #include <tuple>
 #include <vector>
 
-int main() {
+int main(int argc, char** argv) {
   using namespace bsdbluezd;
+
+  bool quick = false;
+  int iterations = 50000;
+  CLI::App app("bsdbluezd daemon benchmark suite", "bench_profile");
+  app.add_flag("--quick", quick, "Run reduced iteration count (5000 iterations)");
+  app.add_option("--iterations", iterations, "Override benchmark iteration count")->check(CLI::PositiveNumber);
+  try {
+    app.parse(argc, argv);
+  } catch (const CLI::ParseError& ex) {
+    return app.exit(ex);
+  }
+  const int kIterations = quick ? 5000 : iterations;
 
   test::MockAdapterBackend backend;
   MemoryDeviceStore store;
@@ -42,7 +55,6 @@ int main() {
       0x03, 0x03, 0x1E, 0x11, 0x00,
   };
 
-  constexpr int kIterations = 50000;
   const auto start = std::chrono::steady_clock::now();
   for (int i = 0; i < kIterations; ++i) {
     const auto decoded = hci::decodeHciEvent(eirPkt);
