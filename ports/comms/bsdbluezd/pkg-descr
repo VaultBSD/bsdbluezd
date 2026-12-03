@@ -1,0 +1,3 @@
+bsdbluezd is a C++23 FreeBSD Bluetooth daemon implementing the org.bluez
+D-Bus API (ObjectManager, Adapter1, Device1, Battery1, AgentManager1,
+and ProfileManager1) directly on top of FreeBSD's Netgraph Bluetooth stack.

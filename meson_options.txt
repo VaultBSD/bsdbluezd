@@ -1,0 +1,44 @@
+option('configdir',
+  type: 'string',
+  value: '',
+  description: 'Config directory relative to prefix or /etc (default: sysconfdir/bsdbluezd)')
+
+option('statedir',
+  type: 'string',
+  value: '/var/db/bsdbluezd',
+  description: 'Persistent state directory for adapters and paired devices')
+
+option('tests',
+  type: 'boolean',
+  value: true,
+  description: 'Build and register unit, benchmark, and D-Bus integration tests')
+
+option('coverage',
+  type: 'boolean',
+  value: false,
+  description: 'Enable LLVM source-based code coverage instrumentation')
+
+option('msan',
+  type: 'boolean',
+  value: false,
+  description: 'Enable MemorySanitizer with origin tracking for pure C++23 unit targets')
+
+option('dbus_system_policy_dir',
+  type: 'string',
+  value: 'share/dbus-1/system.d',
+  description: 'Directory for D-Bus system policy files')
+
+option('dbus_system_services_dir',
+  type: 'string',
+  value: 'share/dbus-1/system-services',
+  description: 'Directory for D-Bus system activation service files')
+
+option('polkit_action_dir',
+  type: 'string',
+  value: 'share/polkit-1/actions',
+  description: 'Directory for PolicyKit action definitions')
+
+option('build_dbus_daemon',
+  type: 'boolean',
+  value: true,
+  description: 'Build bsdbluezd D-Bus daemon and D-Bus integration tests (set false for pure MSan runs)')

@@ -1,0 +1,10 @@
+# Upstream FreeBSD libcasper / libcap_pwd / libcap_grp allocations on exit.
+{
+   freebsd_libcasper_pwd_grp_exit
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:service_message
+   fun:service_start
+   fun:service_execute
+}

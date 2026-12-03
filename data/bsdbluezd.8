@@ -1,0 +1,78 @@
+.\" SPDX-License-Identifier: BSD-3-Clause
+.Dd December 3, 2026
+.Dt BSDBLUEZD 8
+.Os
+.Sh NAME
+.Nm bsdbluezd
+.Nd FreeBSD BlueZ-compatible Bluetooth D-Bus daemon
+.Sh SYNOPSIS
+.Nm
+.Op Fl fhvV
+.Op Fl c Ar config
+.Op Fl s Ar state_dir
+.Op Fl -bus Ar system | session
+.Op Fl -auth Ar polkit | wheel | root | none
+.Op Fl -poll-interval Ar ms
+.Op Fl -devd-socket Ar path
+.Op Fl -no-devd
+.Op Fl -no-sandbox
+.Sh DESCRIPTION
+.Nm
+is a security-hardened FreeBSD Bluetooth system daemon implementing the
+.Dv org.bluez
+D-Bus API
+.Pq Dv org.freedesktop.DBus.ObjectManager , org.bluez.Adapter1 , org.bluez.Device1 , org.bluez.Battery1 , org.bluez.AgentManager1 , org.bluez.ProfileManager1
+on top of FreeBSD's Netgraph Bluetooth stack
+.Pq Xr ng_hci 4 , Xr ng_ubt 4 , Xr bluetooth 3 .
+.Sh OPTIONS
+.Bl -tag -width "--poll-interval ms"
+.It Fl c , Fl -config Ar path
+Path to INI configuration file.
+.It Fl s , Fl -state-dir Ar path
+Directory for persistent adapter and device state
+.Pq default Pa /var/db/bsdbluezd .
+.It Fl -bus Ar system | session
+D-Bus bus to attach to.
+.It Fl -auth Ar polkit | wheel | root | none
+Caller authorization policy.
+.Dv none
+is forbidden when attached to the system bus.
+.It Fl -poll-interval Ar ms
+Hardware polling and timeout sweep interval in milliseconds
+.Pq 100..60000 .
+.It Fl -devd-socket Ar path
+Override
+.Xr devd 8
+SEQPACKET socket path.
+.It Fl -no-devd
+Disable
+.Xr devd 8
+adapter hotplug listener.
+.It Fl -no-sandbox
+Disable FreeBSD Capsicum and
+.Xr libcasper 3
+privilege separation.
+.It Fl f , Fl -foreground
+Stay in foreground.
+.It Fl v , Fl -verbose
+Enable verbose diagnostic logging.
+.It Fl V , Fl -version
+Print version and exit.
+.It Fl h , Fl -help
+Print usage summary and exit.
+.El
+.Sh FILES
+.Bl -tag -width "/usr/local/etc/bsdbluezd/bsdbluezd.conf" -compact
+.It Pa /usr/local/etc/bsdbluezd/bsdbluezd.conf
+Daemon configuration file.
+.It Pa /var/db/bsdbluezd
+Persistent paired device and adapter metadata store.
+.It Pa /var/db/hcsecd.keys
+Legacy link key database imported read-only at startup.
+.El
+.Sh SEE ALSO
+.Xr ng_hci 4 ,
+.Xr ng_ubt 4 ,
+.Xr devd 8 ,
+.Xr hccontrol 8 ,
+.Xr cap_enter 2

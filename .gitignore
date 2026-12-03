@@ -1,0 +1,13 @@
+build*
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+*.log
+vgcore.*
+.cache/
+.release-distfiles/
+compile_commands.json
+dl/
+release-artifacts/
+release-upload/

@@ -1,0 +1,33 @@
+# /usr/local/etc/bsdbluezd/bsdbluezd.conf
+[daemon]
+# D-Bus bus to attach to: system | session
+bus = system
+
+# Authorization mode: polkit | wheel | root | none
+# Note: auth_mode=none is forbidden when bus=system.
+auth_mode = polkit
+
+# Persistent state directory for adapters and paired/trusted devices
+state_dir = /var/db/bsdbluezd
+
+# Path to legacy FreeBSD hcsecd(8) link keys for read-only import
+hcsecd_keys_path = /var/db/hcsecd.keys
+
+# Netgraph HCI node prefix to enumerate (e.g. ubt -> ubt0hci, ubt1hci)
+adapter_prefix = ubt
+
+# Hardware poll interval in milliseconds (100..60000)
+poll_interval_ms = 2000
+
+# Default Discoverable timeout in seconds (0 = indefinite)
+discoverable_timeout = 180
+
+# Default Pairable timeout in seconds (0 = indefinite)
+pairable_timeout = 0
+
+# Listen to devd(8) SEQPACKET notifications on FreeBSD
+devd = true
+# devd_socket = /var/run/devd.seqpacket.pipe
+
+# Enable Capsicum / libcasper privilege separation on FreeBSD
+sandbox = true

@@ -1,0 +1,322 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-coverage:
+    name: Linux Clang Build & Coverage (>=95%)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install toolchain and D-Bus dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git clang llvm lld meson ninja pkgconf dbus python
+          dbus-uuidgen --ensure
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Build, test, and enforce >=95% coverage (unprivileged for auth coverage)
+        run: |
+          id -u ci >/dev/null 2>&1 || useradd -m -s /bin/bash ci
+          chown -R ci:ci .
+          su -s /bin/bash ci -c "cd '$(pwd)' && CXX=clang++ ./tools/check_coverage.sh build-cov"
+
+  linux-sanitizers:
+    name: Linux Sanitizers (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [asan-ubsan, tsan, msan]
+    steps:
+      - name: Install toolchain and D-Bus dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus util-linux
+          dbus-uuidgen --ensure
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Run sanitizers
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          if [ "${PROFILE}" = "asan-ubsan" ]; then
+            CXX=clang++ meson setup build-san -Db_sanitize=address,undefined -Doptimization=1 -Ddebug=true
+            ninja -C build-san
+            meson test -C build-san --print-errorlogs
+          elif [ "${PROFILE}" = "tsan" ]; then
+            CXX=clang++ meson setup build-san -Db_sanitize=thread -Doptimization=1 -Ddebug=true
+            ninja -C build-san
+            setarch "$(uname -m)" -R meson test -C build-san --print-errorlogs
+          else
+            printf '%s\n' '#include <map>' '#include <string>' '#include <string_view>' '#include <vector>' \
+              'struct Entry { std::string s; };' \
+              'int main() { const std::string_view sv = "bsdbluezd-msan-probe-string-long-enough-to-avoid-sso"; std::map<std::string, int> m; for (int i = 0; i < 8; ++i) m["key-" + std::to_string(i)] = i; std::vector<Entry> v; v.push_back(Entry{.s = std::string(sv)}); return (m.contains("key-3") && v[0].s == sv) ? 0 : 1; }' \
+              > /tmp/msan_probe.cpp
+            if clang++ -std=c++23 -fsanitize=memory -fsanitize-memory-track-origins=2 -O1 /tmp/msan_probe.cpp -o /tmp/msan_probe && /tmp/msan_probe; then
+              CXX=clang++ meson setup build-san -Dmsan=true -Dbuild_dbus_daemon=false -Doptimization=1 -Ddebug=true
+              ninja -C build-san
+              meson test -C build-san --print-errorlogs
+            else
+              echo "::notice::Host C++ standard library is not MSan-instrumented; verifying MSan wire build cleanly."
+              CXX=clang++ meson setup build-san -Dmsan=true -Dbuild_dbus_daemon=false -Doptimization=1 -Ddebug=true
+              ninja -C build-san tests/test_msan_wire
+            fi
+            rm -f /tmp/msan_probe.cpp /tmp/msan_probe
+          fi
+
+  linux-valgrind-profile:
+    name: Linux Valgrind Memcheck & Callgrind/Massif
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:44
+    steps:
+      - name: Install dependencies and Valgrind
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            git clang lld meson ninja-build pkgconf-pkg-config dbus-devel dbus-daemon valgrind valgrind-scripts gcc-c++
+          dbus-uuidgen --ensure
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Run Valgrind Memcheck, Callgrind, and Massif
+        run: |
+          ulimit -n 65536
+          CXX=clang++ ./tools/run_valgrind.sh build-valgrind
+
+  code-quality:
+    name: Format, clang-tidy, and clangd
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Clang tooling
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus python
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Build and verify formatting, clang-tidy, and clangd
+        run: |
+          CXX=clang++ meson setup build
+          ninja -C build
+          ./tools/check_quality.sh build
+
+  freebsd-build-test-and-port:
+    name: FreeBSD (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: releng/15.1
+            slug: releng-15.1
+            abi: FreeBSD:15:amd64
+            base_repo: ""
+            base_fingerprints: ""
+            expect_version_re: "^15\\.1-"
+            run_valgrind: "true"
+          - target: releng/15.2
+            slug: releng-15.2
+            abi: FreeBSD:15:amd64
+            base_repo: base_release_2
+            base_fingerprints: /usr/share/keys/pkgbase-15
+            expect_version_re: "^15\\.2-(BETA|RC|RELEASE)"
+            run_valgrind: "false"
+          - target: stable/15
+            slug: stable-15
+            abi: FreeBSD:15:amd64
+            base_repo: base_latest
+            base_fingerprints: /usr/share/keys/pkg
+            expect_version_re: "^15\\.[0-9]+-STABLE"
+            run_valgrind: "false"
+          - target: current/16
+            slug: current-16
+            abi: FreeBSD:16:amd64
+            base_repo: base_latest
+            base_fingerprints: /usr/share/keys/pkg
+            expect_version_re: "^16\\.[0-9]+-CURRENT"
+            run_valgrind: "false"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Build, test, and QA FreeBSD port (${{ matrix.target }})
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1
+        with:
+          release: "15.1"
+          mem: 4096
+          cpu: 4
+          sync: rsync
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: bsdbluezd-${{ matrix.slug }}-v1
+          prepare: |
+            set -eu
+            export ASSUME_ALWAYS_YES=yes
+            export IGNORE_OSVERSION=yes
+            TARGET_ABI="${{ matrix.abi }}"
+            BASE_REPO="${{ matrix.base_repo }}"
+            BASE_FINGERPRINTS="${{ matrix.base_fingerprints }}"
+
+            if [ "$TARGET_ABI" = "FreeBSD:16:amd64" ]; then
+              mkdir -p /usr/local/etc/pkg/repos
+              cat > /usr/local/etc/pkg/repos/FreeBSD-base.conf <<EOF
+            FreeBSD-base: {
+              url: "pkg+https://pkg.FreeBSD.org/FreeBSD:16:amd64/${BASE_REPO}",
+              mirror_type: "srv",
+              signature_type: "fingerprints",
+              fingerprints: "${BASE_FINGERPRINTS}",
+              enabled: yes
+            }
+            EOF
+              rm -rf /var/db/pkg/repos/FreeBSD-base* /var/db/pkg/repo-FreeBSD-base*
+              env ABI=FreeBSD:16:amd64 IGNORE_OSVERSION=yes pkg-static -o ABI=FreeBSD:16:amd64 update -f -r FreeBSD-base
+              if pkg-static info -e FreeBSD-runtime >/dev/null 2>&1; then
+                env ABI=FreeBSD:16:amd64 IGNORE_OSVERSION=yes pkg-static -o ABI=FreeBSD:16:amd64 upgrade -f -r FreeBSD-base -y
+              else
+                env ABI=FreeBSD:16:amd64 IGNORE_OSVERSION=yes pkg-static -o ABI=FreeBSD:16:amd64 install -r FreeBSD-base -y FreeBSD-kernel-generic FreeBSD-set-base FreeBSD-set-devel
+              fi
+              rm -f /usr/local/etc/pkg/repos/FreeBSD-base.conf
+              rm -rf /var/db/pkg/repos/FreeBSD-base* /var/db/pkg/repo-FreeBSD-base*
+
+              cat > /usr/local/etc/pkg/repos/FreeBSD.conf <<'EOF'
+            FreeBSD-ports: {
+              url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest",
+              mirror_type: "srv",
+              signature_type: "fingerprints",
+              fingerprints: "/usr/share/keys/pkg",
+              enabled: yes
+            }
+            FreeBSD-ports-kmods: { enabled: no }
+            FreeBSD-base: { enabled: no }
+            EOF
+              if [ -f /etc/pkg/FreeBSD.conf ] && grep -q '^FreeBSD:' /etc/pkg/FreeBSD.conf; then
+                PORTS_REPO=FreeBSD
+                cat > /usr/local/etc/pkg/repos/FreeBSD.conf <<'EOF'
+            FreeBSD: {
+              url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest",
+              mirror_type: "srv",
+              signature_type: "fingerprints",
+              fingerprints: "/usr/share/keys/pkg",
+              enabled: yes
+            }
+            FreeBSD-base: { enabled: no }
+            EOF
+              else
+                PORTS_REPO=FreeBSD-ports
+              fi
+              rm -rf /var/db/pkg/repos/FreeBSD* /var/db/pkg/repo-FreeBSD*
+              env ABI=FreeBSD:16:amd64 IGNORE_OSVERSION=yes pkg-static -o ABI=FreeBSD:16:amd64 update -f -r "$PORTS_REPO"
+              env ABI=FreeBSD:16:amd64 IGNORE_OSVERSION=yes pkg-static -o ABI=FreeBSD:16:amd64 upgrade -f -r "$PORTS_REPO" -y
+              pkg-static clean -a -y
+            else
+              pkg update -q
+              pkg install -y pkg git-lite meson ninja pkgconf dbus bash perl5 p5-libwww
+              dbus-uuidgen --ensure
+              if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
+                rm -rf /usr/ports
+                git clone --depth=1 https://git.FreeBSD.org/ports.git /usr/ports
+              fi
+              sed '1s|^#!.*|#!/usr/local/bin/perl|' \
+                /usr/ports/ports-mgmt/portlint/src/portlint.pl > /usr/local/bin/portlint
+              chmod 0755 /usr/local/bin/portlint
+
+              if [ -n "$BASE_REPO" ]; then
+                mkdir -p /usr/local/etc/pkg/repos
+                cat > /usr/local/etc/pkg/repos/FreeBSD-base.conf <<EOF
+            FreeBSD-base: {
+              url: "pkg+https://pkg.FreeBSD.org/FreeBSD:15:amd64/${BASE_REPO}",
+              mirror_type: "srv",
+              signature_type: "fingerprints",
+              fingerprints: "${BASE_FINGERPRINTS}",
+              enabled: yes
+            }
+            EOF
+                rm -rf /var/db/pkg/repos/FreeBSD-base* /var/db/pkg/repo-FreeBSD-base*
+                pkg update -f -r FreeBSD-base
+                if pkg info -e FreeBSD-runtime >/dev/null 2>&1; then
+                  pkg upgrade -f -r FreeBSD-base -y
+                else
+                  pkg install -r FreeBSD-base -y FreeBSD-kernel-generic FreeBSD-set-base FreeBSD-set-devel
+                fi
+                rm -f /usr/local/etc/pkg/repos/FreeBSD-base.conf
+                rm -rf /var/db/pkg/repos/FreeBSD-base* /var/db/pkg/repo-FreeBSD-base*
+              fi
+              pkg clean -a -y
+            fi
+          run: |
+            set -eu
+            export ASSUME_ALWAYS_YES=yes
+            export IGNORE_OSVERSION=yes
+            REPO_DIR=$(pwd)
+            MATRIX_TARGET="${{ matrix.target }}"
+            TARGET_ABI="${{ matrix.abi }}"
+            EXPECT_VERSION_RE="${{ matrix.expect_version_re }}"
+            RUN_VALGRIND="${{ matrix.run_valgrind }}"
+
+            echo "=== Host kernel & toolchain (${MATRIX_TARGET}) ==="
+            freebsd-version -kru
+            uname -a
+            c++ --version
+
+            HOST_VER=$(freebsd-version -u)
+            echo "$HOST_VER" | grep -Eq "$EXPECT_VERSION_RE" || {
+              echo "ERROR: expected '${EXPECT_VERSION_RE}', got '$HOST_VER'" >&2
+              exit 1
+            }
+
+            if [ "$TARGET_ABI" = "FreeBSD:16:amd64" ]; then
+              pkg update -f
+              pkg install -y git-lite meson ninja pkgconf dbus bash perl5 p5-libwww
+              dbus-uuidgen --ensure
+              if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
+                rm -rf /usr/ports
+                git clone --depth=1 https://git.FreeBSD.org/ports.git /usr/ports
+              fi
+              sed '1s|^#!.*|#!/usr/local/bin/perl|' \
+                /usr/ports/ports-mgmt/portlint/src/portlint.pl > /usr/local/bin/portlint
+              chmod 0755 /usr/local/bin/portlint
+            fi
+
+            git config --global --add safe.directory "$REPO_DIR"
+            git config --global --add safe.directory /usr/ports
+
+            PORT_VER=$(make -C ports/comms/bsdbluezd -V DISTVERSION)
+            TARBALL="/tmp/bsdbluezd-${PORT_VER}.tar.gz"
+            git archive --format=tar.gz --prefix="bsdbluezd-${PORT_VER}/" -o "$TARBALL" HEAD || \
+              tar -czf "$TARBALL" --exclude='.git' --exclude='build*' -s ",^,bsdbluezd-${PORT_VER}/," .
+
+            CXX=c++ meson setup build-fbsd
+            ninja -C build-fbsd
+            meson test -C build-fbsd --print-errorlogs
+
+            if [ "$RUN_VALGRIND" = "true" ]; then
+              pkg install -y valgrind || pkg install -y valgrind-devel
+              CXX=c++ ./tools/run_valgrind.sh build-fbsd-vg
+            fi
+
+            rm -rf /usr/ports/comms/bsdbluezd
+            mkdir -p /usr/ports/comms/bsdbluezd /usr/ports/packages
+            cp -R "$REPO_DIR/ports/comms/bsdbluezd/"* /usr/ports/comms/bsdbluezd/
+            git -C /usr/ports add --sparse comms/bsdbluezd || git -C /usr/ports add comms/bsdbluezd
+            DEVELOPER=yes portlint -AC /usr/ports/comms/bsdbluezd
+
+            make -C /usr/ports/comms/bsdbluezd PORTSDIR=/usr/ports \
+              BSDBLUEZD_LOCAL_TARBALL="$TARBALL" \
+              DISTINFO_FILE=/dev/null DISABLE_SIZE=yes NO_CHECKSUM=yes \
+              DEVELOPER=yes BATCH=yes clean stage check-plist stage-qa package
+
+            PKG_FILE=$(make -C /usr/ports/comms/bsdbluezd PORTSDIR=/usr/ports -V WRKDIR_PKGFILE)
+            test -n "$PKG_FILE" && test -f "$PKG_FILE"
+            tar -xOf "$PKG_FILE" +COMPACT_MANIFEST | grep -Eq "\"abi\"[[:space:]]*:[[:space:]]*\"${TARGET_ABI}\""
+            pkg add -f "$PKG_FILE"
+            pkg check -d bsdbluezd
+            /usr/local/sbin/bsdbluezd --version
+            pkg delete -y bsdbluezd
+            make -C /usr/ports/comms/bsdbluezd PORTSDIR=/usr/ports clean
