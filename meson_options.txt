@@ -42,3 +42,13 @@ option('build_dbus_daemon',
   type: 'boolean',
   value: true,
   description: 'Build bsdbluezd D-Bus daemon and D-Bus integration tests (set false for pure MSan runs)')
+
+option('applet',
+  type: 'boolean',
+  value: false,
+  description: 'Build the Qt6 Bluetooth GUI tray applet (bsdbluez-applet)')
+
+option('fuzz',
+  type: 'boolean',
+  value: false,
+  description: 'Build libFuzzer fuzzing harnesses with Clang')

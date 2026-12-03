@@ -1,0 +1,33 @@
+PROJECT_NAME           = "bsdbluezd & bsdbluez-applet"
+PROJECT_NUMBER         = "0.1.0"
+PROJECT_BRIEF          = "FreeBSD BlueZ D-Bus daemon and Qt6 tray applet for Noctalia & KDE Plasma"
+OUTPUT_DIRECTORY       = build-docs
+CREATE_SUBDIRS         = NO
+ALLOW_UNICODE_NAMES    = YES
+EXTENSION_MAPPING      = cppm=C++
+INPUT                  = applet/src
+FILE_PATTERNS          = *.h *.hpp *.cpp *.cppm
+RECURSIVE              = YES
+EXCLUDE_PATTERNS       = */tests/* */moc_*
+EXTRACT_ALL            = NO
+EXTRACT_PRIVATE        = NO
+EXTRACT_PACKAGE        = NO
+EXTRACT_STATIC         = NO
+EXTRACT_LOCAL_CLASSES  = YES
+HIDE_UNDOC_MEMBERS     = NO
+HIDE_UNDOC_CLASSES     = NO
+JAVADOC_AUTOBRIEF      = YES
+QT_AUTOBRIEF           = YES
+QUIET                  = YES
+WARNINGS               = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_NO_PARAMDOC       = NO
+WARN_AS_ERROR          = YES
+GENERATE_HTML          = YES
+HTML_OUTPUT            = html
+GENERATE_LATEX         = NO
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+INPUT_FILTER           = tools/doxy_cppm_filter.py
+PREDEFINED             = "Q_OBJECT=" "Q_SCRIPTABLE=" "Q_SIGNALS=public" "Q_SLOTS=" "Q_CLASSINFO(x,y)=" "Q_PROPERTY(x)=" "Q_DECLARE_METATYPE(x)="

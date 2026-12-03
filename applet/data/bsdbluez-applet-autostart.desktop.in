@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BSD Bluetooth Tray Applet
+Comment=Bluetooth system tray applet for Noctalia and KDE Plasma
+Exec=@BINDIR@/bsdbluez-applet --tray-only
+Icon=bluetooth
+Terminal=false
+Categories=Network;Qt;
+X-GNOME-Autostart-enabled=true

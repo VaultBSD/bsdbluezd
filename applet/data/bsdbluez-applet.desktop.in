@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Bluetooth Manager
+GenericName=Bluetooth Applet
+Comment=Manage Bluetooth devices for bsdbluezd / BlueZ
+Exec=@BINDIR@/bsdbluez-applet --window
+Icon=preferences-system-bluetooth
+Terminal=false
+Categories=Settings;HardwareSettings;Qt;
+StartupNotify=false

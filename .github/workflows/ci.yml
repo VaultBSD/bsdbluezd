@@ -10,6 +10,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   linux-coverage:
     name: Linux Clang Build & Coverage (>=95%)
@@ -17,16 +20,17 @@ jobs:
     container:
       image: archlinux:latest
     steps:
-      - name: Install toolchain and D-Bus dependencies
+      - name: Install toolchain, Qt6, and D-Bus dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang llvm lld meson ninja pkgconf dbus python
+          pacman -Syu --noconfirm --needed base-devel git clang llvm lld meson ninja pkgconf dbus qt6-base python
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Build, test, and enforce >=95% coverage (unprivileged for auth coverage)
+      - name: Build, test, and enforce >=95% daemon & applet coverage
         run: |
           id -u ci >/dev/null 2>&1 || useradd -m -s /bin/bash ci
           chown -R ci:ci .
           su -s /bin/bash ci -c "cd '$(pwd)' && CXX=clang++ ./tools/check_coverage.sh build-cov"
+          su -s /bin/bash ci -c "cd '$(pwd)' && CXX=clang++ QT_QPA_PLATFORM=offscreen ./tools/check_applet_coverage.sh build-cov-applet"
 
   linux-sanitizers:
     name: Linux Sanitizers (${{ matrix.profile }})
@@ -39,9 +43,9 @@ jobs:
       matrix:
         profile: [asan-ubsan, tsan, msan]
     steps:
-      - name: Install toolchain and D-Bus dependencies
+      - name: Install toolchain, Qt6, and D-Bus dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus util-linux
+          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base python util-linux
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Run sanitizers
@@ -49,46 +53,65 @@ jobs:
           PROFILE: ${{ matrix.profile }}
         run: |
           if [ "${PROFILE}" = "asan-ubsan" ]; then
-            CXX=clang++ meson setup build-san -Db_sanitize=address,undefined -Doptimization=1 -Ddebug=true
+            CXX=clang++ meson setup build-san -Dapplet=true -Db_sanitize=address,undefined -Doptimization=1 -Ddebug=true
             ninja -C build-san
-            meson test -C build-san --print-errorlogs
+            QT_QPA_PLATFORM=offscreen meson test -C build-san --print-errorlogs
           elif [ "${PROFILE}" = "tsan" ]; then
-            CXX=clang++ meson setup build-san -Db_sanitize=thread -Doptimization=1 -Ddebug=true
+            CXX=clang++ meson setup build-san -Dapplet=true -Db_sanitize=thread -Doptimization=1 -Ddebug=true
             ninja -C build-san
-            setarch "$(uname -m)" -R meson test -C build-san --print-errorlogs
+            setarch "$(uname -m)" -R meson test -C build-san --no-suite qt --print-errorlogs
           else
             printf '%s\n' '#include <map>' '#include <string>' '#include <string_view>' '#include <vector>' \
               'struct Entry { std::string s; };' \
               'int main() { const std::string_view sv = "bsdbluezd-msan-probe-string-long-enough-to-avoid-sso"; std::map<std::string, int> m; for (int i = 0; i < 8; ++i) m["key-" + std::to_string(i)] = i; std::vector<Entry> v; v.push_back(Entry{.s = std::string(sv)}); return (m.contains("key-3") && v[0].s == sv) ? 0 : 1; }' \
               > /tmp/msan_probe.cpp
             if clang++ -std=c++23 -fsanitize=memory -fsanitize-memory-track-origins=2 -O1 /tmp/msan_probe.cpp -o /tmp/msan_probe && /tmp/msan_probe; then
-              CXX=clang++ meson setup build-san -Dmsan=true -Dbuild_dbus_daemon=false -Doptimization=1 -Ddebug=true
+              CXX=clang++ meson setup build-san -Dmsan=true -Dbuild_dbus_daemon=false -Dapplet=true -Doptimization=1 -Ddebug=true
               ninja -C build-san
               meson test -C build-san --print-errorlogs
             else
-              echo "::notice::Host C++ standard library is not MSan-instrumented; verifying MSan wire build cleanly."
-              CXX=clang++ meson setup build-san -Dmsan=true -Dbuild_dbus_daemon=false -Doptimization=1 -Ddebug=true
-              ninja -C build-san tests/test_msan_wire
+              echo "::notice::Host C++ standard library is not MSan-instrumented; verifying MSan wire & applet model build cleanly."
+              CXX=clang++ meson setup build-san -Dmsan=true -Dbuild_dbus_daemon=false -Dapplet=true -Doptimization=1 -Ddebug=true
+              ninja -C build-san tests/test_msan_wire applet/tests/test_applet_model
             fi
             rm -f /tmp/msan_probe.cpp /tmp/msan_probe
           fi
 
   linux-valgrind-profile:
-    name: Linux Valgrind Memcheck & Callgrind/Massif
+    name: Linux Valgrind, Doxygen & Security Scan
     runs-on: ubuntu-latest
     container:
       image: fedora:44
     steps:
-      - name: Install dependencies and Valgrind
+      - name: Install dependencies, Valgrind, Doxygen, and security scanners
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            git clang lld meson ninja-build pkgconf-pkg-config dbus-devel dbus-daemon valgrind valgrind-scripts gcc-c++
+            git clang lld meson ninja-build pkgconf-pkg-config dbus-devel dbus-daemon qt6-qtbase-devel \
+            valgrind valgrind-scripts doxygen cppcheck clang-tools-extra python3 gcc-c++
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Run Valgrind Memcheck, Callgrind, and Massif
+      - name: Run Valgrind Memcheck/Callgrind/Massif, strict Doxygen, and security scan
         run: |
           ulimit -n 65536
           CXX=clang++ ./tools/run_valgrind.sh build-valgrind
+          CXX=clang++ ./tools/run_applet_valgrind.sh build-applet-valgrind
+          doxygen Doxyfile
+          rm -rf build-docs
+          CXX=clang++ ./tools/check_security.sh build-sec
+
+  linux-fuzz:
+    name: Linux LibFuzzer Smoke
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Clang/LibFuzzer and Qt6 dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base python
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Run Clang LibFuzzer targets
+        run: |
+          CXX=clang++ FUZZ_SECONDS=10 ./tools/run_fuzzers.sh build-fuzz
 
   code-quality:
     name: Format, clang-tidy, and clangd
@@ -96,13 +119,13 @@ jobs:
     container:
       image: archlinux:latest
     steps:
-      - name: Install Clang tooling
+      - name: Install Clang and Qt6 tooling
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus python
+          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base python
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Build and verify formatting, clang-tidy, and clangd
         run: |
-          CXX=clang++ meson setup build
+          CXX=clang++ meson setup build -Dapplet=true
           ninja -C build
           ./tools/check_quality.sh build
 
@@ -155,7 +178,7 @@ jobs:
           cpu: 4
           sync: rsync
           cache-after-prepare: true
-          cache-after-prepare-key-suffix: bsdbluezd-${{ matrix.slug }}-v1
+          cache-after-prepare-key-suffix: bsdbluezd-${{ matrix.slug }}-v2
           prepare: |
             set -eu
             export ASSUME_ALWAYS_YES=yes
@@ -217,7 +240,7 @@ jobs:
               pkg-static clean -a -y
             else
               pkg update -q
-              pkg install -y pkg git-lite meson ninja pkgconf dbus bash perl5 p5-libwww
+              pkg install -y pkg git-lite meson ninja pkgconf dbus qt6-base desktop-file-utils python3 bash perl5 p5-libwww
               dbus-uuidgen --ensure
               if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
                 rm -rf /usr/ports
@@ -273,7 +296,7 @@ jobs:
 
             if [ "$TARGET_ABI" = "FreeBSD:16:amd64" ]; then
               pkg update -f
-              pkg install -y git-lite meson ninja pkgconf dbus bash perl5 p5-libwww
+              pkg install -y git-lite meson ninja pkgconf dbus qt6-base desktop-file-utils python3 bash perl5 p5-libwww
               dbus-uuidgen --ensure
               if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
                 rm -rf /usr/ports
@@ -292,20 +315,23 @@ jobs:
             git archive --format=tar.gz --prefix="bsdbluezd-${PORT_VER}/" -o "$TARBALL" HEAD || \
               tar -czf "$TARBALL" --exclude='.git' --exclude='build*' -s ",^,bsdbluezd-${PORT_VER}/," .
 
-            CXX=c++ meson setup build-fbsd
+            CXX=c++ meson setup build-fbsd -Dapplet=true
             ninja -C build-fbsd
-            meson test -C build-fbsd --print-errorlogs
+            QT_QPA_PLATFORM=offscreen meson test -C build-fbsd --print-errorlogs
 
             if [ "$RUN_VALGRIND" = "true" ]; then
               pkg install -y valgrind || pkg install -y valgrind-devel
               CXX=c++ ./tools/run_valgrind.sh build-fbsd-vg
             fi
 
-            rm -rf /usr/ports/comms/bsdbluezd
-            mkdir -p /usr/ports/comms/bsdbluezd /usr/ports/packages
+            rm -rf /usr/ports/comms/bsdbluezd /usr/ports/comms/bsdbluez-applet
+            mkdir -p /usr/ports/comms/bsdbluezd /usr/ports/comms/bsdbluez-applet /usr/ports/packages
             cp -R "$REPO_DIR/ports/comms/bsdbluezd/"* /usr/ports/comms/bsdbluezd/
-            git -C /usr/ports add --sparse comms/bsdbluezd || git -C /usr/ports add comms/bsdbluezd
+            cp -R "$REPO_DIR/ports/comms/bsdbluez-applet/"* /usr/ports/comms/bsdbluez-applet/
+            git -C /usr/ports add --sparse comms/bsdbluezd comms/bsdbluez-applet || \
+              git -C /usr/ports add comms/bsdbluezd comms/bsdbluez-applet
             DEVELOPER=yes portlint -AC /usr/ports/comms/bsdbluezd
+            DEVELOPER=yes portlint -AC /usr/ports/comms/bsdbluez-applet
 
             make -C /usr/ports/comms/bsdbluezd PORTSDIR=/usr/ports \
               BSDBLUEZD_LOCAL_TARBALL="$TARBALL" \
@@ -316,7 +342,20 @@ jobs:
             test -n "$PKG_FILE" && test -f "$PKG_FILE"
             tar -xOf "$PKG_FILE" +COMPACT_MANIFEST | grep -Eq "\"abi\"[[:space:]]*:[[:space:]]*\"${TARGET_ABI}\""
             pkg add -f "$PKG_FILE"
-            pkg check -d bsdbluezd
+
+            make -C /usr/ports/comms/bsdbluez-applet PORTSDIR=/usr/ports \
+              BSDBLUEZD_LOCAL_TARBALL="$TARBALL" \
+              DISTINFO_FILE=/dev/null DISABLE_SIZE=yes NO_CHECKSUM=yes \
+              DEVELOPER=yes BATCH=yes clean stage check-plist stage-qa package
+
+            APPLET_PKG=$(make -C /usr/ports/comms/bsdbluez-applet PORTSDIR=/usr/ports -V WRKDIR_PKGFILE)
+            test -n "$APPLET_PKG" && test -f "$APPLET_PKG"
+            tar -xOf "$APPLET_PKG" +COMPACT_MANIFEST | grep -Eq "\"abi\"[[:space:]]*:[[:space:]]*\"${TARGET_ABI}\""
+            pkg add -f "$APPLET_PKG"
+
+            pkg check -d bsdbluezd bsdbluez-applet
             /usr/local/sbin/bsdbluezd --version
-            pkg delete -y bsdbluezd
+            QT_QPA_PLATFORM=offscreen /usr/local/bin/bsdbluez-applet --version
+            pkg delete -y bsdbluez-applet bsdbluezd
+            make -C /usr/ports/comms/bsdbluez-applet PORTSDIR=/usr/ports clean
             make -C /usr/ports/comms/bsdbluezd PORTSDIR=/usr/ports clean

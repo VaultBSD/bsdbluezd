@@ -89,7 +89,7 @@ namespace bsdbluezd {
       return;
     }
 
-    const char* methodName = "RequestConfirmation";
+    const char* methodName = nullptr;
     switch (req.kind) {
     case PairingKind::PinCode:
       methodName = "RequestPinCode";
@@ -112,6 +112,12 @@ namespace bsdbluezd {
     case PairingKind::AuthorizeService:
       methodName = "AuthorizeService";
       break;
+    }
+    if (methodName == nullptr) {
+      if (cb) {
+        cb(PairingReply{.accepted = false, .rejectError = BluezError::AuthenticationFailed});
+      }
+      return;
     }
 
     const UniqueDbusMessage msg(
@@ -190,6 +196,9 @@ namespace bsdbluezd {
         .callback = std::move(cb),
     });
     if (::dbus_pending_call_set_notify(pending.get(), onAgentReply, ctx.get(), freeAgentContext) == 0) {
+      if (ctx->callback) {
+        ctx->callback(PairingReply{.accepted = false, .rejectError = BluezError::AuthenticationFailed});
+      }
       return;
     }
     std::ignore = ctx.release();

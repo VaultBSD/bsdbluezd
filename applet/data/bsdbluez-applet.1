@@ -1,0 +1,50 @@
+.\" SPDX-License-Identifier: BSD-3-Clause
+.Dd December 3, 2026
+.Dt BSDBLUEZ-APPLET 1
+.Os
+.Sh NAME
+.Nm bsdbluez-applet
+.Nd Qt6 StatusNotifierItem Bluetooth GUI applet for Noctalia and KDE Plasma
+.Sh SYNOPSIS
+.Nm
+.Op Fl -bus Ar system Ns | Ns Ar session
+.Op Fl -window | -tray-only
+.Op Fl V | -version
+.Op Fl h | -help
+.Sh DESCRIPTION
+.Nm
+provides a system tray indicator and Qt6 Widgets Bluetooth Manager window
+built with C++20 modules and
+.Xr qt6 6
+on top of the standard
+.Dv org.bluez
+D-Bus API exposed by
+.Xr bsdbluezd 8 .
+.Pp
+It registers an
+.Dv org.kde.StatusNotifierItem
+with
+.Dv com.canonical.dbusmenu
+support so both
+.Em VaultBSD/noctalia
+and KDE Plasma trays can toggle power, trigger device scans, view connected
+devices and battery levels, connect/pair new devices, disconnect, and forget
+paired devices.
+.Sh OPTIONS
+.Bl -tag -width "--bus system|session"
+.It Fl -bus Ar system Ns | Ns Ar session
+Connect to the system or session bus where
+.Dv org.bluez
+is hosted.
+.It Fl -window
+Show the Bluetooth Manager window immediately at startup.
+.It Fl -tray-only
+Start hidden in the system tray (default).
+.It Fl V , Fl -version
+Print version information and exit.
+.It Fl h , Fl -help
+Show command-line usage and exit.
+.El
+.Sh SEE ALSO
+.Xr bsdbluezd 8 ,
+.Xr bluetooth 3

@@ -202,36 +202,44 @@ if get_option('build_dbus_daemon')
     install: true,
     install_dir: get_option('sbindir'),
   )
+
+  service_conf = configuration_data()
+  service_conf.set('SBINDIR', prefix / get_option('sbindir'))
+
+  configure_file(
+    input: 'data/dbus/org.bluez.service.in',
+    output: 'org.bluez.service',
+    configuration: service_conf,
+    install: true,
+    install_dir: dbus_services_dir,
+  )
+
+  install_data(
+    'data/bsdbluezd.conf.sample',
+    install_dir: configdir,
+  )
+
+  install_data(
+    'data/dbus/org.bluez.conf',
+    install_dir: dbus_policy_dir,
+  )
+
+  install_data(
+    'data/polkit/org.vaultbsd.bsdbluezd.policy',
+    install_dir: polkit_action_dir,
+  )
+
+  install_man('data/bsdbluezd.8')
 endif
-
-service_conf = configuration_data()
-service_conf.set('SBINDIR', prefix / get_option('sbindir'))
-
-configure_file(
-  input: 'data/dbus/org.bluez.service.in',
-  output: 'org.bluez.service',
-  configuration: service_conf,
-  install: true,
-  install_dir: dbus_services_dir,
-)
-
-install_data(
-  'data/bsdbluezd.conf.sample',
-  install_dir: configdir,
-)
-
-install_data(
-  'data/dbus/org.bluez.conf',
-  install_dir: dbus_policy_dir,
-)
-
-install_data(
-  'data/polkit/org.vaultbsd.bsdbluezd.policy',
-  install_dir: polkit_action_dir,
-)
-
-install_man('data/bsdbluezd.8')
 
 if get_option('tests')
   subdir('tests')
+endif
+
+if get_option('applet')
+  subdir('applet')
+endif
+
+if get_option('fuzz')
+  subdir('fuzz')
 endif

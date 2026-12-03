@@ -1,0 +1,384 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+import bsdbluez.applet.types;
+import bsdbluez.applet.model;
+
+#define CHECK(expr)                                                                                                    \
+  do {                                                                                                                 \
+    if (!static_cast<bool>(expr)) {                                                                                    \
+      (void)std::fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #expr);                            \
+      std::abort();                                                                                                    \
+    }                                                                                                                  \
+  } while (false)
+
+namespace {
+
+  using namespace bsdbluez::applet;
+
+  void testCliParsing() {
+    CHECK(appletUsageText().contains("bsdbluez-applet"));
+
+    {
+      const std::array<const char*, 1> args{"bsdbluez-applet"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->bluezBus == BusMode::System);
+      CHECK(!cfg->startWindow);
+      CHECK(!cfg->trayOnly);
+      CHECK(!cfg->showHelp);
+      CHECK(!cfg->showVersion);
+    }
+    {
+      const std::array<const char*, 4> args{"bsdbluez-applet", nullptr, "--bus", "session"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->bluezBus == BusMode::Session);
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "--bus=system", "--window"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->bluezBus == BusMode::System);
+      CHECK(cfg->startWindow);
+      CHECK(!cfg->trayOnly);
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "--bus=session", "--tray-only"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->bluezBus == BusMode::Session);
+      CHECK(cfg->trayOnly);
+      CHECK(!cfg->startWindow);
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "-h", "-V"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->showHelp);
+      CHECK(cfg->showVersion);
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "--help", "--version"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->showHelp);
+      CHECK(cfg->showVersion);
+    }
+    {
+      const std::array<const char*, 2> args{"bsdbluez-applet", "--bus"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(!cfg.has_value());
+      CHECK(cfg.error().message.contains("missing value"));
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "--bus", "invalid"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(!cfg.has_value());
+    }
+    {
+      const std::array<const char*, 2> args{"bsdbluez-applet", "--bus=bogus"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(!cfg.has_value());
+    }
+    {
+      const std::array<const char*, 2> args{"bsdbluez-applet", "--unknown-flag"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(!cfg.has_value());
+    }
+  }
+
+  void testValidationAndFormatting() {
+    CHECK(isValidObjectPath("/org/bluez/hci0"));
+    CHECK(isValidObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"));
+    CHECK(!isValidObjectPath(""));
+    CHECK(!isValidObjectPath("/"));
+    CHECK(!isValidObjectPath("/org/bluez/"));
+    CHECK(!isValidObjectPath("org/bluez/hci0"));
+    CHECK(!isValidObjectPath("/org//bluez"));
+    CHECK(!isValidObjectPath("/org/bluez/hci-0"));
+    CHECK(!isValidObjectPath(std::string(260U, 'a').insert(0, "/")));
+
+    CHECK(sanitizeDisplayText("  AirPods\n\t\x7F Pro  ") == "AirPods Pro");
+    CHECK(sanitizeDisplayText("Bad\xE2\x80\xAE\xE2\x80\x8E\xE2\x81\xA6Name") == "BadName");
+    // Stray UTF-8 continuation bytes, overlong UTF-8, surrogate UTF-8, C1 controls, and mid-string truncation.
+    CHECK(
+        sanitizeDisplayText(
+            "A\x80\xBF\xC0\xAF\xED\xA0\x80\xF5\x80\x80\x80\xC2\x80\xC2\x9F"
+            "B"
+        )
+        == "AB"
+    );
+    CHECK(sanitizeDisplayText("ok\xC3z") == "okz");
+    const std::string utf8Multi = "Cafe\xC3\xA9\xE2\x82\xAC\xF0\x9F\x8E\xA7";
+    CHECK(sanitizeDisplayText(utf8Multi, 5U) == "Cafe");
+    CHECK(sanitizeDisplayText(utf8Multi, 7U) == "Cafe\xC3\xA9");
+    CHECK(sanitizeDisplayText(utf8Multi, 10U) == "Cafe\xC3\xA9\xE2\x82\xAC");
+    CHECK(sanitizeDisplayText(utf8Multi, 12U) == "Cafe\xC3\xA9\xE2\x82\xAC");
+
+    DeviceSnapshot d{};
+    CHECK(displayNameForDevice(d) == "Unknown Device");
+    d.address = "AA:BB:CC:DD:EE:FF";
+    CHECK(displayNameForDevice(d) == "AA:BB:CC:DD:EE:FF");
+    d.name = "Raw\nName";
+    CHECK(displayNameForDevice(d) == "RawName");
+    d.alias = "  Nice Alias  ";
+    CHECK(displayNameForDevice(d) == "Nice Alias");
+
+    CHECK(formatRssiLabel(std::nullopt).empty());
+    CHECK(formatRssiLabel(static_cast<std::int16_t>(-45)) == "-45 dBm");
+    CHECK(formatBatteryLabel(std::nullopt).empty());
+    CHECK(formatBatteryLabel(static_cast<std::uint8_t>(85)) == "85%");
+    CHECK(formatBatteryLabel(static_cast<std::uint8_t>(150)) == "100%");
+
+    CHECK(iconNameForDevice("custom-icon", 0U) == "custom-icon");
+    CHECK(iconNameForDevice("", 0x01U << 8U) == "computer");
+    CHECK(iconNameForDevice("", 0x02U << 8U) == "phone");
+    CHECK(iconNameForDevice("", (0x04U << 8U) | (0x05U << 2U)) == "audio-speakers");
+    CHECK(iconNameForDevice("", (0x04U << 8U) | (0x04U << 2U)) == "audio-headphones");
+    CHECK(iconNameForDevice("", (0x05U << 8U) | (0x10U << 2U)) == "input-keyboard");
+    CHECK(iconNameForDevice("", (0x05U << 8U) | (0x20U << 2U)) == "input-mouse");
+    CHECK(iconNameForDevice("", (0x05U << 8U) | (0x01U << 2U)) == "input-gaming");
+    CHECK(iconNameForDevice("", 0x1FU << 8U) == "bluetooth");
+
+    CHECK(trayIconName(TrayVisualState::Unavailable) == "bluetooth-offline");
+    CHECK(trayIconName(TrayVisualState::Disabled) == "bluetooth-disabled");
+    CHECK(trayIconName(TrayVisualState::Ready) == "bluetooth-active");
+    CHECK(trayIconName(TrayVisualState::Discovering) == "bluetooth-active");
+    CHECK(trayIconName(TrayVisualState::Connected) == "bluetooth-active");
+
+    CHECK(trayStatusString(TrayVisualState::Unavailable) == "Passive");
+    CHECK(trayStatusString(TrayVisualState::Disabled) == "Passive");
+    CHECK(trayStatusString(TrayVisualState::Ready) == "Active");
+    CHECK(trayStatusString(TrayVisualState::Discovering) == "Active");
+    CHECK(trayStatusString(TrayVisualState::Connected) == "Active");
+  }
+
+  void testStateModelAndStableMenu() {
+    AppletStateModel model;
+    CHECK(!model.daemonAvailable());
+    CHECK(model.visualState() == TrayVisualState::Unavailable);
+    CHECK(model.tooltipTitle() == "Bluetooth Unavailable");
+    CHECK(model.tooltipBody().contains("offline"));
+    CHECK(!model.activeAdapter().has_value());
+
+    model.setDaemonAvailable(true);
+    CHECK(model.daemonAvailable());
+    CHECK(model.visualState() == TrayVisualState::Unavailable);
+    CHECK(model.tooltipBody() == "No Bluetooth adapter detected");
+
+    // Repeated call with same availability must be no-op.
+    const auto revBefore = model.menuRevision();
+    model.setDaemonAvailable(true);
+    CHECK(model.menuRevision() == revBefore);
+
+    AdapterSnapshot hci1{
+        .path = "/org/bluez/hci1",
+        .address = "11:22:33:44:55:66",
+        .alias = "hci1",
+        .powered = false,
+    };
+    AdapterSnapshot hci10{
+        .path = "/org/bluez/hci10",
+        .address = "AA:BB:CC:DD:EE:00",
+        .alias = "hci10",
+        .powered = true,
+    };
+    model.setAdapters({hci10, hci1});
+    // Set identical adapters -> no-op
+    const auto revAdapters = model.menuRevision();
+    model.setAdapters({hci1, hci10});
+    CHECK(model.menuRevision() == revAdapters);
+    CHECK(model.adapters().size() == 2U);
+    CHECK(model.activeAdapter()->path == "/org/bluez/hci1");
+    CHECK(model.visualState() == TrayVisualState::Disabled);
+    CHECK(model.tooltipTitle() == "Bluetooth Off");
+    CHECK(model.tooltipBody().contains("powered off"));
+
+    DeviceSnapshot devHci10{
+        .path = "/org/bluez/hci10/dev_6C_12_70_1E_F8_90",
+        .adapterPath = "",
+        .address = "6C:12:70:1E:F8:90",
+        .alias = "AirPods Pro 2",
+        .paired = true,
+        .connected = true,
+        .batteryPct = static_cast<std::uint8_t>(92),
+    };
+    DeviceSnapshot devHci1{
+        .path = "/org/bluez/hci1/dev_00_11_22_33_44_55",
+        .adapterPath = "/org/bluez/hci1",
+        .address = "00:11:22:33:44:55",
+        .name = "Keychron",
+        .paired = true,
+        .connected = false,
+    };
+    model.setDevices({devHci10, devHci1});
+    model.setDevices({devHci10, devHci1}); // idempotent no-op
+    model.selectAdapter("/org/bluez/hci10");
+    CHECK(model.activeAdapter()->path == "/org/bluez/hci10");
+    model.selectAdapter("/org/bluez/hci10"); // idempotent no-op
+    // Exercise equality & rank comparisons with unnamed device and >12 available devices
+    DeviceSnapshot unnamed{};
+    unnamed.path = "/org/bluez/hci1/dev_ZZ";
+    CHECK(deviceCategoryRank(unnamed) == 3);
+    CHECK(deviceCategoryRank(devHci10) == 0);
+    CHECK(unnamed == unnamed);
+    CHECK(hci1 == hci1);
+
+    // Prefix bug regression: removing hci1 MUST NOT remove hci10's device!
+    model.removeAdapter("/org/bluez/hci1");
+    model.removeAdapter("/org/bluez/hci1"); // missing -> no-op
+    CHECK(model.adapters().size() == 1U);
+    CHECK(model.allDevices().size() == 1U);
+    CHECK(model.allDevices().front().path == devHci10.path);
+    CHECK(model.activeAdapter()->path == "/org/bluez/hci10");
+    CHECK(model.visualState() == TrayVisualState::Connected);
+    CHECK(model.tooltipTitle() == "Bluetooth Connected (1)");
+    CHECK(model.tooltipBody().contains("AirPods Pro 2 (92%)"));
+
+    // Test upsertAdapter adding a new adapter & updating an existing one cleanly
+    AdapterSnapshot hci2{.path = "/org/bluez/hci2", .address = "BB:CC:DD:EE:FF:00", .powered = true};
+    model.upsertAdapter(hci2);
+    model.upsertAdapter(hci2); // idempotent no-op
+    CHECK(model.adapters().size() == 2U);
+    model.removeAdapter("/org/bluez/hci2");
+
+    // Record stable menu IDs for AirPods actions before adding more devices.
+    std::int32_t airpodsDiscId = -1;
+    std::int32_t airpodsForgetId = -1;
+    for (const auto& child : model.menuTree().children) {
+      if (child.label.contains("AirPods")) {
+        for (const auto& sub : child.children) {
+          if (sub.actionKind == MenuActionKind::DisconnectDevice) {
+            airpodsDiscId = sub.id;
+          } else if (sub.actionKind == MenuActionKind::ForgetDevice) {
+            airpodsForgetId = sub.id;
+          }
+        }
+      }
+    }
+    CHECK(airpodsDiscId >= 100);
+    CHECK(airpodsForgetId >= 100);
+
+    // Upsert new available & paired devices and verify stable IDs do not shift.
+    DeviceSnapshot newDev{
+        .path = "/org/bluez/hci10/dev_22_33_44_55_66_77",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "22:33:44:55:66:77",
+        .alias = "Alpha Headset",
+        .paired = true,
+        .connected = false,
+    };
+    DeviceSnapshot scanDev{
+        .path = "/org/bluez/hci10/dev_33_44_55_66_77_88",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "33:44:55:66:77:88",
+        .name = "Nearby Speaker",
+        .paired = false,
+        .connected = false,
+        .rssi = static_cast<std::int16_t>(-60),
+    };
+    model.upsertDevice(newDev);
+    model.upsertDevice(scanDev);
+    CHECK(model.findDevice(scanDev.path).has_value());
+    CHECK(!model.findDevice("/org/bluez/missing").has_value());
+
+    const auto actDisc = model.resolveMenuAction(airpodsDiscId);
+    const auto actForget = model.resolveMenuAction(airpodsForgetId);
+    CHECK(actDisc.has_value());
+    CHECK(actDisc->kind == MenuActionKind::DisconnectDevice);
+    CHECK(actDisc->targetPath == devHci10.path);
+    CHECK(actForget.has_value());
+    CHECK(actForget->kind == MenuActionKind::ForgetDevice);
+    CHECK(actForget->targetPath == devHci10.path);
+    CHECK(!model.resolveMenuAction(-99).has_value());
+
+    // RSSI-only update changes device, triggers filter test, and keeps stable IDs.
+    scanDev.rssi = static_cast<std::int16_t>(-58);
+    model.upsertDevice(scanDev);
+    const auto filtered = filterDevices(model.allDevices(), "alpha", true);
+    CHECK(filtered.size() == 1U);
+    CHECK(filtered.front().path == newDev.path);
+    CHECK(filterDevices(model.allDevices(), "77:88", false).size() == 1U);
+
+    // Disconnect AirPods & enable Discovery -> Ready -> Discovering transitions.
+    devHci10.connected = false;
+    model.upsertDevice(devHci10);
+    CHECK(model.visualState() == TrayVisualState::Ready);
+    CHECK(model.tooltipTitle() == "Bluetooth On");
+    CHECK(model.tooltipBody() == "No connected devices");
+
+    hci10.discovering = true;
+    model.upsertAdapter(hci10);
+    CHECK(model.visualState() == TrayVisualState::Discovering);
+    CHECK(model.tooltipTitle() == "Bluetooth Scanning...");
+    CHECK(model.tooltipBody().contains("Scanning"));
+
+    // Power off adapter -> paired device menu row stays enabled so Forget Device works while off.
+    hci10.powered = false;
+    hci10.discovering = false;
+    model.upsertAdapter(hci10);
+    bool foundPairedSubmenu = false;
+    for (const auto& child : model.menuTree().children) {
+      if (child.label.contains("AirPods Pro 2 [Paired]")) {
+        foundPairedSubmenu = true;
+        CHECK(child.enabled);
+        CHECK(child.children.size() == 2U);
+        CHECK(!child.children[0].enabled); // Connect disabled when powered off
+        CHECK(child.children[1].enabled);  // Forget enabled even when powered off
+      }
+    }
+    CHECK(foundPairedSubmenu);
+
+    // Powered-off adapter with empty alias (and sanitized control-only alias) falls back to address.
+    AdapterSnapshot offEmptyAlias{
+        .path = "/org/bluez/hci3",
+        .address = "CC:DD:EE:FF:00:11",
+        .alias = "",
+        .powered = false,
+    };
+    model.upsertAdapter(offEmptyAlias);
+    model.selectAdapter("/org/bluez/hci3");
+    CHECK(model.tooltipBody() == "CC:DD:EE:FF:00:11 is powered off");
+    CHECK(model.menuTree().children[0].label == "Adapter: CC:DD:EE:FF:00:11");
+    offEmptyAlias.alias = "  \nMy\tAdapter  ";
+    model.upsertAdapter(offEmptyAlias);
+    CHECK(model.tooltipBody() == "MyAdapter is powered off");
+    CHECK(model.menuTree().children[0].label == "Adapter: MyAdapter");
+    model.removeAdapter("/org/bluez/hci3");
+    model.selectAdapter("/org/bluez/hci10");
+
+    model.selectAdapter("/org/bluez/missing");
+    model.removeDevice("/org/bluez/missing");
+    model.removeDevice(scanDev.path);
+    model.setStatusBanner("Banner ok", false);
+    CHECK(model.statusMessage() == "Banner ok");
+    CHECK(!model.statusIsError());
+    model.setStatusBanner("Banner ok", false);
+    model.setStatusBanner("Error notice", true);
+    CHECK(model.statusIsError());
+
+    model.setDaemonAvailable(false);
+    CHECK(!model.daemonAvailable());
+    CHECK(model.allDevices().empty());
+  }
+
+} // namespace
+
+int main() {
+  testCliParsing();
+  testValidationAndFormatting();
+  testStateModelAndStableMenu();
+  (void)std::printf("test_applet_model: ALL PASSED\n");
+  return 0;
+}
