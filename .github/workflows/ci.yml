@@ -77,24 +77,59 @@ jobs:
             rm -f /tmp/msan_probe.cpp /tmp/msan_probe
           fi
 
-  linux-valgrind-profile:
-    name: Linux Valgrind, Doxygen & Security Scan
+  linux-valgrind-daemon:
+    name: Linux Valgrind (Daemon)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     container:
       image: fedora:44
     steps:
-      - name: Install dependencies, Valgrind, Doxygen, and security scanners
+      - name: Install dependencies and Valgrind
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            git clang lld meson ninja-build pkgconf-pkg-config dbus-devel dbus-daemon qt6-qtbase-devel \
-            valgrind valgrind-scripts doxygen cppcheck clang-tools-extra python3 gcc-c++
+            git clang lld meson ninja-build pkgconf-pkg-config dbus-devel dbus-daemon \
+            valgrind valgrind-scripts gcc-c++
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Run Valgrind Memcheck/Callgrind/Massif, strict Doxygen, and security scan
+      - name: Run daemon Valgrind Memcheck/Callgrind/Massif
         run: |
           ulimit -n 65536
           CXX=clang++ ./tools/run_valgrind.sh build-valgrind
+
+  linux-valgrind-applet:
+    name: Linux Valgrind (Applet)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: fedora:44
+    steps:
+      - name: Install dependencies, Qt6, and Valgrind
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            git clang lld meson ninja-build pkgconf-pkg-config dbus-devel dbus-daemon qt6-qtbase-devel \
+            valgrind valgrind-scripts python3 gcc-c++
+          dbus-uuidgen --ensure
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Run applet Valgrind Memcheck/Callgrind/Massif
+        run: |
+          ulimit -n 65536
           CXX=clang++ ./tools/run_applet_valgrind.sh build-applet-valgrind
+
+  linux-docs-security:
+    name: Linux Doxygen & Security Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: fedora:44
+    steps:
+      - name: Install dependencies, Doxygen, and security scanners
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            git clang lld meson ninja-build pkgconf-pkg-config dbus-devel qt6-qtbase-devel \
+            doxygen cppcheck clang-tools-extra python3 gcc-c++
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Run strict Doxygen and security scan
+        run: |
           doxygen Doxyfile
           rm -rf build-docs
           CXX=clang++ ./tools/check_security.sh build-sec
@@ -330,6 +365,7 @@ jobs:
             cp -R "$REPO_DIR/ports/comms/bsdbluez-applet/"* /usr/ports/comms/bsdbluez-applet/
             git -C /usr/ports add --sparse comms/bsdbluezd comms/bsdbluez-applet || \
               git -C /usr/ports add comms/bsdbluezd comms/bsdbluez-applet
+            git -C /usr/ports -c user.name=ci -c user.email=ci@localhost commit -q -m "comms: stage bsdbluezd and bsdbluez-applet"
             DEVELOPER=yes portlint -AC /usr/ports/comms/bsdbluezd
             DEVELOPER=yes portlint -AC /usr/ports/comms/bsdbluez-applet
 
