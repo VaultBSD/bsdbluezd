@@ -103,10 +103,16 @@ model_obj = custom_target(
   ] + pure_mod_flags,
 )
 
+types_pcm_dep = declare_dependency(
+  sources: [types_pcm],
+  compile_args: ['-fprebuilt-module-path=' + mods_dir],
+)
+
 applet_model_lib = static_library(
   'bsdbluez_applet_model',
-  [types_obj, model_obj],
-  dependencies: [threads_dep],
+  [types_obj, model_obj, 'src/cli.cpp'],
+  cpp_args: common_cpp_args + ['-fprebuilt-module-path=' + mods_dir],
+  dependencies: [threads_dep, cli11_dep, types_pcm_dep],
 )
 
 applet_model_dep = declare_dependency(

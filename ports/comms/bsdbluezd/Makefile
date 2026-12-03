@@ -13,6 +13,7 @@ WWW=		https://github.com/VaultBSD/bsdbluezd
 LICENSE=	BSD3CLAUSE
 LICENSE_FILE=	${WRKSRC}/LICENSE
 
+BUILD_DEPENDS=	cli11>0:devel/cli11
 LIB_DEPENDS=	libdbus-1.so:devel/dbus
 
 USES=		compiler:c++23-lang meson pkgconfig

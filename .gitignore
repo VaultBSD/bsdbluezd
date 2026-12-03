@@ -11,3 +11,6 @@ compile_commands.json
 dl/
 release-artifacts/
 release-upload/
+subprojects/CLI11-*
+subprojects/packagecache/
+subprojects/.wraplock

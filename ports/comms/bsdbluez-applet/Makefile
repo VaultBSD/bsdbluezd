@@ -13,6 +13,7 @@ WWW=		https://github.com/VaultBSD/bsdbluezd
 LICENSE=	BSD3CLAUSE
 LICENSE_FILE=	${WRKSRC}/LICENSE
 
+BUILD_DEPENDS=	cli11>0:devel/cli11
 RUN_DEPENDS=	bsdbluezd>=${DISTVERSION}:comms/bsdbluezd
 
 USES=		compiler:c++23-lang desktop-file-utils meson pkgconfig python:build qt:6

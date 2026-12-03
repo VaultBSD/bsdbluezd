@@ -56,7 +56,7 @@ if not get_option('msan')
     files('bench_applet.cpp'),
     cpp_args: qt_mod_impl_args,
     link_args: common_link_args,
-    dependencies: [applet_dep],
+    dependencies: [applet_dep, cli11_dep],
   )
   test('applet_bench_smoke', t_applet_bench, suite: ['qt', 'bench'], args: ['--quick'], env: ['QT_QPA_PLATFORM=offscreen'], timeout: 60)
 endif

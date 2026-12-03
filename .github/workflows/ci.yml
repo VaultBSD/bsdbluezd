@@ -22,7 +22,7 @@ jobs:
     steps:
       - name: Install toolchain, Qt6, and D-Bus dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang llvm lld meson ninja pkgconf dbus qt6-base python
+          pacman -Syu --noconfirm --needed base-devel git clang llvm lld meson ninja pkgconf dbus qt6-base cli11 python
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Build, test, and enforce >=95% daemon & applet coverage
@@ -45,7 +45,7 @@ jobs:
     steps:
       - name: Install toolchain, Qt6, and D-Bus dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base python util-linux
+          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base cli11 python util-linux
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Run sanitizers
@@ -87,7 +87,7 @@ jobs:
       - name: Install dependencies and Valgrind
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            git clang lld meson ninja-build pkgconf-pkg-config dbus-devel dbus-daemon \
+            git clang lld meson ninja-build pkgconf-pkg-config cli11-devel dbus-devel dbus-daemon \
             valgrind valgrind-scripts gcc-c++
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -106,7 +106,7 @@ jobs:
       - name: Install dependencies, Qt6, and Valgrind
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            git clang lld meson ninja-build pkgconf-pkg-config dbus-devel dbus-daemon qt6-qtbase-devel \
+            git clang lld meson ninja-build pkgconf-pkg-config cli11-devel dbus-devel dbus-daemon qt6-qtbase-devel \
             valgrind valgrind-scripts python3 gcc-c++
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -125,7 +125,7 @@ jobs:
       - name: Install dependencies, Doxygen, and security scanners
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            git clang lld meson ninja-build pkgconf-pkg-config dbus-devel qt6-qtbase-devel \
+            git clang lld meson ninja-build pkgconf-pkg-config cli11-devel dbus-devel qt6-qtbase-devel \
             doxygen cppcheck clang-tools-extra python3 gcc-c++
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Run strict Doxygen and security scan
@@ -142,7 +142,7 @@ jobs:
     steps:
       - name: Install Clang/LibFuzzer and Qt6 dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base python
+          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base cli11 python
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Run Clang LibFuzzer targets
         run: |
@@ -156,7 +156,7 @@ jobs:
     steps:
       - name: Install Clang and Qt6 tooling
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base python
+          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base cli11 python
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Build and verify formatting, clang-tidy, and clangd
         run: |
@@ -213,7 +213,7 @@ jobs:
           cpu: 4
           sync: rsync
           cache-after-prepare: true
-          cache-after-prepare-key-suffix: bsdbluezd-${{ matrix.slug }}-v2
+          cache-after-prepare-key-suffix: bsdbluezd-${{ matrix.slug }}-v3
           prepare: |
             set -eu
             export ASSUME_ALWAYS_YES=yes
@@ -275,7 +275,7 @@ jobs:
               pkg-static clean -a -y
             else
               pkg update -q
-              pkg install -y pkg git-lite meson ninja pkgconf dbus qt6-base desktop-file-utils python3 bash perl5 p5-libwww
+              pkg install -y pkg git-lite meson ninja pkgconf dbus qt6-base cli11 desktop-file-utils python3 bash perl5 p5-libwww
               dbus-uuidgen --ensure
               if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
                 rm -rf /usr/ports
@@ -331,7 +331,7 @@ jobs:
 
             if [ "$TARGET_ABI" = "FreeBSD:16:amd64" ]; then
               pkg update -f
-              pkg install -y git-lite meson ninja pkgconf dbus qt6-base desktop-file-utils python3 bash perl5 p5-libwww
+              pkg install -y git-lite meson ninja pkgconf dbus qt6-base cli11 desktop-file-utils python3 bash perl5 p5-libwww
               dbus-uuidgen --ensure
               if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
                 rm -rf /usr/ports

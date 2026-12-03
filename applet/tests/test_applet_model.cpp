@@ -79,7 +79,34 @@ namespace {
       const std::array<const char*, 2> args{"bsdbluez-applet", "--bus"};
       const auto cfg = parseAppletArgs(args);
       CHECK(!cfg.has_value());
-      CHECK(cfg.error().message.contains("missing value"));
+      CHECK(!cfg.error().message.empty());
+      CHECK(cfg.error().message.contains("--bus"));
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "--window", "--tray-only"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->trayOnly);
+      CHECK(!cfg->startWindow);
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "--tray-only", "--window"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->startWindow);
+      CHECK(!cfg->trayOnly);
+    }
+    {
+      const std::array<const char*, 2> args{"bsdbluez-applet", "--window=false"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(!cfg->startWindow);
+      CHECK(cfg->trayOnly);
+    }
+    {
+      const auto cfg = parseAppletArgs(std::span<const char* const>{});
+      CHECK(cfg.has_value());
+      CHECK(cfg->bluezBus == BusMode::System);
     }
     {
       const std::array<const char*, 3> args{"bsdbluez-applet", "--bus", "invalid"};
