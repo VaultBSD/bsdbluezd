@@ -162,7 +162,7 @@ jobs:
           ninja -C build
           ./tools/check_quality.sh build
 
-  freebsd-build-test-and-port:
+  freebsd-build-and-test:
     name: FreeBSD (${{ matrix.target }})
     runs-on: ubuntu-latest
     strategy:
@@ -203,7 +203,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
-      - name: Build, test, and QA FreeBSD port (${{ matrix.target }})
+      - name: Build and test on FreeBSD (${{ matrix.target }})
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1
         with:
           release: "15.1"
@@ -275,13 +275,6 @@ jobs:
               pkg update -q
               pkg install -y pkg git-lite meson ninja pkgconf dbus qt6-base cli11 desktop-file-utils python3 bash perl5 p5-libwww
               dbus-uuidgen --ensure
-              if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
-                rm -rf /usr/ports
-                git clone --depth=1 https://git.FreeBSD.org/ports.git /usr/ports
-              fi
-              sed '1s|^#!.*|#!/usr/local/bin/perl|' \
-                /usr/ports/ports-mgmt/portlint/src/portlint.pl > /usr/local/bin/portlint
-              chmod 0755 /usr/local/bin/portlint
 
               if [ -n "$BASE_REPO" ]; then
                 mkdir -p /usr/local/etc/pkg/repos
@@ -331,24 +324,9 @@ jobs:
               pkg update -f
               pkg install -y git-lite meson ninja pkgconf dbus qt6-base cli11 desktop-file-utils python3 bash perl5 p5-libwww
               dbus-uuidgen --ensure
-              if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
-                rm -rf /usr/ports
-                git clone --depth=1 https://git.FreeBSD.org/ports.git /usr/ports
-              fi
-              sed '1s|^#!.*|#!/usr/local/bin/perl|' \
-                /usr/ports/ports-mgmt/portlint/src/portlint.pl > /usr/local/bin/portlint
-              chmod 0755 /usr/local/bin/portlint
             fi
 
             git config --global --add safe.directory "$REPO_DIR"
-            git config --global --add safe.directory /usr/ports
-
-            PORT_VER=$(make -C ports/comms/bsdbluezd -V DISTVERSION)
-            APPLET_PORT_VER=$(make -C ports/comms/bsdbluez-applet -V DISTVERSION)
-            test "$PORT_VER" = "$APPLET_PORT_VER"
-            TARBALL="/tmp/bsdbluezd-${PORT_VER}.tar.gz"
-            git archive --format=tar.gz --prefix="bsdbluezd-${PORT_VER}/" -o "$TARBALL" HEAD || \
-              tar -czf "$TARBALL" --exclude='.git' --exclude='build*' -s ",^,bsdbluezd-${PORT_VER}/," .
 
             CXX=c++ meson setup build-fbsd -Dapplet=true
             ninja -C build-fbsd
@@ -358,40 +336,3 @@ jobs:
               pkg install -y valgrind || pkg install -y valgrind-devel
               CXX=c++ ./tools/run_valgrind.sh build-fbsd-vg
             fi
-
-            rm -rf /usr/ports/comms/bsdbluezd /usr/ports/comms/bsdbluez-applet
-            mkdir -p /usr/ports/comms/bsdbluezd /usr/ports/comms/bsdbluez-applet /usr/ports/packages
-            cp -R "$REPO_DIR/ports/comms/bsdbluezd/"* /usr/ports/comms/bsdbluezd/
-            cp -R "$REPO_DIR/ports/comms/bsdbluez-applet/"* /usr/ports/comms/bsdbluez-applet/
-            git -C /usr/ports add --sparse comms/bsdbluezd comms/bsdbluez-applet || \
-              git -C /usr/ports add comms/bsdbluezd comms/bsdbluez-applet
-            git -C /usr/ports -c user.name=ci -c user.email=ci@localhost commit -q -m "comms: stage bsdbluezd and bsdbluez-applet"
-            DEVELOPER=yes portlint -AC /usr/ports/comms/bsdbluezd
-            DEVELOPER=yes portlint -AC /usr/ports/comms/bsdbluez-applet
-
-            make -C /usr/ports/comms/bsdbluezd PORTSDIR=/usr/ports \
-              BSDBLUEZD_LOCAL_TARBALL="$TARBALL" \
-              DISTINFO_FILE=/dev/null DISABLE_SIZE=yes NO_CHECKSUM=yes \
-              DEVELOPER=yes BATCH=yes clean stage check-plist stage-qa package
-
-            PKG_FILE=$(make -C /usr/ports/comms/bsdbluezd PORTSDIR=/usr/ports -V WRKDIR_PKGFILE)
-            test -n "$PKG_FILE" && test -f "$PKG_FILE"
-            tar -xOf "$PKG_FILE" +COMPACT_MANIFEST | grep -Eq "\"abi\"[[:space:]]*:[[:space:]]*\"${TARGET_ABI}\""
-            pkg add -f "$PKG_FILE"
-
-            make -C /usr/ports/comms/bsdbluez-applet PORTSDIR=/usr/ports \
-              BSDBLUEZD_LOCAL_TARBALL="$TARBALL" \
-              DISTINFO_FILE=/dev/null DISABLE_SIZE=yes NO_CHECKSUM=yes \
-              DEVELOPER=yes BATCH=yes clean stage check-plist stage-qa package
-
-            APPLET_PKG=$(make -C /usr/ports/comms/bsdbluez-applet PORTSDIR=/usr/ports -V WRKDIR_PKGFILE)
-            test -n "$APPLET_PKG" && test -f "$APPLET_PKG"
-            tar -xOf "$APPLET_PKG" +COMPACT_MANIFEST | grep -Eq "\"abi\"[[:space:]]*:[[:space:]]*\"${TARGET_ABI}\""
-            pkg add -f "$APPLET_PKG"
-
-            pkg check -d bsdbluezd bsdbluez-applet
-            /usr/local/sbin/bsdbluezd --version
-            QT_QPA_PLATFORM=offscreen /usr/local/bin/bsdbluez-applet --version
-            pkg delete -y bsdbluez-applet bsdbluezd
-            make -C /usr/ports/comms/bsdbluez-applet PORTSDIR=/usr/ports clean
-            make -C /usr/ports/comms/bsdbluezd PORTSDIR=/usr/ports clean

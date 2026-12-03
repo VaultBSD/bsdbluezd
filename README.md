@@ -91,7 +91,7 @@ CXX=clang++ FUZZ_SECONDS=15 ./tools/run_fuzzers.sh build-fuzz
 doxygen Doxyfile
 ```
 
-### FreeBSD Native & Port Build
+### FreeBSD Native Build
 
 ```sh
 CXX=c++ meson setup build-fbsd -Dapplet=true
@@ -99,14 +99,14 @@ ninja -C build-fbsd
 QT_QPA_PLATFORM=offscreen meson test -C build-fbsd --print-errorlogs
 ```
 
-Enable the daemon via `rc.conf(5)` once installed from pkg / FreeBSD ports (`comms/bsdbluezd` and `comms/bsdbluez-applet`):
+Enable the daemon via `rc.conf(5)` once installed from the VaultBSD pkg repository:
 
 ```sh
 sysrc bsdbluezd_enable=YES
 service bsdbluezd start
 ```
 
-`comms/bsdbluez-applet` depends on `comms/bsdbluezd` and installs `bin/bsdbluez-applet`, the desktop entry, XDG autostart entry, and `bsdbluez-applet(1)`.
+The FreeBSD ports (`comms/bsdbluezd` and `comms/bsdbluez-applet`) now live in the VaultBSD/ports tree, are built with poudriere and published to the VaultBSD pkg repository (see https://ports.vaultbsd.org/README.md). `comms/bsdbluez-applet` depends on `comms/bsdbluezd` and installs `bin/bsdbluez-applet`, the desktop entry, XDG autostart entry, and `bsdbluez-applet(1)`. This repository only contains the source; build it directly with meson as shown above.
 
 ## Verification Summary
 
@@ -122,7 +122,7 @@ service bsdbluezd start
 | Valgrind Memcheck (Fedora 44 / Valgrind 3.27.1) | **0 errors, 0 definite/indirect leaks** across all `9` daemon test binaries and `test_applet_model` (`2,690` allocs/frees, `377,950` bytes) |
 | Valgrind Callgrind / Massif (Fedora 44 / Valgrind 3.27.1) | Daemon `bench_profile` (50k iters): `200,092,391 Ir`, `80.89 KiB` (`82,832 B`) peak heap; Applet `bench_applet --quick` (59 cases): `997,042,045 Ir`, `6.609 MiB` peak heap (snapshot 77) |
 | Release Benchmarks (`-O2`, Clang 23.1.5) | `bench_profile` **7.05 ms** for 50,000 iterations (**141.0 ns/iter**); `bench_applet --quick` all `59` cases pass (`types::parseAppletArgs` `2064.1 ns/iter`, `types::isValidObjectPath` `19.3 ns/iter`, `model::tooltipBody` `241.0 ns/iter`, `ui::MainWindow::renderModel(20)` `933.3 us/iter`) |
-| FreeBSD 15.1 (Clang 19.1.7 + Qt 6.11.3) | `14/14` Meson tests passing against `cli11 2.7.2`; `comms/bsdbluezd` port `portlint -AC` + `stage`/`check-plist`/`stage-qa`/`package` clean |
+| FreeBSD 15.1 (`flowx13`, Clang 19.1.7 + Qt 6.11.3) | `14/14` Meson tests passing against `cli11 2.7.2` |
 | Physical Hardware E2E (`ubt0hci` `B0:60:88:AE:1B:C1`) | Verified Capsicum `STAT=SC` + Casper `system.pwd`/`system.grp`, `/etc/bluetooth/hcsecd.conf` AirPods Pro 2 (`6C:12:70:1E:F8:90`) import, live `Discoverable` & `Powered` toggling in `hccontrol read_scan_enable`, `StartDiscovery`/`StopDiscovery`, `AgentManager1`, and live `bsdbluez-applet` `SNI` (`/StatusNotifierItem`), `DBusMenu` (`/MenuBar`), `AirPods Pro 2`, `Discovering=true`, and clean `Quit` exit `0` |
 
 ## License

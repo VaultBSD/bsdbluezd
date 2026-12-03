@@ -1,7 +1,0 @@
-@sample etc/bsdbluezd/bsdbluezd.conf.sample
-sbin/bsdbluezd
-share/dbus-1/system-services/org.bluez.service
-share/dbus-1/system.d/org.bluez.conf
-share/man/man8/bsdbluezd.8.gz
-share/polkit-1/actions/org.vaultbsd.bsdbluezd.policy
-@dir(root,wheel,0700) /var/db/bsdbluezd
