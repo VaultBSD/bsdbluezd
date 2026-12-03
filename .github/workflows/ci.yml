@@ -1,9 +1,7 @@
 name: CI
 
+# Automatic CI triggers disabled until requested to re-enable by the user.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 concurrency:
