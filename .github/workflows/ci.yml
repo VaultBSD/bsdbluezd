@@ -18,17 +18,23 @@ jobs:
     name: Linux Clang Build & Coverage (>=95%)
     runs-on: [self-hosted, linux, podman]
     container:
-      image: archlinux:latest
+      image: localhost/vaultbsd-ci-arch:c3cef8219cc5
     steps:
-      - name: Install toolchain, Qt6, and D-Bus dependencies
+      - name: Ensure toolchain, Qt6, and D-Bus dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang llvm lld meson ninja pkgconf dbus qt6-base cli11 python
+          pkgs=(base-devel git clang llvm lld meson ninja pkgconf dbus qt6-base cli11 python)
+          pacman -Q "${pkgs[@]}" >/dev/null 2>&1 || pacman -Syu --noconfirm --needed "${pkgs[@]}"
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Build, test, and enforce >=95% daemon & applet coverage
         run: |
           id -u ci >/dev/null 2>&1 || useradd -m -s /bin/bash ci
-          chown -R ci:ci .
+          export CCACHE_DIR=/var/cache/ci/ccache/bsdbluezd-arch-cov
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_MAXSIZE=5G
+          mkdir -p "$CCACHE_DIR"
+          chown -R ci:ci "$CCACHE_DIR" .
           su -s /bin/bash ci -c "cd '$(pwd)' && CXX=clang++ ./tools/check_coverage.sh build-cov"
           su -s /bin/bash ci -c "cd '$(pwd)' && CXX=clang++ QT_QPA_PLATFORM=offscreen ./tools/check_applet_coverage.sh build-cov-applet"
 
@@ -36,22 +42,28 @@ jobs:
     name: Linux Sanitizers (${{ matrix.profile }})
     runs-on: [self-hosted, linux, podman]
     container:
-      image: archlinux:latest
+      image: localhost/vaultbsd-ci-arch:c3cef8219cc5
       options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
     strategy:
       fail-fast: false
       matrix:
         profile: [asan-ubsan, tsan, msan]
     steps:
-      - name: Install toolchain, Qt6, and D-Bus dependencies
+      - name: Ensure toolchain, Qt6, and D-Bus dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base cli11 python util-linux
+          pkgs=(base-devel git clang lld meson ninja pkgconf dbus qt6-base cli11 python util-linux)
+          pacman -Q "${pkgs[@]}" >/dev/null 2>&1 || pacman -Syu --noconfirm --needed "${pkgs[@]}"
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Run sanitizers
         env:
           PROFILE: ${{ matrix.profile }}
         run: |
+          export CCACHE_DIR=/var/cache/ci/ccache/bsdbluezd-arch
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_MAXSIZE=5G
+          mkdir -p "$CCACHE_DIR"
           if [ "${PROFILE}" = "asan-ubsan" ]; then
             CXX=clang++ meson setup build-san -Dapplet=true -Db_sanitize=address,undefined -Doptimization=1 -Ddebug=true
             ninja -C build-san
@@ -82,17 +94,24 @@ jobs:
     runs-on: [self-hosted, linux, podman]
     timeout-minutes: 180
     container:
-      image: fedora:44
+      image: localhost/vaultbsd-ci-fedora44:21ed775b71a4
     steps:
-      - name: Install dependencies and Valgrind
+      - name: Ensure dependencies and Valgrind
         run: |
-          dnf install -y --setopt=install_weak_deps=False \
-            git clang lld meson ninja-build pkgconf-pkg-config cli11-devel dbus-devel dbus-daemon \
+          pkgs=(
+            git clang lld meson ninja-build pkgconf-pkg-config cli11-devel dbus-devel dbus-daemon
             valgrind valgrind-scripts gcc-c++
+          )
+          rpm -q --whatprovides "${pkgs[@]}" >/dev/null 2>&1 || dnf install -y --setopt=install_weak_deps=False "${pkgs[@]}"
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Run daemon Valgrind Memcheck/Callgrind/Massif
         run: |
+          export CCACHE_DIR=/var/cache/ci/ccache/bsdbluezd-fedora
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_MAXSIZE=5G
+          mkdir -p "$CCACHE_DIR"
           ulimit -n 65536
           CXX=clang++ ./tools/run_valgrind.sh build-valgrind
 
@@ -101,17 +120,24 @@ jobs:
     runs-on: [self-hosted, linux, podman]
     timeout-minutes: 180
     container:
-      image: fedora:44
+      image: localhost/vaultbsd-ci-fedora44:21ed775b71a4
     steps:
-      - name: Install dependencies, Qt6, and Valgrind
+      - name: Ensure dependencies, Qt6, and Valgrind
         run: |
-          dnf install -y --setopt=install_weak_deps=False \
-            git clang lld meson ninja-build pkgconf-pkg-config cli11-devel dbus-devel dbus-daemon qt6-qtbase-devel \
+          pkgs=(
+            git clang lld meson ninja-build pkgconf-pkg-config cli11-devel dbus-devel dbus-daemon qt6-qtbase-devel
             valgrind valgrind-scripts python3 gcc-c++
+          )
+          rpm -q --whatprovides "${pkgs[@]}" >/dev/null 2>&1 || dnf install -y --setopt=install_weak_deps=False "${pkgs[@]}"
           dbus-uuidgen --ensure
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Run applet Valgrind Memcheck/Callgrind/Massif
         run: |
+          export CCACHE_DIR=/var/cache/ci/ccache/bsdbluezd-fedora
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_MAXSIZE=5G
+          mkdir -p "$CCACHE_DIR"
           ulimit -n 65536
           CXX=clang++ ./tools/run_applet_valgrind.sh build-applet-valgrind
 
@@ -120,16 +146,23 @@ jobs:
     runs-on: [self-hosted, linux, podman]
     timeout-minutes: 180
     container:
-      image: fedora:44
+      image: localhost/vaultbsd-ci-fedora44:21ed775b71a4
     steps:
-      - name: Install dependencies, Doxygen, and security scanners
+      - name: Ensure dependencies, Doxygen, and security scanners
         run: |
-          dnf install -y --setopt=install_weak_deps=False \
-            git clang lld meson ninja-build pkgconf-pkg-config cli11-devel dbus-devel qt6-qtbase-devel \
+          pkgs=(
+            git clang lld meson ninja-build pkgconf-pkg-config cli11-devel dbus-devel qt6-qtbase-devel
             doxygen cppcheck clang-tools-extra python3 gcc-c++
+          )
+          rpm -q --whatprovides "${pkgs[@]}" >/dev/null 2>&1 || dnf install -y --setopt=install_weak_deps=False "${pkgs[@]}"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Run strict Doxygen and security scan
         run: |
+          export CCACHE_DIR=/var/cache/ci/ccache/bsdbluezd-fedora
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_MAXSIZE=5G
+          mkdir -p "$CCACHE_DIR"
           doxygen Doxyfile
           rm -rf build-docs
           CXX=clang++ ./tools/check_security.sh build-sec
@@ -138,35 +171,47 @@ jobs:
     name: Linux LibFuzzer Smoke
     runs-on: [self-hosted, linux, podman]
     container:
-      image: archlinux:latest
+      image: localhost/vaultbsd-ci-arch:c3cef8219cc5
     steps:
-      - name: Install Clang/LibFuzzer and Qt6 dependencies
+      - name: Ensure Clang/LibFuzzer and Qt6 dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base cli11 python
+          pkgs=(base-devel git clang lld meson ninja pkgconf dbus qt6-base cli11 python)
+          pacman -Q "${pkgs[@]}" >/dev/null 2>&1 || pacman -Syu --noconfirm --needed "${pkgs[@]}"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Run Clang LibFuzzer targets
         run: |
+          export CCACHE_DIR=/var/cache/ci/ccache/bsdbluezd-arch
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_MAXSIZE=5G
+          mkdir -p "$CCACHE_DIR"
           CXX=clang++ FUZZ_SECONDS=10 ./tools/run_fuzzers.sh build-fuzz
 
   code-quality:
     name: Format, clang-tidy, and clangd
     runs-on: [self-hosted, linux, podman]
     container:
-      image: archlinux:latest
+      image: localhost/vaultbsd-ci-arch:c3cef8219cc5
     steps:
-      - name: Install Clang and Qt6 tooling
+      - name: Ensure Clang and Qt6 tooling
         run: |
-          pacman -Syu --noconfirm --needed base-devel git clang lld meson ninja pkgconf dbus qt6-base cli11 python
+          pkgs=(base-devel git clang lld meson ninja pkgconf dbus qt6-base cli11 python)
+          pacman -Q "${pkgs[@]}" >/dev/null 2>&1 || pacman -Syu --noconfirm --needed "${pkgs[@]}"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Build and verify formatting, clang-tidy, and clangd
         run: |
+          export CCACHE_DIR=/var/cache/ci/ccache/bsdbluezd-arch
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_MAXSIZE=5G
+          mkdir -p "$CCACHE_DIR"
           CXX=clang++ meson setup build -Dapplet=true
           ninja -C build
           ./tools/check_quality.sh build
 
   freebsd-build-and-test:
     name: FreeBSD (${{ matrix.target }})
-    runs-on: [self-hosted, linux, podman]
+    runs-on: [self-hosted, linux, podman, kvm]
     strategy:
       fail-fast: false
       matrix:
