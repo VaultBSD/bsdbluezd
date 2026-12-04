@@ -1,7 +1,9 @@
 name: CI
 
-# Automatic CI triggers disabled until requested to re-enable by the user.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -14,7 +16,7 @@ permissions:
 jobs:
   linux-coverage:
     name: Linux Clang Build & Coverage (>=95%)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, podman]
     container:
       image: archlinux:latest
     steps:
@@ -32,7 +34,7 @@ jobs:
 
   linux-sanitizers:
     name: Linux Sanitizers (${{ matrix.profile }})
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, podman]
     container:
       image: archlinux:latest
       options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
@@ -77,8 +79,8 @@ jobs:
 
   linux-valgrind-daemon:
     name: Linux Valgrind (Daemon)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: [self-hosted, linux, podman]
+    timeout-minutes: 180
     container:
       image: fedora:44
     steps:
@@ -96,8 +98,8 @@ jobs:
 
   linux-valgrind-applet:
     name: Linux Valgrind (Applet)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: [self-hosted, linux, podman]
+    timeout-minutes: 180
     container:
       image: fedora:44
     steps:
@@ -115,8 +117,8 @@ jobs:
 
   linux-docs-security:
     name: Linux Doxygen & Security Scan
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: [self-hosted, linux, podman]
+    timeout-minutes: 180
     container:
       image: fedora:44
     steps:
@@ -134,7 +136,7 @@ jobs:
 
   linux-fuzz:
     name: Linux LibFuzzer Smoke
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, podman]
     container:
       image: archlinux:latest
     steps:
@@ -148,7 +150,7 @@ jobs:
 
   code-quality:
     name: Format, clang-tidy, and clangd
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, podman]
     container:
       image: archlinux:latest
     steps:
@@ -164,7 +166,7 @@ jobs:
 
   freebsd-build-and-test:
     name: FreeBSD (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, podman]
     strategy:
       fail-fast: false
       matrix:
@@ -211,7 +213,7 @@ jobs:
           cpu: 4
           sync: rsync
           cache-after-prepare: true
-          cache-after-prepare-key-suffix: bsdbluezd-${{ matrix.slug }}-v3
+          cache-after-prepare-key-suffix: bsdbluezd-${{ matrix.slug }}-v4
           prepare: |
             set -eu
             export ASSUME_ALWAYS_YES=yes
