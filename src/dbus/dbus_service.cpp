@@ -220,6 +220,9 @@ namespace bsdbluezd::dbus {
     if (ifaceSv == kDeviceInterface) {
       return handleDevice(msg, path, method);
     }
+    if (ifaceSv == kAudioInterface) {
+      return handleAudio(msg, path, method);
+    }
 
     sendDbusErrorReply(msg, DBUS_ERROR_UNKNOWN_METHOD, "Unknown object path or interface");
     return DBUS_HANDLER_RESULT_HANDLED;
@@ -274,7 +277,7 @@ namespace bsdbluezd::dbus {
       }
       xml = adapterIntrospectionXml(comps);
     } else if (const auto dev = m_manager.getDevice(p)) {
-      xml = deviceIntrospectionXml(dev->battery.present);
+      xml = deviceIntrospectionXml(dev->battery.present, dev->audio.present());
     } else {
       sendDbusErrorReply(msg, DBUS_ERROR_UNKNOWN_OBJECT, "Unknown object path");
       return DBUS_HANDLER_RESULT_HANDLED;
@@ -432,6 +435,8 @@ namespace bsdbluezd::dbus {
         encoded = appendDevicePropertiesDict(&it, *dev);
       } else if (dev.has_value() && ifaceSv == kBatteryInterface && dev->battery.present) {
         encoded = appendBatteryPropertiesDict(&it, dev->battery);
+      } else if (dev.has_value() && ifaceSv == kAudioInterface && dev->audio.present()) {
+        encoded = appendAudioPropertiesDict(&it, dev->audio);
       } else {
         sendDbusErrorReply(msg, DBUS_ERROR_UNKNOWN_INTERFACE, "Unknown interface");
         return DBUS_HANDLER_RESULT_HANDLED;
@@ -462,6 +467,8 @@ namespace bsdbluezd::dbus {
         val = getDevicePropertyValue(*dev, propName);
       } else if (dev.has_value() && ifaceSv == kBatteryInterface) {
         val = getBatteryPropertyValue(dev->battery, propName);
+      } else if (dev.has_value() && ifaceSv == kAudioInterface) {
+        val = getAudioPropertyValue(dev->audio, propName);
       } else {
         sendDbusErrorReply(msg, DBUS_ERROR_UNKNOWN_INTERFACE, "Unknown interface");
         return DBUS_HANDLER_RESULT_HANDLED;
@@ -683,9 +690,54 @@ namespace bsdbluezd::dbus {
     return DBUS_HANDLER_RESULT_HANDLED;
   }
 
+  DBusHandlerResult DbusService::handleAudio(DBusMessage* msg, const char* path, const char* method) {
+    const std::string_view m(method);
+    if (!m_manager.getDevice(path).has_value()) {
+      sendDbusErrorReply(msg, DBUS_ERROR_UNKNOWN_OBJECT, "Device not found");
+      return DBUS_HANDLER_RESULT_HANDLED;
+    }
+
+    const char* senderPtr = ::dbus_message_get_sender(msg);
+    const std::string_view sender(senderPtr != nullptr ? senderPtr : "");
+    if (const auto auth = m_auth.authorize(sender, kActionDeviceManage); !auth.has_value()) {
+      sendErrorReply(msg, auth.error());
+      return DBUS_HANDLER_RESULT_HANDLED;
+    }
+
+    if (m == "SetProfile") {
+      UniqueDbusError err;
+      const char* profile = nullptr;
+      if (::dbus_message_get_args(msg, &err.err, DBUS_TYPE_STRING, &profile, DBUS_TYPE_INVALID) == 0
+          || profile == nullptr) {
+        sendDbusErrorReply(msg, DBUS_ERROR_INVALID_ARGS, "Expected (string)");
+        return DBUS_HANDLER_RESULT_HANDLED;
+      }
+      sendAsyncResult(msg, m_manager.setAudioProfile(path, profile));
+      return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (m == "SetCodec") {
+      UniqueDbusError err;
+      const char* codec = nullptr;
+      const char* quality = nullptr;
+      if (::dbus_message_get_args(
+              msg, &err.err, DBUS_TYPE_STRING, &codec, DBUS_TYPE_STRING, &quality, DBUS_TYPE_INVALID
+          ) == 0
+          || codec == nullptr
+          || quality == nullptr) {
+        sendDbusErrorReply(msg, DBUS_ERROR_INVALID_ARGS, "Expected (string, string)");
+        return DBUS_HANDLER_RESULT_HANDLED;
+      }
+      sendAsyncResult(msg, m_manager.setAudioCodec(path, codec, quality));
+      return DBUS_HANDLER_RESULT_HANDLED;
+    }
+
+    sendDbusErrorReply(msg, DBUS_ERROR_UNKNOWN_METHOD, "Unknown Audio1 method");
+    return DBUS_HANDLER_RESULT_HANDLED;
+  }
+
   void DbusService::emitPropertiesChanged(
       const std::string& path, const char* iface, const AdapterState* adapter, const DeviceState* dev,
-      const BatteryState* battery, const std::vector<std::string>& changed
+      const BatteryState* battery, const AudioState* audio, const std::vector<std::string>& changed
   ) const {
     if (m_conn == nullptr) {
       return;
@@ -701,6 +753,8 @@ namespace bsdbluezd::dbus {
       ok = ok && appendAdapterChangedDict(&it, *adapter, changed);
     } else if (battery != nullptr) {
       ok = ok && appendBatteryChangedDict(&it, *battery, changed);
+    } else if (audio != nullptr) {
+      ok = ok && appendAudioChangedDict(&it, *audio, changed);
     } else if (dev != nullptr) {
       ok = ok && appendDeviceChangedDict(&it, *dev, changed);
     } else {
@@ -734,6 +788,8 @@ namespace bsdbluezd::dbus {
       ok = ok && appendInterfacesAddedDevice(&it, *dev);
     } else if (kind == ManagerEventKind::BatteryAdded && dev != nullptr) {
       ok = ok && appendInterfacesAddedBattery(&it, *dev);
+    } else if (kind == ManagerEventKind::AudioAdded && dev != nullptr) {
+      ok = ok && appendInterfacesAddedAudio(&it, *dev);
     } else {
       return;
     }
@@ -782,7 +838,7 @@ namespace bsdbluezd::dbus {
     case ManagerEventKind::AdapterPropertiesChanged:
       if (event.adapter.has_value()) {
         emitPropertiesChanged(
-            event.objectPath, kAdapterInterface, &*event.adapter, nullptr, nullptr, event.changedProperties
+            event.objectPath, kAdapterInterface, &*event.adapter, nullptr, nullptr, nullptr, event.changedProperties
         );
       }
       break;
@@ -796,13 +852,16 @@ namespace bsdbluezd::dbus {
       if (event.device.has_value() && event.device->battery.present) {
         ifaces.emplace_back(kBatteryInterface);
       }
+      if (event.device.has_value() && event.device->audio.present()) {
+        ifaces.emplace_back(kAudioInterface);
+      }
       emitInterfacesRemoved(event.objectPath, ifaces);
       break;
     }
     case ManagerEventKind::DevicePropertiesChanged:
       if (event.device.has_value()) {
         emitPropertiesChanged(
-            event.objectPath, kDeviceInterface, nullptr, &*event.device, nullptr, event.changedProperties
+            event.objectPath, kDeviceInterface, nullptr, &*event.device, nullptr, nullptr, event.changedProperties
         );
       }
       break;
@@ -817,7 +876,23 @@ namespace bsdbluezd::dbus {
     case ManagerEventKind::BatteryPropertiesChanged:
       if (event.device.has_value()) {
         emitPropertiesChanged(
-            event.objectPath, kBatteryInterface, nullptr, &*event.device, &event.device->battery,
+            event.objectPath, kBatteryInterface, nullptr, &*event.device, &event.device->battery, nullptr,
+            event.changedProperties
+        );
+      }
+      break;
+    case ManagerEventKind::AudioAdded:
+      if (event.device.has_value()) {
+        emitInterfacesAdded(event.objectPath, ManagerEventKind::AudioAdded, nullptr, &*event.device);
+      }
+      break;
+    case ManagerEventKind::AudioRemoved:
+      emitInterfacesRemoved(event.objectPath, {kAudioInterface});
+      break;
+    case ManagerEventKind::AudioPropertiesChanged:
+      if (event.device.has_value()) {
+        emitPropertiesChanged(
+            event.objectPath, kAudioInterface, nullptr, &*event.device, nullptr, &event.device->audio,
             event.changedProperties
         );
       }

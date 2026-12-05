@@ -214,6 +214,7 @@ namespace bsdbluezd::test {
         return makeError(BluezError::Failed, "disconnect failed");
       }
       m_disconnectedHandles.push_back(handle);
+      m_callSequence.emplace_back("disconnect");
       return {};
     }
 
@@ -241,6 +242,41 @@ namespace bsdbluezd::test {
       return m_sdpUuids;
     }
 
+    Result<void>
+    setAudioSession(std::string_view /*adapterId*/, const BdAddr& addr, const AudioSessionRequest& request) override {
+      const std::scoped_lock lock(m_mutex);
+      if (m_failNextOp) {
+        m_failNextOp = false;
+        return makeError(BluezError::Failed, "setAudioSession failed");
+      }
+      m_audioStarts.emplace_back(addr, request);
+      m_callSequence.emplace_back("setAudioSession");
+      return {};
+    }
+
+    Result<void>
+    switchAudioCodec(std::string_view /*adapterId*/, const BdAddr& addr, const AudioSessionRequest& request) override {
+      const std::scoped_lock lock(m_mutex);
+      if (m_failNextOp) {
+        m_failNextOp = false;
+        return makeError(BluezError::Failed, "switchAudioCodec failed");
+      }
+      m_codecSwitches.emplace_back(addr, request);
+      m_callSequence.emplace_back("switchAudioCodec");
+      return {};
+    }
+
+    void stopAudioSession(std::string_view /*adapterId*/, const BdAddr& addr) override {
+      const std::scoped_lock lock(m_mutex);
+      m_audioStops.push_back(addr);
+      m_callSequence.emplace_back("stopAudio");
+    }
+
+    bool hasL2capHold(std::string_view /*adapterId*/, const BdAddr& addr) const noexcept override {
+      const std::scoped_lock lock(m_mutex);
+      return m_l2capHolds.contains(addr.toString());
+    }
+
     std::vector<int> eventFileDescriptors() const override { return {}; }
     Result<void> processEvents(int /*fd*/) override { return {}; }
     void setEventCallback(HciEventCallback callback) override { m_callback = std::move(callback); }
@@ -263,6 +299,11 @@ namespace bsdbluezd::test {
     std::vector<BdAddr> m_canceledPairing;
     std::vector<std::vector<std::uint8_t>> m_sentCommands;
     std::vector<std::string> m_sdpUuids;
+    std::vector<std::pair<BdAddr, AudioSessionRequest>> m_audioStarts;
+    std::vector<std::pair<BdAddr, AudioSessionRequest>> m_codecSwitches;
+    std::vector<BdAddr> m_audioStops;
+    std::map<std::string, bool> m_l2capHolds;
+    std::vector<std::string> m_callSequence;
     HciEventCallback m_callback;
   };
 

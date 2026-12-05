@@ -522,7 +522,7 @@ namespace {
             .name = "ubt0hci",
             .powered = true,
             .pairable = true,
-            .activeConnections = {devAddr},
+            .activeConnections = {ActiveConnection{.address = devAddr, .handle = 0x0200U}},
         }
     );
     MemoryDeviceStore store;
@@ -820,6 +820,79 @@ namespace {
         QString::fromUtf8("/org/bluez/hci0"), QString::fromUtf8("/org/bluez/hci0/dev_11_22_33_44_55_66")
     );
     CHECK(waitUntil([&] { return !model.findDevice("/org/bluez/hci0/dev_11_22_33_44_55_66").has_value(); }));
+
+    // End-to-end Audio1 parsing + SetProfile / SetCodec + DBusMenu radio activation via BluezDbusClient.
+    {
+      const auto hpAddr = *bsdbluezd::BdAddr::parse("22:33:44:55:66:77");
+      const std::string hpPath = "/org/bluez/hci0/dev_22_33_44_55_66_77";
+      backend.m_sdpUuids = {
+          "0000110b-0000-1000-8000-00805f9b34fb",
+          "0000111e-0000-1000-8000-00805f9b34fb",
+      };
+      mgr.handleHciEvent(
+          "hci0", bsdbluezd::hci::EvtInquiryResult{.entries = {bsdbluezd::hci::DiscoveryEntry{.address = hpAddr}}}
+      );
+      mgr.handleHciEvent(
+          "hci0",
+          bsdbluezd::hci::EvtConnectionComplete{
+              .status = 0U,
+              .handle = 0x0400U,
+              .address = hpAddr,
+              .linkType = bsdbluezd::hci::kLinkTypeAcl,
+              .encryptionEnabled = 1U,
+          }
+      );
+      CHECK(waitUntil([&] {
+        const auto d = model.findDevice(hpPath);
+        return d.has_value()
+            && d->connected
+            && d->activeAudioProfile == "a2dp_sink"
+            && d->activeAudioCodec == "aac"
+            && d->audioDspDevice == "/dev/dsp.bta2dp"
+            && d->audioSampleRate == 48000U
+            && d->audioChannels == 2U;
+      }));
+
+      // Trigger DBusMenu radio item for Handsfree (HFP)
+      std::int32_t hfpMenuId = -1;
+      for (const auto& ch : model.menuTree().children) {
+        if (ch.targetPath == hpPath || !ch.children.empty()) {
+          for (const auto& sub : ch.children) {
+            if (sub.label == "Audio Profile") {
+              for (const auto& item : sub.children) {
+                if (item.actionArg == "hfp_hf") {
+                  hfpMenuId = item.id;
+                }
+              }
+            }
+          }
+        }
+      }
+      CHECK(hfpMenuId > 0);
+      menu.Event(hfpMenuId, QString::fromUtf8("clicked"), QDBusVariant(0), 0);
+      CHECK(waitUntil([&] {
+        const auto d = model.findDevice(hpPath);
+        return d.has_value()
+            && d->activeAudioProfile == "hfp_hf"
+            && d->activeAudioCodec == "msbc"
+            && d->audioDspDevice == "/dev/dsp.bthfp"
+            && d->audioSampleRate == 16000U
+            && d->audioChannels == 1U;
+      }));
+
+      client.setAudioCodec(QString::fromStdString(hpPath), QString::fromUtf8("cvsd"), QString::fromUtf8("low"));
+      CHECK(waitUntil([&] {
+        const auto d = model.findDevice(hpPath);
+        return d.has_value() && d->activeAudioCodec == "cvsd" && d->audioSampleRate == 8000U;
+      }));
+
+      mgr.handleHciEvent(
+          "hci0", bsdbluezd::hci::EvtDisconnectionComplete{.status = 0U, .handle = 0x0400U, .reason = 0x16U}
+      );
+      client.removeDevice(QString::fromUtf8("/org/bluez/hci0"), QString::fromStdString(hpPath));
+      CHECK(waitUntil([&] { return !model.findDevice(hpPath).has_value(); }));
+      backend.m_sdpUuids.clear();
+    }
 
     controller.handleMenuAction(MenuActionKind::ToggleScan, QString::fromUtf8("/org/bluez/hci0"));
     CHECK(waitUntil([&] { return !model.activeAdapter()->discovering; }));

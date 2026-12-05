@@ -1,16 +1,26 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 module;
 
-#include <QCheckBox>
+#include <QApplication>
+#include <QCheckBox> // Keep before <QColor>/<QPalette> for Clang 23 clangd module ODR checks.
 #include <QCloseEvent>
+#include <QColor>
 #include <QComboBox>
+#include <QDBusConnection>
+#include <QDBusConnectionInterface>
+#include <QDBusMessage>
+#include <QDBusVariant>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QEvent>
+#include <QFileInfo>
 #include <QFrame>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
 #include <QLayoutItem>
+#include <QLibraryInfo>
 #include <QLineEdit>
 #include <QMainWindow>
 #include <QPalette>
@@ -18,11 +28,17 @@ module;
 #include <QPushButton>
 #include <QScrollArea>
 #include <QString>
+#include <QStyle>
+#include <QStyleHints>
 #include <QVBoxLayout>
+#include <QVariant>
 #include <QWidget>
 #include <QtCore/qmetatype.h>
 #include <QtCore/qtmochelpers.h>
 #include <QtCore/qxptype_traits.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
@@ -32,9 +48,295 @@ module bsdbluez.applet.qt;
 
 namespace bsdbluez::applet {
 
+  namespace {
+
+    [[nodiscard]] const char* schemeName(SystemColorScheme scheme) noexcept {
+      switch (scheme) {
+      case SystemColorScheme::PreferDark:
+        return "PreferDark";
+      case SystemColorScheme::PreferLight:
+        return "PreferLight";
+      case SystemColorScheme::Unknown:
+        return "Unknown";
+      }
+      return "Unknown";
+    }
+
+    [[nodiscard]] SystemColorScheme mapQtColorScheme(Qt::ColorScheme scheme) noexcept {
+      switch (scheme) {
+      case Qt::ColorScheme::Dark:
+        return SystemColorScheme::PreferDark;
+      case Qt::ColorScheme::Light:
+        return SystemColorScheme::PreferLight;
+      case Qt::ColorScheme::Unknown:
+        return SystemColorScheme::Unknown;
+      }
+      return SystemColorScheme::Unknown;
+    }
+
+  } // namespace
+
+  bool isDarkPalette(const QPalette& palette) { return palette.color(QPalette::Window).lightnessF() < 0.5F; }
+
+  QColor mutedTextColor(const QPalette& palette) {
+    const QColor window = palette.color(QPalette::Window);
+    const QColor fg = palette.color(QPalette::WindowText);
+    const QColor placeholder = palette.color(QPalette::PlaceholderText);
+    if (placeholder.isValid()
+        && placeholder.alpha() > 0
+        && std::abs(placeholder.lightnessF() - window.lightnessF()) >= 0.18F) {
+      return placeholder;
+    }
+    return QColor::fromRgbF(
+        (fg.redF() * 0.65F) + (window.redF() * 0.35F), (fg.greenF() * 0.65F) + (window.greenF() * 0.35F),
+        (fg.blueF() * 0.65F) + (window.blueF() * 0.35F), 1.0F
+    );
+  }
+
+  QPalette buildDarkFallbackPalette() {
+    QPalette pal;
+    const QColor window(0x1E, 0x22, 0x29);
+    const QColor base(0x14, 0x17, 0x1D);
+    const QColor altBase(0x25, 0x2A, 0x33);
+    const QColor button(0x26, 0x2B, 0x34);
+    const QColor text(0xF1, 0xF5, 0xF9);
+    const QColor muted(0x94, 0xA3, 0xB8);
+    const QColor disabledText(0x64, 0x74, 0x8B);
+    const QColor accent(0x3D, 0xAE, 0xE9);
+
+    pal.setColor(QPalette::Window, window);
+    pal.setColor(QPalette::WindowText, text);
+    pal.setColor(QPalette::Base, base);
+    pal.setColor(QPalette::AlternateBase, altBase);
+    pal.setColor(QPalette::ToolTipBase, altBase);
+    pal.setColor(QPalette::ToolTipText, text);
+    pal.setColor(QPalette::Text, text);
+    pal.setColor(QPalette::Button, button);
+    pal.setColor(QPalette::ButtonText, text);
+    pal.setColor(QPalette::BrightText, Qt::white);
+    pal.setColor(QPalette::Link, accent);
+    pal.setColor(QPalette::Highlight, accent);
+    pal.setColor(QPalette::HighlightedText, base);
+    pal.setColor(QPalette::PlaceholderText, muted);
+
+    pal.setColor(QPalette::Light, QColor(0x3A, 0x41, 0x4D));
+    pal.setColor(QPalette::Midlight, QColor(0x2F, 0x35, 0x40));
+    pal.setColor(QPalette::Mid, QColor(0x18, 0x1C, 0x22));
+    pal.setColor(QPalette::Dark, QColor(0x10, 0x13, 0x18));
+    pal.setColor(QPalette::Shadow, QColor(0x09, 0x0B, 0x0E));
+
+    pal.setColor(QPalette::Disabled, QPalette::WindowText, disabledText);
+    pal.setColor(QPalette::Disabled, QPalette::Text, disabledText);
+    pal.setColor(QPalette::Disabled, QPalette::ButtonText, disabledText);
+    pal.setColor(QPalette::Disabled, QPalette::Highlight, QColor(0x33, 0x3B, 0x48));
+    pal.setColor(QPalette::Disabled, QPalette::HighlightedText, disabledText);
+    return pal;
+  }
+
+  SystemColorScheme parsePortalColorSchemeReply(const QVariant& value) {
+    QVariant cur = value;
+    for (int depth = 0; depth < 4 && cur.isValid(); ++depth) {
+      if (cur.userType() == qMetaTypeId<QDBusVariant>()) {
+        const QVariant inner = cur.value<QDBusVariant>().variant();
+        if (!inner.isValid() || inner == cur) {
+          break;
+        }
+        cur = inner;
+        continue;
+      }
+      break;
+    }
+    bool ok = false;
+    const quint32 code = cur.toUInt(&ok);
+    if (!ok) {
+      return SystemColorScheme::Unknown;
+    }
+    if (code == 1U) {
+      return SystemColorScheme::PreferDark;
+    }
+    if (code == 2U) {
+      return SystemColorScheme::PreferLight;
+    }
+    return SystemColorScheme::Unknown;
+  }
+
+  SystemColorScheme resolveEffectiveColorScheme(SystemColorScheme styleHintsScheme, SystemColorScheme portalScheme) {
+    if (styleHintsScheme != SystemColorScheme::Unknown) {
+      return styleHintsScheme;
+    }
+    return portalScheme;
+  }
+
+  QString
+  selectDefaultPlatformTheme(bool hasEnvOverride, bool kdeGlobalsExists, bool hasKdePlugin, bool hasPortalPlugin) {
+    if (hasEnvOverride) {
+      return {};
+    }
+    if (kdeGlobalsExists && hasKdePlugin) {
+      return QString::fromUtf8("kde");
+    }
+    if (hasPortalPlugin) {
+      return QString::fromUtf8("xdgdesktopportal");
+    }
+    return {};
+  }
+
+  void configureDefaultPlatformTheme() {
+    if (qEnvironmentVariableIsSet("QT_QPA_PLATFORMTHEME")) {
+      return;
+    }
+
+    QString configDir = qEnvironmentVariable("XDG_CONFIG_HOME");
+    if (configDir.isEmpty()) {
+      const QString homeDir = qEnvironmentVariable("HOME");
+      if (!homeDir.isEmpty()) {
+        configDir = homeDir + QString::fromUtf8("/.config");
+      }
+    }
+    const bool kdeGlobalsExists =
+        !configDir.isEmpty() && QFileInfo::exists(configDir + QString::fromUtf8("/kdeglobals"));
+
+    QStringList pluginRoots;
+    const QString libPlugins = QLibraryInfo::path(QLibraryInfo::PluginsPath);
+    if (!libPlugins.isEmpty()) {
+      pluginRoots.append(libPlugins);
+    }
+    const QString envPlugins = qEnvironmentVariable("QT_PLUGIN_PATH");
+    if (!envPlugins.isEmpty()) {
+      for (const QString& root : envPlugins.split(QChar::fromLatin1(':'), Qt::SkipEmptyParts)) {
+        pluginRoots.append(root);
+      }
+    }
+
+    bool hasKdePlugin = false;
+    bool hasPortalPlugin = false;
+    for (const QString& root : pluginRoots) {
+      const QString themeDir = root + QString::fromUtf8("/platformthemes");
+      if (QFileInfo::exists(themeDir + QString::fromUtf8("/KDEPlasmaPlatformTheme6.so"))) {
+        hasKdePlugin = true;
+      }
+      if (QFileInfo::exists(themeDir + QString::fromUtf8("/libqxdgdesktopportal.so"))) {
+        hasPortalPlugin = true;
+      }
+    }
+
+    const QString chosen = selectDefaultPlatformTheme(false, kdeGlobalsExists, hasKdePlugin, hasPortalPlugin);
+    if (!chosen.isEmpty()) {
+      qputenv("QT_QPA_PLATFORMTHEME", chosen.toUtf8());
+    }
+  }
+
+  ThemeSync::ThemeSync(QDBusConnection sessionBus, QObject* parent) : QObject(parent), m_bus(std::move(sessionBus)) {}
+
+  ThemeSync::~ThemeSync() = default;
+
+  void ThemeSync::applyInitialTheme() {
+    m_portalScheme = queryPortalColorScheme();
+
+    if (!m_subscribed) {
+      m_subscribed = true;
+      if (auto* hints = QGuiApplication::styleHints(); hints != nullptr) {
+        connect(hints, &QStyleHints::colorSchemeChanged, this, [this](Qt::ColorScheme) {
+          const SystemColorScheme hintsScheme = currentStyleHintsScheme();
+          syncWithSchemes(hintsScheme, m_portalScheme);
+          logThemeState(hintsScheme, resolveEffectiveColorScheme(hintsScheme, m_portalScheme));
+        });
+      }
+      if (m_bus.isConnected()) {
+        m_bus.connect(
+            QString::fromUtf8("org.freedesktop.portal.Desktop"), QString::fromUtf8("/org/freedesktop/portal/desktop"),
+            QString::fromUtf8("org.freedesktop.portal.Settings"), QString::fromUtf8("SettingChanged"), this,
+            SLOT(onPortalSettingChanged(QString, QString, QDBusVariant))
+        );
+      }
+    }
+
+    const SystemColorScheme hintsScheme = currentStyleHintsScheme();
+    syncWithSchemes(hintsScheme, m_portalScheme);
+    logThemeState(hintsScheme, resolveEffectiveColorScheme(hintsScheme, m_portalScheme));
+  }
+
+  void ThemeSync::syncWithSchemes(SystemColorScheme styleHintsScheme, SystemColorScheme portalScheme) {
+    m_portalScheme = portalScheme;
+    const SystemColorScheme resolved = resolveEffectiveColorScheme(styleHintsScheme, portalScheme);
+    const QPalette currentPal = QApplication::palette();
+    const bool currentlyDark = isDarkPalette(currentPal);
+
+    if (resolved == SystemColorScheme::PreferDark && !currentlyDark) {
+      if (!m_hasSavedLightPalette) {
+        m_savedLightPalette = currentPal;
+        m_hasSavedLightPalette = true;
+      }
+      m_appliedFallbackDark = true;
+      QApplication::setPalette(buildDarkFallbackPalette());
+    } else if (resolved != SystemColorScheme::PreferDark && m_appliedFallbackDark) {
+      m_appliedFallbackDark = false;
+      if (m_hasSavedLightPalette) {
+        QApplication::setPalette(m_savedLightPalette);
+      }
+    }
+    Q_EMIT themeChanged(isDarkPalette(QApplication::palette()));
+  }
+
+  void ThemeSync::onPortalSettingChanged(const QString& ns, const QString& key, const QDBusVariant& value) {
+    if (ns != QString::fromUtf8("org.freedesktop.appearance") || key != QString::fromUtf8("color-scheme")) {
+      return;
+    }
+    const SystemColorScheme nextPortal = parsePortalColorSchemeReply(value.variant());
+    const SystemColorScheme hintsScheme = currentStyleHintsScheme();
+    syncWithSchemes(hintsScheme, nextPortal);
+    logThemeState(hintsScheme, resolveEffectiveColorScheme(hintsScheme, nextPortal));
+  }
+
+  SystemColorScheme ThemeSync::queryPortalColorScheme() const {
+    if (!m_bus.isConnected()) {
+      return SystemColorScheme::Unknown;
+    }
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QString::fromUtf8("org.freedesktop.portal.Desktop"), QString::fromUtf8("/org/freedesktop/portal/desktop"),
+        QString::fromUtf8("org.freedesktop.portal.Settings"), QString::fromUtf8("Read")
+    );
+    msg << QString::fromUtf8("org.freedesktop.appearance") << QString::fromUtf8("color-scheme");
+    const QDBusMessage reply = m_bus.call(msg, QDBus::Block, 250);
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) {
+      return SystemColorScheme::Unknown;
+    }
+    return parsePortalColorSchemeReply(reply.arguments().first());
+  }
+
+  SystemColorScheme ThemeSync::currentStyleHintsScheme() {
+    const auto* hints = QGuiApplication::styleHints();
+    return hints != nullptr ? mapQtColorScheme(hints->colorScheme()) : SystemColorScheme::Unknown;
+  }
+
+  void ThemeSync::logThemeState(SystemColorScheme styleHintsScheme, SystemColorScheme resolved) const {
+    if (std::getenv("BSDBLUEZ_APPLET_DEBUG") == nullptr) {
+      return;
+    }
+    const QPalette pal = QApplication::palette();
+    const QString platformName = QGuiApplication::platformName();
+    const QString platformTheme = qEnvironmentVariableIsSet("QT_QPA_PLATFORMTHEME")
+        ? qEnvironmentVariable("QT_QPA_PLATFORMTHEME")
+        : QString::fromUtf8("<unset>");
+    const QString styleName =
+        QApplication::style() != nullptr ? QApplication::style()->objectName() : QString::fromUtf8("<none>");
+    (void)std::fprintf(
+        stderr,
+        "bsdbluez-applet: theme platform=%s platformTheme=%s style=%s styleHints=%s portal=%s resolved=%s "
+        "isDark=%d window=%s windowText=%s fallbackApplied=%d\n",
+        platformName.toUtf8().constData(), platformTheme.toUtf8().constData(), styleName.toUtf8().constData(),
+        schemeName(styleHintsScheme), schemeName(m_portalScheme), schemeName(resolved), isDarkPalette(pal) ? 1 : 0,
+        pal.color(QPalette::Window).name().toUtf8().constData(),
+        pal.color(QPalette::WindowText).name().toUtf8().constData(), m_appliedFallbackDark ? 1 : 0
+    );
+    (void)std::fflush(stderr);
+  }
+
   DeviceRowWidget::DeviceRowWidget(const DeviceSnapshot& device, QWidget* parent)
       : QFrame(parent), m_adapterPath(QString::fromStdString(device.adapterPath)),
-        m_devicePath(QString::fromStdString(device.path)) {
+        m_devicePath(QString::fromStdString(device.path)),
+        m_iconThemeName(QString::fromStdString(iconNameForDevice(device.icon, device.deviceClass))),
+        m_connected(device.connected), m_iconLabel(new QLabel(this)) {
     setFrameShape(QFrame::StyledPanel);
     setObjectName(QString::fromUtf8("DeviceRowWidget"));
 
@@ -42,16 +344,9 @@ namespace bsdbluez::applet {
     row->setContentsMargins(10, 8, 10, 8);
     row->setSpacing(10);
 
-    auto* iconLabel = new QLabel(this);
-    iconLabel->setTextFormat(Qt::PlainText);
-    const QString themeIconName = QString::fromStdString(iconNameForDevice(device.icon, device.deviceClass));
-    QIcon icon = QIcon::fromTheme(themeIconName);
-    if (icon.isNull()) {
-      icon = buildWindowIcon(device.connected ? TrayVisualState::Connected : TrayVisualState::Ready);
-    }
-    iconLabel->setPixmap(icon.pixmap(24, 24));
-    iconLabel->setFixedSize(28, 28);
-    row->addWidget(iconLabel);
+    m_iconLabel->setTextFormat(Qt::PlainText);
+    m_iconLabel->setFixedSize(28, 28);
+    row->addWidget(m_iconLabel);
 
     auto* textCol = new QVBoxLayout();
     textCol->setContentsMargins(0, 0, 0, 0);
@@ -82,12 +377,97 @@ namespace bsdbluez::applet {
       metaParts.append(QString::fromStdString(rssi));
     }
 
-    auto* metaLabel = new QLabel(metaParts.join(QString::fromUtf8("  ·  ")), this);
-    metaLabel->setTextFormat(Qt::PlainText);
-    QPalette metaPal = metaLabel->palette();
-    metaPal.setColor(QPalette::WindowText, metaLabel->palette().color(QPalette::PlaceholderText));
-    metaLabel->setPalette(metaPal);
-    textCol->addWidget(metaLabel);
+    m_metaLabel = new QLabel(metaParts.join(QString::fromUtf8("  ·  ")), this);
+    m_metaLabel->setTextFormat(Qt::PlainText);
+    textCol->addWidget(m_metaLabel);
+
+    if (device.connected && !device.availableAudioProfiles.empty()) {
+      m_updatingAudioControls = true;
+      auto* audioRow = new QHBoxLayout();
+      audioRow->setContentsMargins(0, 4, 0, 0);
+      audioRow->setSpacing(6);
+
+      m_profileCombo = new QComboBox(this);
+      m_profileCombo->setToolTip(QString::fromUtf8("Bluetooth audio profile"));
+      for (const auto& prof : device.availableAudioProfiles) {
+        m_profileCombo->addItem(QString::fromStdString(audioProfileLabel(prof)), QString::fromStdString(prof));
+      }
+      if (!device.activeAudioProfile.empty()) {
+        const int idx = m_profileCombo->findData(QString::fromStdString(device.activeAudioProfile));
+        if (idx >= 0) {
+          m_profileCombo->setCurrentIndex(idx);
+        }
+      }
+      connect(m_profileCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (m_updatingAudioControls || m_profileCombo == nullptr || idx < 0) {
+          return;
+        }
+        const QString prof = m_profileCombo->itemData(idx).toString();
+        if (!prof.isEmpty()) {
+          Q_EMIT audioProfileRequested(m_devicePath, prof);
+        }
+      });
+      audioRow->addWidget(m_profileCombo);
+
+      m_codecCombo = new QComboBox(this);
+      m_codecCombo->setToolTip(QString::fromUtf8("Bluetooth audio codec and quality"));
+      const std::string curQuality = device.audioQuality.empty() ? std::string("high") : device.audioQuality;
+      if (device.activeAudioProfile == "a2dp_sink") {
+        for (const auto& codec : device.availableAudioCodecs) {
+          for (const std::string_view qual : {"high", "medium", "low"}) {
+            std::string data = codec;
+            data.push_back(':');
+            data.append(qual);
+            m_codecCombo->addItem(QString::fromStdString(audioCodecLabel(codec, qual)), QString::fromStdString(data));
+          }
+        }
+        if (!device.activeAudioCodec.empty()) {
+          std::string sel = device.activeAudioCodec;
+          sel.push_back(':');
+          sel.append(curQuality);
+          const int idx = m_codecCombo->findData(QString::fromStdString(sel));
+          if (idx >= 0) {
+            m_codecCombo->setCurrentIndex(idx);
+          }
+        }
+      } else if (device.activeAudioProfile == "hfp_hf") {
+        for (const auto& codec : device.availableAudioCodecs) {
+          std::string data = codec;
+          data.push_back(':');
+          data.append(curQuality);
+          m_codecCombo->addItem(QString::fromStdString(audioCodecLabel(codec)), QString::fromStdString(data));
+        }
+        if (!device.activeAudioCodec.empty()) {
+          std::string sel = device.activeAudioCodec;
+          sel.push_back(':');
+          sel.append(curQuality);
+          const int idx = m_codecCombo->findData(QString::fromStdString(sel));
+          if (idx >= 0) {
+            m_codecCombo->setCurrentIndex(idx);
+          }
+        }
+      }
+      if (device.activeAudioProfile == "off" || m_codecCombo->count() == 0) {
+        m_codecCombo->setEnabled(false);
+        m_codecCombo->setVisible(false);
+      }
+      connect(m_codecCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (m_updatingAudioControls || m_codecCombo == nullptr || idx < 0) {
+          return;
+        }
+        const QString data = m_codecCombo->itemData(idx).toString();
+        const qsizetype sep = data.indexOf(QChar::fromLatin1(':'));
+        const QString codec = (sep >= 0) ? data.left(sep) : data;
+        const QString quality = (sep >= 0) ? data.mid(sep + 1) : QString{};
+        if (!codec.isEmpty()) {
+          Q_EMIT audioCodecRequested(m_devicePath, codec, quality);
+        }
+      });
+      audioRow->addWidget(m_codecCombo);
+      audioRow->addStretch(1);
+      textCol->addLayout(audioRow);
+      m_updatingAudioControls = false;
+    }
 
     row->addLayout(textCol, 1);
 
@@ -111,6 +491,34 @@ namespace bsdbluez::applet {
       Q_EMIT forgetRequested(adPath, devPath);
     });
     row->addWidget(m_forgetBtn);
+
+    refreshTheme();
+  }
+
+  void DeviceRowWidget::refreshTheme() {
+    const QPalette basePal = palette();
+    if (m_metaLabel != nullptr) {
+      QPalette metaPal = basePal;
+      metaPal.setColor(QPalette::WindowText, mutedTextColor(basePal));
+      m_metaLabel->setPalette(metaPal);
+    }
+    if (m_iconLabel != nullptr) {
+      QIcon icon = QIcon::fromTheme(m_iconThemeName);
+      if (icon.isNull()) {
+        icon = buildWindowIcon(m_connected ? TrayVisualState::Connected : TrayVisualState::Ready);
+      }
+      m_iconLabel->setPixmap(icon.pixmap(24, 24));
+    }
+  }
+
+  void DeviceRowWidget::changeEvent(QEvent* event) {
+    QFrame::changeEvent(event);
+    if (event != nullptr) {
+      const auto t = event->type();
+      if (t == QEvent::PaletteChange || t == QEvent::ApplicationPaletteChange || t == QEvent::ThemeChange) {
+        refreshTheme();
+      }
+    }
   }
 
   QString DeviceRowWidget::primaryButtonText() const {
@@ -130,6 +538,47 @@ namespace bsdbluez::applet {
       m_forgetBtn->click();
     }
   }
+
+  void DeviceRowWidget::selectAudioProfile(const QString& profile) {
+    if (m_profileCombo == nullptr) {
+      return;
+    }
+    const int idx = m_profileCombo->findData(profile);
+    if (idx >= 0) {
+      m_profileCombo->setCurrentIndex(idx);
+    }
+  }
+
+  void DeviceRowWidget::selectAudioCodec(const QString& codec, const QString& quality) {
+    if (m_codecCombo == nullptr) {
+      return;
+    }
+    const QString effQual = quality.isEmpty() ? QString::fromUtf8("high") : quality;
+    int idx = m_codecCombo->findData(codec + QChar::fromLatin1(':') + effQual);
+    if (idx < 0) {
+      for (int i = 0; i < m_codecCombo->count(); ++i) {
+        if (m_codecCombo->itemData(i).toString().startsWith(codec + QChar::fromLatin1(':'))) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx >= 0) {
+      m_codecCombo->setCurrentIndex(idx);
+    }
+  }
+
+  QString DeviceRowWidget::selectedAudioProfile() const {
+    return m_profileCombo != nullptr ? m_profileCombo->currentData().toString() : QString{};
+  }
+
+  QString DeviceRowWidget::selectedAudioCodec() const {
+    return m_codecCombo != nullptr ? m_codecCombo->currentData().toString() : QString{};
+  }
+
+  int DeviceRowWidget::audioProfileCount() const { return m_profileCombo != nullptr ? m_profileCombo->count() : 0; }
+
+  int DeviceRowWidget::audioCodecCount() const { return m_codecCombo != nullptr ? m_codecCombo->count() : 0; }
 
   PairingDialog::PairingDialog(const PairingPrompt& prompt, QWidget* parent) : QDialog(parent) {
     setWindowTitle(QString::fromUtf8("Bluetooth Pairing Request"));
@@ -275,33 +724,36 @@ namespace bsdbluez::applet {
     auto* scroll = new QScrollArea(central);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setBackgroundRole(QPalette::Window);
+    scroll->viewport()->setBackgroundRole(QPalette::Window);
 
-    auto* scrollBody = new QWidget(scroll);
-    auto* sectionsLayout = new QVBoxLayout(scrollBody);
+    m_scrollBody = new QWidget(scroll);
+    m_scrollBody->setBackgroundRole(QPalette::Window);
+    auto* sectionsLayout = new QVBoxLayout(m_scrollBody);
     sectionsLayout->setContentsMargins(0, 4, 0, 4);
     sectionsLayout->setSpacing(10);
 
-    auto* connHeader = new QLabel(QString::fromUtf8("Connected Devices"), scrollBody);
+    auto* connHeader = new QLabel(QString::fromUtf8("Connected Devices"), m_scrollBody);
     connHeader->setTextFormat(Qt::PlainText);
     QFont secFont = connHeader->font();
     secFont.setBold(true);
     connHeader->setFont(secFont);
     sectionsLayout->addWidget(connHeader);
 
-    m_connectedEmptyLabel = new QLabel(QString::fromUtf8("No devices connected."), scrollBody);
+    m_connectedEmptyLabel = new QLabel(QString::fromUtf8("No devices connected."), m_scrollBody);
     m_connectedEmptyLabel->setTextFormat(Qt::PlainText);
     sectionsLayout->addWidget(m_connectedEmptyLabel);
 
     m_connectedLayout->setSpacing(6);
     sectionsLayout->addLayout(m_connectedLayout);
 
-    auto* availHeader = new QLabel(QString::fromUtf8("Paired & Nearby Devices"), scrollBody);
+    auto* availHeader = new QLabel(QString::fromUtf8("Paired & Nearby Devices"), m_scrollBody);
     availHeader->setTextFormat(Qt::PlainText);
     availHeader->setFont(secFont);
     sectionsLayout->addWidget(availHeader);
 
     m_availableEmptyLabel =
-        new QLabel(QString::fromUtf8("No nearby devices found. Click Scan to discover devices."), scrollBody);
+        new QLabel(QString::fromUtf8("No nearby devices found. Click Scan to discover devices."), m_scrollBody);
     m_availableEmptyLabel->setTextFormat(Qt::PlainText);
     sectionsLayout->addWidget(m_availableEmptyLabel);
 
@@ -309,7 +761,7 @@ namespace bsdbluez::applet {
     sectionsLayout->addLayout(m_availableLayout);
 
     sectionsLayout->addStretch(1);
-    scroll->setWidget(scrollBody);
+    scroll->setWidget(m_scrollBody);
     root->addWidget(scroll, 1);
 
     auto* footer = new QHBoxLayout();
@@ -324,6 +776,9 @@ namespace bsdbluez::applet {
     root->addLayout(footer);
 
     setCentralWidget(central);
+    if (auto* hints = QGuiApplication::styleHints(); hints != nullptr) {
+      connect(hints, &QStyleHints::colorSchemeChanged, this, [this](Qt::ColorScheme) { refreshThemeStyles(); });
+    }
   }
 
   MainWindow::~MainWindow() { dismissPairingPrompt(); }
@@ -379,6 +834,21 @@ namespace bsdbluez::applet {
     m_lastDevices = model.allDevices();
     rebuildDeviceLists(m_hasActiveAdapter, m_activeAdapterPath.toStdString());
 
+    if (std::getenv("BSDBLUEZ_APPLET_DEBUG") != nullptr) {
+      (void)std::fprintf(
+          stderr, "bsdbluez-applet: renderModel daemon=%d active=%d connectedRows=%d availableRows=%d devices=%zu\n",
+          model.daemonAvailable() ? 1 : 0, m_hasActiveAdapter ? 1 : 0, m_connectedLayout->count(),
+          m_availableLayout->count(), m_lastDevices.size()
+      );
+      for (const auto& d : m_lastDevices) {
+        (void)std::fprintf(
+            stderr, "  dev %s (%s) connected=%d paired=%d\n", d.alias.c_str(), d.address.c_str(), d.connected ? 1 : 0,
+            d.paired ? 1 : 0
+        );
+      }
+      (void)std::fflush(stderr);
+    }
+
     if (!model.daemonAvailable()) {
       showBanner(QString::fromUtf8("org.bluez daemon is offline. Start bsdbluezd to manage Bluetooth."), true);
     } else if (!model.statusMessage().empty()) {
@@ -417,42 +887,79 @@ namespace bsdbluez::applet {
     m_connectedEmptyLabel->setVisible(conns.empty());
     m_availableEmptyLabel->setVisible(avail.empty());
 
+    QWidget* rowParent = m_scrollBody != nullptr ? m_scrollBody : this;
     for (const auto& d : conns) {
-      auto* row = new DeviceRowWidget(d, this);
+      auto* row = new DeviceRowWidget(d, rowParent);
       connect(row, &DeviceRowWidget::disconnectRequested, this, &MainWindow::disconnectDeviceRequested);
       connect(row, &DeviceRowWidget::forgetRequested, this, &MainWindow::forgetDeviceRequested);
+      connect(row, &DeviceRowWidget::audioProfileRequested, this, &MainWindow::audioProfileRequested);
+      connect(row, &DeviceRowWidget::audioCodecRequested, this, &MainWindow::audioCodecRequested);
       m_connectedLayout->addWidget(row);
+      row->show();
     }
 
     for (const auto& d : avail) {
-      auto* row = new DeviceRowWidget(d, this);
+      auto* row = new DeviceRowWidget(d, rowParent);
       connect(row, &DeviceRowWidget::connectRequested, this, &MainWindow::connectDeviceRequested);
       connect(row, &DeviceRowWidget::forgetRequested, this, &MainWindow::forgetDeviceRequested);
       m_availableLayout->addWidget(row);
+      row->show();
+    }
+    if (m_scrollBody != nullptr) {
+      m_scrollBody->adjustSize();
+      m_scrollBody->update();
     }
   }
 
   void MainWindow::showBanner(const QString& message, bool isError) {
+    m_bannerIsError = isError;
     if (message.isEmpty()) {
       m_bannerLabel->clear();
       m_bannerLabel->setVisible(false);
       return;
     }
     m_bannerLabel->setText(message);
-    if (isError) {
-      m_bannerLabel->setStyleSheet(
-          QString::fromUtf8(
-              "background-color: rgba(220, 38, 38, 45); border: 1px solid rgba(220, 38, 38, 130); border-radius: 4px;"
-          )
-      );
-    } else {
-      m_bannerLabel->setStyleSheet(
-          QString::fromUtf8(
-              "background-color: rgba(59, 130, 246, 35); border: 1px solid rgba(59, 130, 246, 110); border-radius: 4px;"
-          )
-      );
-    }
+    refreshBannerStyle();
     m_bannerLabel->setVisible(true);
+  }
+
+  void MainWindow::refreshBannerStyle() {
+    if (m_bannerLabel == nullptr) {
+      return;
+    }
+    const QPalette pal = palette();
+    const bool dark = isDarkPalette(pal);
+    const QColor fg = pal.color(QPalette::WindowText);
+    const QColor errAccent = dark ? QColor(239, 68, 68) : QColor(185, 28, 28);
+    const QColor accent = m_bannerIsError ? errAccent : pal.color(QPalette::Highlight);
+    const QColor bg(accent.red(), accent.green(), accent.blue(), dark ? 48 : 32);
+    const QColor border(accent.red(), accent.green(), accent.blue(), dark ? 150 : 120);
+    m_bannerLabel->setStyleSheet(
+        QString::fromUtf8(
+            "QLabel { color: %1; background-color: rgba(%2, %3, %4, %5); "
+            "border: 1px solid rgba(%6, %7, %8, %9); border-radius: 4px; }"
+        )
+            .arg(fg.name(QColor::HexRgb))
+            .arg(bg.red())
+            .arg(bg.green())
+            .arg(bg.blue())
+            .arg(bg.alpha())
+            .arg(border.red())
+            .arg(border.green())
+            .arg(border.blue())
+            .arg(border.alpha())
+    );
+  }
+
+  void MainWindow::refreshThemeStyles() {
+    if (m_bannerLabel != nullptr && !m_bannerLabel->text().isEmpty()) {
+      refreshBannerStyle();
+    }
+    for (auto* row : findChildren<DeviceRowWidget*>()) {
+      if (row != nullptr) {
+        row->refreshTheme();
+      }
+    }
   }
 
   void MainWindow::presentPairingPrompt(const PairingPrompt& prompt) {
@@ -532,6 +1039,19 @@ namespace bsdbluez::applet {
     }
     hide();
     event->ignore();
+  }
+
+  void MainWindow::changeEvent(QEvent* event) {
+    QMainWindow::changeEvent(event);
+    if (event != nullptr) {
+      const auto t = event->type();
+      if (t == QEvent::ApplicationPaletteChange
+          || t == QEvent::PaletteChange
+          || t == QEvent::ThemeChange
+          || t == QEvent::StyleChange) {
+        refreshThemeStyles();
+      }
+    }
   }
 
 } // namespace bsdbluez::applet

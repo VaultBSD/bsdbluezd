@@ -8,6 +8,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <expected>
 #include <fcntl.h>
@@ -19,17 +20,99 @@
 #include <tuple>
 #include <unistd.h>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
 #define L2CAP_SOCKET_CHECKED
 #include <bluetooth.h>
+#include <csignal>
+#include <map>
 #include <sdp.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #endif
 
 namespace bsdbluezd {
 
   namespace {
+
+    template <class... Ts> struct Overloaded : Ts... {
+      using Ts::operator()...;
+    };
+
+    void logDecodedHciEvent(std::string_view adapterId, const hci::DecodedHciEvent& ev) {
+      std::visit(
+          Overloaded{
+              [&](const hci::EvtConnectionComplete& e) {
+                (void)std::fprintf(
+                    stderr,
+                    "bsdbluezd[%.*s]: HCI Connection_Complete status=%#04x handle=%#06x link_type=%u addr=%s enc=%u\n",
+                    static_cast<int>(adapterId.size()), adapterId.data(), static_cast<unsigned>(e.status),
+                    static_cast<unsigned>(e.handle), static_cast<unsigned>(e.linkType), e.address.toString().c_str(),
+                    static_cast<unsigned>(e.encryptionEnabled)
+                );
+              },
+              [&](const hci::EvtDisconnectionComplete& e) {
+                (void)std::fprintf(
+                    stderr, "bsdbluezd[%.*s]: HCI Disconnection_Complete status=%#04x handle=%#06x reason=%#04x\n",
+                    static_cast<int>(adapterId.size()), adapterId.data(), static_cast<unsigned>(e.status),
+                    static_cast<unsigned>(e.handle), static_cast<unsigned>(e.reason)
+                );
+              },
+              [&](const hci::EvtAuthenticationComplete& e) {
+                (void)std::fprintf(
+                    stderr, "bsdbluezd[%.*s]: HCI Authentication_Complete status=%#04x handle=%#06x\n",
+                    static_cast<int>(adapterId.size()), adapterId.data(), static_cast<unsigned>(e.status),
+                    static_cast<unsigned>(e.handle)
+                );
+              },
+              [&](const hci::EvtEncryptionChange& e) {
+                (void)std::fprintf(
+                    stderr, "bsdbluezd[%.*s]: HCI Encryption_Change status=%#04x handle=%#06x enabled=%u\n",
+                    static_cast<int>(adapterId.size()), adapterId.data(), static_cast<unsigned>(e.status),
+                    static_cast<unsigned>(e.handle), static_cast<unsigned>(e.enabled)
+                );
+              },
+              [&](const hci::EvtLinkKeyRequest& e) {
+                (void)std::fprintf(
+                    stderr, "bsdbluezd[%.*s]: HCI Link_Key_Request addr=%s\n", static_cast<int>(adapterId.size()),
+                    adapterId.data(), e.address.toString().c_str()
+                );
+              },
+              [&](const hci::EvtLinkKeyNotification& e) {
+                (void)std::fprintf(
+                    stderr, "bsdbluezd[%.*s]: HCI Link_Key_Notification addr=%s key_type=%u\n",
+                    static_cast<int>(adapterId.size()), adapterId.data(), e.address.toString().c_str(),
+                    static_cast<unsigned>(e.keyType)
+                );
+              },
+              [&](const hci::EvtCommandComplete& e) {
+                if (e.status != 0U) {
+                  (void)std::fprintf(
+                      stderr, "bsdbluezd[%.*s]: HCI Command_Complete opcode=%#06x status=%#04x\n",
+                      static_cast<int>(adapterId.size()), adapterId.data(), static_cast<unsigned>(e.opcode),
+                      static_cast<unsigned>(e.status)
+                  );
+                }
+              },
+              [&](const hci::EvtCommandStatus& e) {
+                if (e.status != 0U) {
+                  (void)std::fprintf(
+                      stderr, "bsdbluezd[%.*s]: HCI Command_Status opcode=%#06x status=%#04x\n",
+                      static_cast<int>(adapterId.size()), adapterId.data(), static_cast<unsigned>(e.opcode),
+                      static_cast<unsigned>(e.status)
+                  );
+                }
+              },
+              [](const auto&) {},
+          },
+          ev
+      );
+      (void)std::fflush(stderr);
+    }
 
     [[nodiscard]] std::string netgraphToHciId(std::string_view ngName, std::string_view prefix) {
       // Map e.g. "ubt0hci" -> "hci0"
@@ -109,11 +192,164 @@ namespace bsdbluezd {
           info.discoverable = (se & 0x01U) != 0U;
           info.pairable = (se & 0x02U) != 0U;
         }
+
+        std::array<ng_hci_node_con_ep, 16> cons{};
+        struct ng_btsocket_hci_raw_con_list cl{};
+        cl.num_connections = static_cast<u_int32_t>(cons.size());
+        cl.connections = cons.data();
+        if (::ioctl(s, SIOC_HCI_RAW_NODE_GET_CON_LIST, &cl) == 0) {
+          for (std::uint32_t ci = 0U; ci < cl.num_connections; ++ci) {
+            if (cons[ci].link_type == NG_HCI_LINK_ACL && cons[ci].state == NG_HCI_CON_OPEN) {
+              const std::array<std::uint8_t, 6> rle = {
+                  cons[ci].bdaddr.b[0], cons[ci].bdaddr.b[1], cons[ci].bdaddr.b[2],
+                  cons[ci].bdaddr.b[3], cons[ci].bdaddr.b[4], cons[ci].bdaddr.b[5],
+              };
+              info.activeConnections.push_back(
+                  ActiveConnection{
+                      .address = BdAddr::fromLittleEndian(rle),
+                      .handle = cons[ci].con_handle,
+                  }
+              );
+            }
+          }
+        }
         ::bt_devclose(s);
       }
 
       ctx->out->push_back(std::move(info));
       return 0;
+    }
+
+    void ensureSspAndScEnabled(int hfd) {
+      auto readU8 = [hfd](std::uint16_t opcode, std::uint8_t& outVal) -> bool {
+        std::array<std::uint8_t, 4> rp{};
+        struct bt_devreq req{};
+        req.opcode = opcode;
+        req.rparam = rp.data();
+        req.rlen = rp.size();
+        if (::bt_devreq(hfd, &req, 2) == 0 && rp[0] == 0U) {
+          outVal = rp[1];
+          return true;
+        }
+        return false;
+      };
+      auto writeU8 = [hfd](std::uint16_t opcode, std::uint8_t val) {
+        std::uint8_t status = 0U;
+        struct bt_devreq req{};
+        req.opcode = opcode;
+        req.cparam = &val;
+        req.clen = sizeof(val);
+        req.rparam = &status;
+        req.rlen = sizeof(status);
+        (void)::bt_devreq(hfd, &req, 2);
+      };
+
+      std::array<std::uint8_t, 8> evMask = {0xffU, 0xffU, 0xfbU, 0xffU, 0x07U, 0xf8U, 0xbfU, 0x3dU};
+      {
+        std::uint8_t status = 0U;
+        struct bt_devreq req{};
+        req.opcode = hci::kOpSetEventMask;
+        req.cparam = evMask.data();
+        req.clen = evMask.size();
+        req.rparam = &status;
+        req.rlen = sizeof(status);
+        (void)::bt_devreq(hfd, &req, 2);
+      }
+
+      std::uint8_t origScan = 0U;
+      (void)readU8(hci::kOpReadScanEnable, origScan);
+      std::uint8_t sspMode = 0U;
+      const bool haveSsp = readU8(hci::kOpReadSimplePairingMode, sspMode);
+      std::uint8_t scHost = 0U;
+      const bool haveSc = readU8(hci::kOpReadSecureConnectionsHostSupport, scHost);
+
+      if ((haveSsp && sspMode != 1U) || (haveSc && scHost != 1U)) {
+        if (origScan != 0U) {
+          writeU8(hci::kOpWriteScanEnable, 0x00U);
+        }
+        if (haveSsp && sspMode != 1U) {
+          writeU8(hci::kOpWriteSimplePairingMode, 0x01U);
+        }
+        if (haveSc && scHost != 1U) {
+          writeU8(hci::kOpWriteSecureConnectionsHostSupport, 0x01U);
+        }
+        if (origScan != 0U) {
+          writeU8(hci::kOpWriteScanEnable, origScan);
+        }
+      }
+    }
+
+    void appendNormalizedUuid(std::vector<std::string>& out, std::string_view rawUuid) {
+      if (const auto nu = normalizeUuid(rawUuid)) {
+        if (std::ranges::find(out, *nu) == out.end()) {
+          out.push_back(*nu);
+        }
+      }
+    }
+
+    std::size_t appendSdpUuidsFromElement(std::span<const std::uint8_t> raw, std::vector<std::string>& out, int depth) {
+      if (raw.empty() || depth > 4) {
+        return raw.size();
+      }
+      static constexpr char kHex[] = "0123456789abcdef";
+      const std::uint8_t tag = raw[0];
+      if (tag == SDP_DATA_UUID16 && raw.size() >= 3U) {
+        const std::array<char, 4> hex{
+            kHex[(raw[1] >> 4U) & 0xFU], kHex[raw[1] & 0xFU], kHex[(raw[2] >> 4U) & 0xFU], kHex[raw[2] & 0xFU]
+        };
+        appendNormalizedUuid(out, std::string_view(hex.data(), hex.size()));
+        return 3U;
+      }
+      if (tag == SDP_DATA_UUID32 && raw.size() >= 5U) {
+        std::array<char, 8> hex{};
+        for (std::size_t i = 0U; i < 4U; ++i) {
+          hex[i * 2U] = kHex[(raw[1U + i] >> 4U) & 0xFU];
+          hex[(i * 2U) + 1U] = kHex[raw[1U + i] & 0xFU];
+        }
+        appendNormalizedUuid(out, std::string_view(hex.data(), hex.size()));
+        return 5U;
+      }
+      if (tag == SDP_DATA_UUID128 && raw.size() >= 17U) {
+        std::string u128;
+        u128.reserve(36U);
+        for (std::size_t i = 0U; i < 16U; ++i) {
+          if (i == 4U || i == 6U || i == 8U || i == 10U) {
+            u128.push_back('-');
+          }
+          u128.push_back(kHex[(raw[1U + i] >> 4U) & 0xFU]);
+          u128.push_back(kHex[raw[1U + i] & 0xFU]);
+        }
+        appendNormalizedUuid(out, u128);
+        return 17U;
+      }
+
+      std::size_t hdrLen = 0U;
+      std::size_t payloadLen = 0U;
+      if ((tag == SDP_DATA_SEQ8 || tag == SDP_DATA_ALT8) && raw.size() >= 2U) {
+        hdrLen = 2U;
+        payloadLen = raw[1];
+      } else if ((tag == SDP_DATA_SEQ16 || tag == SDP_DATA_ALT16) && raw.size() >= 3U) {
+        hdrLen = 3U;
+        payloadLen = (static_cast<std::size_t>(raw[1]) << 8U) | raw[2];
+      } else if (tag == SDP_DATA_SEQ32 && raw.size() >= 5U) {
+        hdrLen = 5U;
+        payloadLen = (static_cast<std::size_t>(raw[1]) << 24U)
+            | (static_cast<std::size_t>(raw[2]) << 16U)
+            | (static_cast<std::size_t>(raw[3]) << 8U)
+            | raw[4];
+      } else {
+        return raw.size();
+      }
+      const std::size_t avail = std::min(payloadLen, raw.size() - hdrLen);
+      std::size_t off = 0U;
+      while (off < avail) {
+        const std::size_t consumed = appendSdpUuidsFromElement(raw.subspan(hdrLen + off, avail - off), out, depth + 1);
+        if (consumed == 0U) {
+          break;
+        }
+        off += consumed;
+      }
+      return hdrLen + avail;
     }
 
     class RealFreeBsdBtSyscalls final : public IFreeBsdBtSyscalls {
@@ -137,6 +373,8 @@ namespace bsdbluezd {
               BluezError::Failed, "bt_devopen(" + node + ") failed: " + std::string(std::strerror(err)), err
           );
         }
+
+        ensureSspAndScEnabled(fd);
 
         struct bt_devfilter filter{};
         ::bt_devfilter_pkt_set(&filter, NG_HCI_EVENT_PKT);
@@ -202,38 +440,76 @@ namespace bsdbluezd {
         std::memcpy(lba.b, localLe.data(), 6U);
         std::memcpy(rba.b, remoteLe.data(), 6U);
         void* xs = ::sdp_open(&lba, &rba);
-        if (xs == nullptr) {
+        if (xs == nullptr || ::sdp_error(xs) != 0) {
+          if (xs != nullptr) {
+            ::sdp_close(xs);
+          }
           return {};
         }
         std::uint16_t serv = SDP_SERVICE_CLASS_PUBLIC_BROWSE_GROUP;
         std::uint32_t attrs[1] = {SDP_ATTR_RANGE(SDP_ATTR_SERVICE_CLASS_ID_LIST, SDP_ATTR_SERVICE_CLASS_ID_LIST)};
-        sdp_attr_t values[8]{};
-        for (auto& v : values) {
-          v.flags = SDP_ATTR_INVALID;
+        constexpr std::size_t kMaxSdpAttrs = 32U;
+        constexpr std::size_t kSdpBufBytes = 256U;
+        std::array<std::array<std::uint8_t, kSdpBufBytes>, kMaxSdpAttrs> bufs{};
+        std::array<sdp_attr_t, kMaxSdpAttrs> values{};
+        for (std::size_t i = 0U; i < kMaxSdpAttrs; ++i) {
+          values[i].flags = SDP_ATTR_INVALID;
+          values[i].attr = 0U;
+          values[i].vlen = static_cast<std::uint32_t>(kSdpBufBytes);
+          values[i].value = bufs[i].data();
         }
         std::vector<std::string> uuids;
-        if (::sdp_search(xs, 1, &serv, 1, attrs, 8, values) == 0) {
+        if (::sdp_search(xs, 1U, &serv, 1U, attrs, static_cast<std::uint32_t>(kMaxSdpAttrs), values.data()) == 0) {
           for (const auto& v : values) {
-            if (v.flags == SDP_ATTR_OK && v.vlen >= 3U && v.value != nullptr && (v.value[0] == 0x19U)) {
-              const std::uint16_t u16 =
-                  static_cast<std::uint16_t>((static_cast<std::uint16_t>(v.value[1]) << 8U) | v.value[2]);
-              static constexpr char kHex[] = "0123456789abcdef";
-              std::array<char, 4> buf{
-                  kHex[(u16 >> 12U) & 0xFU],
-                  kHex[(u16 >> 8U) & 0xFU],
-                  kHex[(u16 >> 4U) & 0xFU],
-                  kHex[u16 & 0xFU],
-              };
-              if (const auto nu = normalizeUuid(std::string_view(buf.data(), buf.size()))) {
-                if (std::ranges::find(uuids, *nu) == uuids.end()) {
-                  uuids.push_back(*nu);
-                }
-              }
+            if (v.flags == SDP_ATTR_OK && v.value != nullptr && v.vlen > 0U) {
+              (void)appendSdpUuidsFromElement(
+                  std::span<const std::uint8_t>(v.value, std::min<std::size_t>(v.vlen, kSdpBufBytes)), uuids, 0
+              );
             }
           }
         }
         ::sdp_close(xs);
         return uuids;
+      }
+
+      Result<int> openL2capHoldSocket(const BdAddr& localAddr, const BdAddr& remoteAddr) override {
+        const int fd = ::socket(PF_BLUETOOTH, SOCK_SEQPACKET | SOCK_NONBLOCK, BLUETOOTH_PROTO_L2CAP);
+        if (fd < 0) {
+          const int err = errno;
+          return makeError(BluezError::Failed, "L2CAP socket failed: " + std::string(std::strerror(err)), err);
+        }
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+        struct sockaddr_l2cap localSa{};
+        localSa.l2cap_len = sizeof(localSa);
+        localSa.l2cap_family = AF_BLUETOOTH;
+        const auto localLe = localAddr.toLittleEndian();
+        std::memcpy(localSa.l2cap_bdaddr.b, localLe.data(), 6U);
+        if (::bind(fd, reinterpret_cast<const struct sockaddr*>(&localSa), sizeof(localSa)) < 0) {
+          const int err = errno;
+          ::close(fd);
+          return makeError(BluezError::Failed, "L2CAP bind failed: " + std::string(std::strerror(err)), err);
+        }
+
+        struct sockaddr_l2cap remoteSa{};
+        remoteSa.l2cap_len = sizeof(remoteSa);
+        remoteSa.l2cap_family = AF_BLUETOOTH;
+        const auto remoteLe = remoteAddr.toLittleEndian();
+        std::memcpy(remoteSa.l2cap_bdaddr.b, remoteLe.data(), 6U);
+        remoteSa.l2cap_psm = htole16(NG_L2CAP_PSM_SDP);
+        if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&remoteSa), sizeof(remoteSa)) < 0
+            && errno != EINPROGRESS) {
+          const int err = errno;
+          ::close(fd);
+          return makeError(BluezError::Failed, "L2CAP connect failed: " + std::string(std::strerror(err)), err);
+        }
+        return fd;
+      }
+
+      void closeL2capSocket(int fd) noexcept override {
+        if (fd >= 0) {
+          ::close(fd);
+        }
       }
     };
 #else
@@ -258,6 +534,323 @@ namespace bsdbluezd {
     };
 #endif
 
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    constexpr std::uint8_t kHelperOpOpenL2capHold = 1U;
+    constexpr std::uint8_t kHelperOpCloseL2capHold = 2U;
+    constexpr std::uint8_t kHelperOpQuerySdp = 3U;
+    constexpr std::uint8_t kHelperOpStartAudio = 4U;
+    constexpr std::uint8_t kHelperOpStopAudio = 5U;
+    constexpr std::uint8_t kHelperOpSwitchCodec = 6U;
+
+    struct HelperAudioChild {
+      std::int64_t pid = -1;
+      std::string addr;
+      AudioProfile profile = AudioProfile::Off;
+      AudioCodec codec = AudioCodec::None;
+      AudioQuality quality = AudioQuality::High;
+      std::uint32_t sampleRate = 48000U;
+    };
+
+    bool writeAllFd(int fd, const void* buf, std::size_t len) noexcept {
+      const auto* ptr = static_cast<const std::uint8_t*>(buf);
+      std::size_t done = 0U;
+      while (done < len) {
+        const ssize_t n = ::write(fd, ptr + done, len - done);
+        if (n < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          return false;
+        }
+        if (n == 0) {
+          return false;
+        }
+        done += static_cast<std::size_t>(n);
+      }
+      return true;
+    }
+
+    bool readExactFd(int fd, void* buf, std::size_t len) noexcept {
+      auto* ptr = static_cast<std::uint8_t*>(buf);
+      std::size_t done = 0U;
+      while (done < len) {
+        const ssize_t n = ::read(fd, ptr + done, len - done);
+        if (n < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          return false;
+        }
+        if (n == 0) {
+          return false;
+        }
+        done += static_cast<std::size_t>(n);
+      }
+      return true;
+    }
+
+    void stopChildAudioProcess(HelperAudioChild& child, bool verbose) noexcept {
+      if (child.pid > 0) {
+        const pid_t pid = static_cast<pid_t>(child.pid);
+        if (::kill(pid, SIGTERM) == 0) {
+          int st = 0;
+          for (int i = 0; i < 20; ++i) {
+            const pid_t wr = ::waitpid(pid, &st, WNOHANG);
+            if (wr == pid || wr < 0) {
+              break;
+            }
+            ::usleep(50000);
+          }
+          if (::waitpid(pid, &st, WNOHANG) == 0) {
+            (void)::kill(pid, SIGKILL);
+            (void)::waitpid(pid, &st, 0);
+          }
+        } else {
+          int st = 0;
+          (void)::waitpid(pid, &st, WNOHANG);
+        }
+        if (verbose) {
+          (void)std::fprintf(
+              stderr, "bsdbluezd: stopped %s pid=%ld for %s\n",
+              (child.profile == AudioProfile::A2dpSink) ? "bta2dpd" : "bthfpd", static_cast<long>(pid),
+              child.addr.c_str()
+          );
+          (void)std::fflush(stderr);
+        }
+      }
+      child = HelperAudioChild{};
+    }
+
+    void reapExitedAudioChild(HelperAudioChild& child) noexcept {
+      if (child.pid > 0) {
+        int st = 0;
+        const pid_t wr = ::waitpid(static_cast<pid_t>(child.pid), &st, WNOHANG);
+        if (wr == static_cast<pid_t>(child.pid) || wr < 0) {
+          child = HelperAudioChild{};
+        }
+      }
+    }
+
+    std::array<std::int32_t, 2> startChildAudioProcess(
+        HelperAudioChild& child, std::string_view adapterId, std::string_view hciNode, std::string_view ubtNode,
+        std::string_view addrStr, const AudioSessionRequest& req, bool verbose
+    ) {
+      reapExitedAudioChild(child);
+
+      if (req.profile == AudioProfile::Off) {
+        stopChildAudioProcess(child, verbose);
+        return {0, 0};
+      }
+
+      if (child.pid > 0
+          && child.addr == addrStr
+          && child.profile == req.profile
+          && child.codec == req.codec
+          && child.quality == req.quality
+          && child.sampleRate == req.sampleRate) {
+        return {0, 0};
+      }
+
+      auto args = FreeBsdNetgraphBackend::buildAudioDaemonArgs(hciNode, ubtNode, addrStr, req, verbose);
+      if (args.empty()) {
+        return {static_cast<std::int32_t>(BluezError::InvalidArguments), EINVAL};
+      }
+      if (::access(args[0].c_str(), X_OK) != 0) {
+        const int err = errno != 0 ? errno : ENOENT;
+        if (verbose) {
+          (void)std::fprintf(stderr, "bsdbluezd: audio daemon unavailable: %s\n", args[0].c_str());
+          (void)std::fflush(stderr);
+        }
+        return {static_cast<std::int32_t>(BluezError::NotAvailable), err};
+      }
+
+      stopChildAudioProcess(child, verbose);
+
+      std::vector<char*> argvVec;
+      argvVec.reserve(args.size() + 1U);
+      for (auto& a : args) {
+        argvVec.push_back(a.data());
+      }
+      argvVec.push_back(nullptr);
+
+      const pid_t pid = ::fork();
+      if (pid < 0) {
+        const int err = errno;
+        return {static_cast<std::int32_t>(BluezError::Failed), err};
+      }
+      if (pid == 0) {
+        ::closefrom(3);
+        ::execv(args[0].c_str(), argvVec.data());
+        ::_exit(127);
+      }
+      child.pid = static_cast<std::int64_t>(pid);
+      child.addr = std::string(addrStr);
+      child.profile = req.profile;
+      child.codec = req.codec;
+      child.quality = req.quality;
+      child.sampleRate = req.sampleRate;
+      if (verbose) {
+        (void)std::fprintf(
+            stderr, "bsdbluezd[%.*s]: started %s pid=%ld for %.*s (codec=%s quality=%s)\n",
+            static_cast<int>(adapterId.size()), adapterId.data(), args[0].c_str(), static_cast<long>(pid),
+            static_cast<int>(addrStr.size()), addrStr.data(), audioCodecToString(req.codec),
+            audioQualityToString(req.quality)
+        );
+        (void)std::fflush(stderr);
+      }
+      return {0, 0};
+    }
+
+    std::array<std::int32_t, 2> switchChildAudioCodec(
+        HelperAudioChild& child, std::string_view adapterId, std::string_view hciNode, std::string_view ubtNode,
+        std::string_view addrStr, const AudioSessionRequest& req, bool verbose
+    ) {
+      reapExitedAudioChild(child);
+      if (req.profile == AudioProfile::HfpHf
+          && child.pid > 0
+          && child.addr == addrStr
+          && child.profile == AudioProfile::HfpHf) {
+        const int sig = (req.codec == AudioCodec::Cvsd) ? SIGUSR2 : SIGUSR1;
+        if (::kill(static_cast<pid_t>(child.pid), sig) == 0) {
+          child.codec = req.codec;
+          child.quality = req.quality;
+          child.sampleRate = (req.codec == AudioCodec::Cvsd) ? 8000U : 16000U;
+          if (verbose) {
+            (void)std::fprintf(
+                stderr, "bsdbluezd[%.*s]: signaled bthfpd pid=%ld -> %s\n", static_cast<int>(adapterId.size()),
+                adapterId.data(), static_cast<long>(child.pid), audioCodecToString(req.codec)
+            );
+            (void)std::fflush(stderr);
+          }
+          return {0, 0};
+        }
+      }
+      return startChildAudioProcess(child, adapterId, hciNode, ubtNode, addrStr, req, verbose);
+    }
+
+    int runNetgraphHelperLoop(int sockFd, IFreeBsdBtSyscalls& sys, bool verbose) noexcept {
+      std::map<std::int32_t, int> heldFds;
+      std::int32_t nextToken = 1;
+      HelperAudioChild audioChild{};
+
+      std::uint8_t op = 0U;
+      while (readExactFd(sockFd, &op, sizeof(op))) {
+        if (op == kHelperOpOpenL2capHold) {
+          std::array<std::uint8_t, 12> addrs{};
+          if (!readExactFd(sockFd, addrs.data(), addrs.size())) {
+            break;
+          }
+          const BdAddr local = BdAddr::fromLittleEndian(std::span<const std::uint8_t, 6>(addrs.data(), 6U));
+          const BdAddr remote = BdAddr::fromLittleEndian(std::span<const std::uint8_t, 6>(addrs.data() + 6U, 6U));
+          auto r = sys.openL2capHoldSocket(local, remote);
+          std::array<std::int32_t, 2> reply{0, 0};
+          if (r.has_value()) {
+            const std::int32_t tok = nextToken++;
+            heldFds.emplace(tok, *r);
+            reply[0] = 0;
+            reply[1] = tok;
+          } else {
+            reply[0] = static_cast<std::int32_t>(r.error().code);
+            reply[1] = r.error().errnum;
+          }
+          if (!writeAllFd(sockFd, reply.data(), sizeof(reply))) {
+            break;
+          }
+        } else if (op == kHelperOpCloseL2capHold) {
+          std::int32_t tok = 0;
+          if (!readExactFd(sockFd, &tok, sizeof(tok))) {
+            break;
+          }
+          if (const auto hit = heldFds.find(tok); hit != heldFds.end()) {
+            sys.closeL2capSocket(hit->second);
+            heldFds.erase(hit);
+          }
+          const std::int32_t ok = 0;
+          if (!writeAllFd(sockFd, &ok, sizeof(ok))) {
+            break;
+          }
+        } else if (op == kHelperOpQuerySdp) {
+          std::array<std::uint8_t, 12> addrs{};
+          if (!readExactFd(sockFd, addrs.data(), addrs.size())) {
+            break;
+          }
+          const BdAddr local = BdAddr::fromLittleEndian(std::span<const std::uint8_t, 6>(addrs.data(), 6U));
+          const BdAddr remote = BdAddr::fromLittleEndian(std::span<const std::uint8_t, 6>(addrs.data() + 6U, 6U));
+          const auto uuids = sys.querySdpUuids(local, remote);
+          const auto count = static_cast<std::uint32_t>(uuids.size());
+          if (!writeAllFd(sockFd, &count, sizeof(count))) {
+            break;
+          }
+          bool writeFailed = false;
+          for (const auto& u : uuids) {
+            const auto ulen = static_cast<std::uint16_t>(std::min<std::size_t>(u.size(), 64U));
+            if (!writeAllFd(sockFd, &ulen, sizeof(ulen)) || (ulen > 0U && !writeAllFd(sockFd, u.data(), ulen))) {
+              writeFailed = true;
+              break;
+            }
+          }
+          if (writeFailed) {
+            break;
+          }
+        } else if (op == kHelperOpStartAudio || op == kHelperOpSwitchCodec) {
+          std::array<std::uint8_t, 20> hdr{};
+          if (!readExactFd(sockFd, hdr.data(), hdr.size())) {
+            break;
+          }
+          const bool vFlag = hdr[0] != 0U;
+          AudioSessionRequest req{};
+          req.profile = static_cast<AudioProfile>(hdr[1]);
+          req.codec = static_cast<AudioCodec>(hdr[2]);
+          req.quality = static_cast<AudioQuality>(hdr[3]);
+          std::memcpy(&req.sampleRate, hdr.data() + 4U, sizeof(req.sampleRate));
+          const std::size_t adLen = (static_cast<std::size_t>(hdr[8]) << 8U) | hdr[9];
+          const std::size_t hciLen = (static_cast<std::size_t>(hdr[10]) << 8U) | hdr[11];
+          const std::size_t ubtLen = (static_cast<std::size_t>(hdr[12]) << 8U) | hdr[13];
+          const BdAddr remote = BdAddr::fromLittleEndian(std::span<const std::uint8_t, 6>(hdr.data() + 14U, 6U));
+          std::string adapterStr(adLen, '\0');
+          std::string hciStr(hciLen, '\0');
+          std::string ubtStr(ubtLen, '\0');
+          if ((adLen > 0U && !readExactFd(sockFd, adapterStr.data(), adLen))
+              || (hciLen > 0U && !readExactFd(sockFd, hciStr.data(), hciLen))
+              || (ubtLen > 0U && !readExactFd(sockFd, ubtStr.data(), ubtLen))) {
+            break;
+          }
+          const auto reply = (op == kHelperOpSwitchCodec)
+              ? switchChildAudioCodec(audioChild, adapterStr, hciStr, ubtStr, remote.toString(), req, verbose || vFlag)
+              : startChildAudioProcess(
+                    audioChild, adapterStr, hciStr, ubtStr, remote.toString(), req, verbose || vFlag
+                );
+          if (!writeAllFd(sockFd, reply.data(), sizeof(reply))) {
+            break;
+          }
+        } else if (op == kHelperOpStopAudio) {
+          std::array<std::uint8_t, 6> rbytes{};
+          if (!readExactFd(sockFd, rbytes.data(), rbytes.size())) {
+            break;
+          }
+          const BdAddr remote = BdAddr::fromLittleEndian(rbytes);
+          if (audioChild.pid > 0 && (remote.isZero() || audioChild.addr == remote.toString())) {
+            stopChildAudioProcess(audioChild, verbose);
+          }
+          const std::int32_t ok = 0;
+          if (!writeAllFd(sockFd, &ok, sizeof(ok))) {
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+
+      stopChildAudioProcess(audioChild, verbose);
+      for (const auto& [tok, lfd] : heldFds) {
+        (void)tok;
+        sys.closeL2capSocket(lfd);
+      }
+      heldFds.clear();
+      return 0;
+    }
+#endif
+
   } // namespace
 
   std::unique_ptr<IFreeBsdBtSyscalls> createPlatformBtSyscalls() {
@@ -269,17 +862,33 @@ namespace bsdbluezd {
   }
 
   FreeBsdNetgraphBackend::FreeBsdNetgraphBackend(
-      IFreeBsdBtSyscalls& syscalls, std::string adapterPrefix, bool disableHotplugAfterSandbox
+      IFreeBsdBtSyscalls& syscalls, std::string adapterPrefix, bool disableHotplugAfterSandbox, bool verbose
   )
-      : m_sys(syscalls), m_adapterPrefix(std::move(adapterPrefix)), m_disableHotplug(disableHotplugAfterSandbox) {}
+      : m_sys(syscalls), m_adapterPrefix(std::move(adapterPrefix)), m_disableHotplug(disableHotplugAfterSandbox),
+        m_verbose(verbose) {}
 
   FreeBsdNetgraphBackend::~FreeBsdNetgraphBackend() {
+    stopAudioSession("", BdAddr{});
     for (const auto& [id, ad] : m_openAdapters) {
+      for (const auto& [addr, lfd] : ad.l2capHoldFds) {
+        closeHoldHandle(lfd);
+      }
       if (ad.fd >= 0) {
         m_sys.closeHciSocket(ad.fd);
       }
     }
     m_openAdapters.clear();
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    if (m_helperFd >= 0) {
+      (void)::close(m_helperFd);
+      m_helperFd = -1;
+    }
+    if (m_helperPid > 0) {
+      int st = 0;
+      (void)::waitpid(static_cast<pid_t>(m_helperPid), &st, 0);
+      m_helperPid = -1;
+    }
+#endif
   }
 
   Result<std::vector<AdapterInfo>> FreeBsdNetgraphBackend::enumerateAdapters() {
@@ -318,17 +927,25 @@ namespace bsdbluezd {
     ad.powered = kit->second.powered;
     ad.discoverable = kit->second.discoverable;
     ad.pairable = kit->second.pairable;
+    for (const auto& conn : kit->second.activeConnections) {
+      if (conn.handle != 0U) {
+        ad.handleToAddr[conn.handle] = conn.address.toString();
+      }
+    }
     m_openAdapters.emplace(ad.adapterId, ad);
 
-    // Enable RSSI + EIR inquiry results (mode 0x02) and SSP (0x01) best-effort.
+    // Enable RSSI + EIR inquiry results (mode 0x02) best-effort.
     std::ignore = m_sys.writeHciPacket(ad.fd, hci::buildWriteUint8Cmd(hci::kOpWriteInquiryMode, 0x02U));
-    std::ignore = m_sys.writeHciPacket(ad.fd, hci::buildWriteUint8Cmd(hci::kOpWriteSimplePairingMode, 0x01U));
     return {};
   }
 
   void FreeBsdNetgraphBackend::closeAdapter(std::string_view adapterId) {
+    stopAudioSession(adapterId, BdAddr{});
     const auto it = m_openAdapters.find(std::string(adapterId));
     if (it != m_openAdapters.end()) {
+      for (const auto& [addr, lfd] : it->second.l2capHoldFds) {
+        closeHoldHandle(lfd);
+      }
       if (it->second.fd >= 0) {
         m_sys.closeHciSocket(it->second.fd);
       }
@@ -405,7 +1022,34 @@ namespace bsdbluezd {
     if (it == m_openAdapters.end()) {
       return makeError(BluezError::DoesNotExist, "adapter not open");
     }
-    return m_sys.writeHciPacket(it->second.fd, hci::buildCreateConnectionCmd(addr, 0x01U));
+    auto& ad = it->second;
+    const std::string addrKey = addr.toString();
+    if (const auto holdIt = ad.l2capHoldFds.find(addrKey); holdIt != ad.l2capHoldFds.end()) {
+      closeHoldHandle(holdIt->second);
+      ad.l2capHoldFds.erase(holdIt);
+    }
+    const auto l2 = openHoldHandle(ad.localAddr, addr);
+    if (l2.has_value()) {
+      ad.l2capHoldFds.emplace(addrKey, *l2);
+      if (m_verbose) {
+        (void)std::fprintf(
+            stderr, "bsdbluezd[%s]: opened L2CAP hold socket fd=%d to %s\n", ad.adapterId.c_str(), *l2, addrKey.c_str()
+        );
+        (void)std::fflush(stderr);
+      }
+      return {};
+    }
+    if (l2.error().code != BluezError::NotSupported) {
+      if (m_verbose) {
+        (void)std::fprintf(
+            stderr, "bsdbluezd[%s]: L2CAP hold connect to %s failed: %s\n", ad.adapterId.c_str(), addrKey.c_str(),
+            l2.error().message.c_str()
+        );
+        (void)std::fflush(stderr);
+      }
+      return std::unexpected(l2.error());
+    }
+    return m_sys.writeHciPacket(ad.fd, hci::buildCreateConnectionCmd(addr, 0x01U));
   }
 
   Result<void> FreeBsdNetgraphBackend::disconnectDevice(std::string_view adapterId, std::uint16_t handle) {
@@ -413,7 +1057,15 @@ namespace bsdbluezd {
     if (it == m_openAdapters.end()) {
       return makeError(BluezError::DoesNotExist, "adapter not open");
     }
-    return m_sys.writeHciPacket(it->second.fd, hci::buildDisconnectCmd(handle, 0x13U));
+    auto& ad = it->second;
+    if (const auto hit = ad.handleToAddr.find(handle); hit != ad.handleToAddr.end()) {
+      if (const auto fit = ad.l2capHoldFds.find(hit->second); fit != ad.l2capHoldFds.end()) {
+        closeHoldHandle(fit->second);
+        ad.l2capHoldFds.erase(fit);
+      }
+      ad.handleToAddr.erase(hit);
+    }
+    return m_sys.writeHciPacket(ad.fd, hci::buildDisconnectCmd(handle, 0x13U));
   }
 
   Result<void> FreeBsdNetgraphBackend::pairDevice(std::string_view adapterId, const BdAddr& addr) {
@@ -436,12 +1088,385 @@ namespace bsdbluezd {
     return m_sys.writeHciPacket(it->second.fd, pkt);
   }
 
+  Result<int> FreeBsdNetgraphBackend::prepareForSandbox() {
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    if (m_helperFd >= 0) {
+      return m_helperFd;
+    }
+    std::array<int, 2> sv{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv.data()) < 0) {
+      const int err = errno;
+      return makeError(BluezError::Failed, "socketpair(helper) failed: " + std::string(std::strerror(err)), err);
+    }
+    const pid_t child = ::fork();
+    if (child < 0) {
+      const int err = errno;
+      (void)::close(sv[0]);
+      (void)::close(sv[1]);
+      return makeError(BluezError::Failed, "fork(helper) failed: " + std::string(std::strerror(err)), err);
+    }
+    if (child == 0) {
+      (void)::close(sv[0]);
+      if (sv[1] != 3) {
+        if (::dup2(sv[1], 3) < 0) {
+          ::_exit(127);
+        }
+        (void)::close(sv[1]);
+      }
+      ::closefrom(4);
+      const int rc = runNetgraphHelperLoop(3, m_sys, m_verbose);
+      ::_exit(rc);
+    }
+    (void)::close(sv[1]);
+    m_helperFd = sv[0];
+    m_helperPid = static_cast<std::int64_t>(child);
+    return m_helperFd;
+#else
+    (void)m_helperPid;
+    return m_helperFd;
+#endif
+  }
+
+  Result<int> FreeBsdNetgraphBackend::openHoldHandle(const BdAddr& localAddr, const BdAddr& remoteAddr) {
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    if (m_helperFd >= 0) {
+      const auto localLe = localAddr.toLittleEndian();
+      const auto remoteLe = remoteAddr.toLittleEndian();
+      std::array<std::uint8_t, 13> req{};
+      req[0] = kHelperOpOpenL2capHold;
+      std::memcpy(req.data() + 1U, localLe.data(), 6U);
+      std::memcpy(req.data() + 7U, remoteLe.data(), 6U);
+      std::array<std::int32_t, 2> reply{};
+      if (!writeAllFd(m_helperFd, req.data(), req.size()) || !readExactFd(m_helperFd, reply.data(), sizeof(reply))) {
+        return makeError(BluezError::Failed, "L2CAP helper IPC failed", EIO);
+      }
+      if (reply[0] == 0) {
+        return static_cast<int>(reply[1]);
+      }
+      return makeError(
+          static_cast<BluezError>(reply[0]), "L2CAP hold failed: " + std::string(std::strerror(reply[1])), reply[1]
+      );
+    }
+#endif
+    return m_sys.openL2capHoldSocket(localAddr, remoteAddr);
+  }
+
+  void FreeBsdNetgraphBackend::closeHoldHandle(int handleOrFd) noexcept {
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    if (m_helperFd >= 0) {
+      std::array<std::uint8_t, 5> req{};
+      req[0] = kHelperOpCloseL2capHold;
+      const auto tok = static_cast<std::int32_t>(handleOrFd);
+      std::memcpy(req.data() + 1U, &tok, sizeof(tok));
+      std::int32_t ok = 0;
+      if (writeAllFd(m_helperFd, req.data(), req.size())) {
+        (void)readExactFd(m_helperFd, &ok, sizeof(ok));
+      }
+      return;
+    }
+#endif
+    m_sys.closeL2capSocket(handleOrFd);
+  }
+
+  void FreeBsdNetgraphBackend::ensureL2capHold(OpenAdapter& ad, const BdAddr& addr) noexcept {
+    const std::string addrKey = addr.toString();
+    if (ad.l2capHoldFds.contains(addrKey)) {
+      return;
+    }
+    const auto l2 = openHoldHandle(ad.localAddr, addr);
+    if (l2.has_value()) {
+      ad.l2capHoldFds.emplace(addrKey, *l2);
+      if (m_verbose) {
+        (void)std::fprintf(
+            stderr, "bsdbluezd[%s]: opened L2CAP hold socket fd=%d to %s\n", ad.adapterId.c_str(), *l2, addrKey.c_str()
+        );
+        (void)std::fflush(stderr);
+      }
+    }
+  }
+
+  void FreeBsdNetgraphBackend::releaseL2capHold(OpenAdapter& ad, const std::string& addrKey) noexcept {
+    if (const auto fit = ad.l2capHoldFds.find(addrKey); fit != ad.l2capHoldFds.end()) {
+      const int lfd = fit->second;
+      closeHoldHandle(lfd);
+      ad.l2capHoldFds.erase(fit);
+      if (m_verbose) {
+        (void)std::fprintf(
+            stderr, "bsdbluezd[%s]: released L2CAP hold socket fd=%d for %s\n", ad.adapterId.c_str(), lfd,
+            addrKey.c_str()
+        );
+        (void)std::fflush(stderr);
+      }
+    }
+  }
+
+  bool FreeBsdNetgraphBackend::hasL2capHold(std::string_view adapterId, const BdAddr& addr) const noexcept {
+    const auto it = m_openAdapters.find(std::string(adapterId));
+    if (it == m_openAdapters.end()) {
+      return false;
+    }
+    return it->second.l2capHoldFds.contains(addr.toString());
+  }
+
+  std::vector<std::string> FreeBsdNetgraphBackend::buildAudioDaemonArgs(
+      std::string_view hciNode, std::string_view ubtNode, std::string_view addrStr, const AudioSessionRequest& request,
+      bool verbose
+  ) {
+    if (request.profile == AudioProfile::A2dpSink) {
+      const std::string codecStr = (request.codec == AudioCodec::Sbc) ? "sbc" : "aac";
+      const std::string qualStr = audioQualityToString(request.quality);
+      const std::uint32_t rate =
+          (request.sampleRate == 44100U || request.sampleRate == 48000U) ? request.sampleRate : 48000U;
+      std::vector<std::string> args{
+          "/usr/local/sbin/bta2dpd",
+          "-f",
+          "-k",
+          "-u",
+          std::string(hciNode),
+          "-d",
+          std::string(addrStr),
+          "-c",
+          codecStr,
+          "-q",
+          qualStr,
+          "-r",
+          std::to_string(rate),
+          "-n",
+          "dsp.bta2dp",
+      };
+      if (verbose) {
+        args.emplace_back("-v");
+      }
+      return args;
+    }
+    if (request.profile == AudioProfile::HfpHf) {
+      std::string codecStr = "auto";
+      if (request.codec == AudioCodec::Msbc) {
+        codecStr = "msbc";
+      } else if (request.codec == AudioCodec::Cvsd) {
+        codecStr = "cvsd";
+      }
+      std::vector<std::string> args{
+          "/usr/local/sbin/bthfpd",
+          "-f",
+          "-k",
+          "-u",
+          std::string(hciNode),
+          "-b",
+          std::string(ubtNode),
+          "-d",
+          std::string(addrStr),
+          "-p",
+          "auto",
+          "-c",
+          codecStr,
+          "-n",
+          "dsp.bthfp",
+      };
+      if (verbose) {
+        args.emplace_back("-v");
+      }
+      return args;
+    }
+    return {};
+  }
+
   std::vector<std::string> FreeBsdNetgraphBackend::querySdpUuids(std::string_view adapterId, const BdAddr& addr) {
     const auto it = m_openAdapters.find(std::string(adapterId));
     if (it == m_openAdapters.end()) {
       return {};
     }
+    // Release any PSM=SDP L2CAP hold socket before libsdp opens its own SDP client channel.
+    releaseL2capHold(it->second, addr.toString());
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    if (m_helperFd >= 0) {
+      const auto localLe = it->second.localAddr.toLittleEndian();
+      const auto remoteLe = addr.toLittleEndian();
+      std::array<std::uint8_t, 13> req{};
+      req[0] = kHelperOpQuerySdp;
+      std::memcpy(req.data() + 1U, localLe.data(), 6U);
+      std::memcpy(req.data() + 7U, remoteLe.data(), 6U);
+      std::uint32_t count = 0U;
+      if (!writeAllFd(m_helperFd, req.data(), req.size()) || !readExactFd(m_helperFd, &count, sizeof(count))) {
+        return {};
+      }
+      std::vector<std::string> out;
+      out.reserve(std::min<std::uint32_t>(count, 64U));
+      for (std::uint32_t i = 0U; i < count; ++i) {
+        std::uint16_t ulen = 0U;
+        if (!readExactFd(m_helperFd, &ulen, sizeof(ulen))) {
+          break;
+        }
+        std::string u(ulen, '\0');
+        if (ulen > 0U && !readExactFd(m_helperFd, u.data(), ulen)) {
+          break;
+        }
+        out.push_back(std::move(u));
+      }
+      return out;
+    }
+#endif
     return m_sys.querySdpUuids(it->second.localAddr, addr);
+  }
+
+  void FreeBsdNetgraphBackend::stopTrackedAudioProcess() noexcept {
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    HelperAudioChild tmp{
+        .pid = m_audioChild.pid,
+        .addr = m_audioChild.addr,
+        .profile = m_audioChild.profile,
+        .codec = m_audioChild.codec,
+        .quality = m_audioChild.quality,
+        .sampleRate = m_audioChild.sampleRate,
+    };
+    stopChildAudioProcess(tmp, m_verbose);
+#endif
+    m_audioChild = TrackedAudioChild{};
+  }
+
+  Result<void> FreeBsdNetgraphBackend::dispatchAudioHelperOp(
+      std::uint8_t op, std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request
+  ) {
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    std::string addrStr = addr.toString();
+    std::string hciNode = "ubt0hci";
+    OpenAdapter* openAd = nullptr;
+    if (const auto ait = m_openAdapters.find(std::string(adapterId)); ait != m_openAdapters.end()) {
+      openAd = &ait->second;
+      if (!ait->second.netgraphNode.empty()) {
+        hciNode = ait->second.netgraphNode;
+      }
+    } else if (
+        const auto kit = m_knownAdapters.find(std::string(adapterId));
+        kit != m_knownAdapters.end() && !kit->second.netgraphNode.empty()
+    ) {
+      hciNode = kit->second.netgraphNode;
+    }
+    std::string ubtNode = hciNode;
+    if (ubtNode.ends_with("hci")) {
+      ubtNode.resize(ubtNode.size() - 3U);
+    }
+
+    // Keep ACL alive via L2CAP hold socket across profile/codec transitions or audio stop.
+    if (openAd != nullptr && (request.profile != AudioProfile::HfpHf || op == kHelperOpStartAudio)) {
+      ensureL2capHold(*openAd, addr);
+    }
+
+    std::array<std::int32_t, 2> reply{0, 0};
+    if (m_helperFd >= 0) {
+      const auto remoteLe = addr.toLittleEndian();
+      const auto adLen = static_cast<std::uint16_t>(std::min<std::size_t>(adapterId.size(), 64U));
+      const auto hciLen = static_cast<std::uint16_t>(std::min<std::size_t>(hciNode.size(), 64U));
+      const auto ubtLen = static_cast<std::uint16_t>(std::min<std::size_t>(ubtNode.size(), 64U));
+      std::array<std::uint8_t, 21> hdr{};
+      hdr[0] = op;
+      hdr[1] = m_verbose ? 1U : 0U;
+      hdr[2] = static_cast<std::uint8_t>(request.profile);
+      hdr[3] = static_cast<std::uint8_t>(request.codec);
+      hdr[4] = static_cast<std::uint8_t>(request.quality);
+      std::memcpy(hdr.data() + 5U, &request.sampleRate, sizeof(request.sampleRate));
+      hdr[9] = static_cast<std::uint8_t>((adLen >> 8U) & 0xFFU);
+      hdr[10] = static_cast<std::uint8_t>(adLen & 0xFFU);
+      hdr[11] = static_cast<std::uint8_t>((hciLen >> 8U) & 0xFFU);
+      hdr[12] = static_cast<std::uint8_t>(hciLen & 0xFFU);
+      hdr[13] = static_cast<std::uint8_t>((ubtLen >> 8U) & 0xFFU);
+      hdr[14] = static_cast<std::uint8_t>(ubtLen & 0xFFU);
+      std::memcpy(hdr.data() + 15U, remoteLe.data(), 6U);
+      if (!writeAllFd(m_helperFd, hdr.data(), hdr.size())
+          || (adLen > 0U && !writeAllFd(m_helperFd, adapterId.data(), adLen))
+          || (hciLen > 0U && !writeAllFd(m_helperFd, hciNode.data(), hciLen))
+          || (ubtLen > 0U && !writeAllFd(m_helperFd, ubtNode.data(), ubtLen))
+          || !readExactFd(m_helperFd, reply.data(), sizeof(reply))) {
+        return makeError(BluezError::Failed, "audio helper IPC failed", EIO);
+      }
+    } else {
+      HelperAudioChild tmp{
+          .pid = m_audioChild.pid,
+          .addr = m_audioChild.addr,
+          .profile = m_audioChild.profile,
+          .codec = m_audioChild.codec,
+          .quality = m_audioChild.quality,
+          .sampleRate = m_audioChild.sampleRate,
+      };
+      reply = (op == kHelperOpSwitchCodec)
+          ? switchChildAudioCodec(tmp, adapterId, hciNode, ubtNode, addrStr, request, m_verbose)
+          : startChildAudioProcess(tmp, adapterId, hciNode, ubtNode, addrStr, request, m_verbose);
+      m_audioChild.pid = tmp.pid;
+      m_audioChild.addr = std::move(tmp.addr);
+      m_audioChild.profile = tmp.profile;
+      m_audioChild.codec = tmp.codec;
+      m_audioChild.quality = tmp.quality;
+      m_audioChild.sampleRate = tmp.sampleRate;
+    }
+
+    if (reply[0] != 0) {
+      return makeError(
+          static_cast<BluezError>(reply[0]), "audio session operation failed: " + std::string(std::strerror(reply[1])),
+          reply[1]
+      );
+    }
+    return {};
+#else
+    (void)op;
+    (void)adapterId;
+    (void)addr;
+    (void)request;
+    (void)m_verbose;
+    return {};
+#endif
+  }
+
+  Result<void> FreeBsdNetgraphBackend::setAudioSession(
+      std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request
+  ) {
+    if (request.profile == AudioProfile::Off) {
+      if (const auto ait = m_openAdapters.find(std::string(adapterId)); ait != m_openAdapters.end()) {
+        ensureL2capHold(ait->second, addr);
+      }
+      stopAudioSession(adapterId, addr);
+      return {};
+    }
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    return dispatchAudioHelperOp(kHelperOpStartAudio, adapterId, addr, request);
+#else
+    (void)adapterId;
+    (void)addr;
+    return {};
+#endif
+  }
+
+  Result<void> FreeBsdNetgraphBackend::switchAudioCodec(
+      std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request
+  ) {
+    if (request.profile == AudioProfile::Off) {
+      return makeError(BluezError::NotSupported, "cannot switch codec when audio profile is off");
+    }
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    return dispatchAudioHelperOp(kHelperOpSwitchCodec, adapterId, addr, request);
+#else
+    (void)adapterId;
+    (void)addr;
+    return {};
+#endif
+  }
+
+  void FreeBsdNetgraphBackend::stopAudioSession(std::string_view /*adapterId*/, const BdAddr& addr) {
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    if (m_helperFd >= 0) {
+      const auto remoteLe = addr.toLittleEndian();
+      std::array<std::uint8_t, 7> req{};
+      req[0] = kHelperOpStopAudio;
+      std::memcpy(req.data() + 1U, remoteLe.data(), 6U);
+      std::int32_t ok = 0;
+      if (writeAllFd(m_helperFd, req.data(), req.size())) {
+        (void)readExactFd(m_helperFd, &ok, sizeof(ok));
+      }
+      return;
+    }
+#endif
+    if (m_audioChild.pid > 0 && (addr.isZero() || m_audioChild.addr == addr.toString())) {
+      stopTrackedAudioProcess();
+    }
   }
 
   std::vector<int> FreeBsdNetgraphBackend::eventFileDescriptors() const {
@@ -474,8 +1499,37 @@ namespace bsdbluezd {
       if (pkt->empty()) {
         break;
       }
-      if (const auto ev = hci::decodeHciEvent(*pkt); ev.has_value() && m_callback) {
-        m_callback(adapterId, *ev);
+      if (const auto ev = hci::decodeHciEvent(*pkt); ev.has_value()) {
+        if (m_verbose) {
+          logDecodedHciEvent(adapterId, *ev);
+        }
+        if (const auto* cc = std::get_if<hci::EvtConnectionComplete>(&*ev);
+            cc != nullptr && cc->linkType == hci::kLinkTypeAcl) {
+          if (const auto ait = m_openAdapters.find(adapterId); ait != m_openAdapters.end()) {
+            const std::string addrKey = cc->address.toString();
+            if (cc->status == 0U) {
+              ait->second.handleToAddr[cc->handle] = addrKey;
+            } else if (const auto fit = ait->second.l2capHoldFds.find(addrKey); fit != ait->second.l2capHoldFds.end()) {
+              closeHoldHandle(fit->second);
+              ait->second.l2capHoldFds.erase(fit);
+            }
+          }
+        } else if (
+            const auto* dc = std::get_if<hci::EvtDisconnectionComplete>(&*ev); dc != nullptr && dc->status == 0U
+        ) {
+          if (const auto ait = m_openAdapters.find(adapterId); ait != m_openAdapters.end()) {
+            if (const auto hit = ait->second.handleToAddr.find(dc->handle); hit != ait->second.handleToAddr.end()) {
+              if (const auto fit = ait->second.l2capHoldFds.find(hit->second); fit != ait->second.l2capHoldFds.end()) {
+                closeHoldHandle(fit->second);
+                ait->second.l2capHoldFds.erase(fit);
+              }
+              ait->second.handleToAddr.erase(hit);
+            }
+          }
+        }
+        if (m_callback) {
+          m_callback(adapterId, *ev);
+        }
       }
     }
     return {};

@@ -20,7 +20,7 @@ namespace bsdbluezd {
     Sandbox(Sandbox&&) = delete;
     Sandbox& operator=(Sandbox&&) = delete;
 
-    void setProtectedFds(int stateDirFd, int devdFd, std::vector<int> hciFds, int dbusFd = -1);
+    void setProtectedFds(int stateDirFd, int devdFd, std::vector<int> hciFds, int dbusFd = -1, int helperFd = -1);
 
     [[nodiscard]] Result<void> prepare(AuthMode authMode) override;
     [[nodiscard]] Result<bool> enter() override;
@@ -37,6 +37,7 @@ namespace bsdbluezd {
     int m_stateDirFd = -1;
     int m_devdFd = -1;
     int m_dbusFd = -1;
+    int m_helperFd = -1;
     std::vector<int> m_hciFds;
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_CASPER)
     void* m_capCasper = nullptr;

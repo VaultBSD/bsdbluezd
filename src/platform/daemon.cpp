@@ -58,7 +58,13 @@ namespace bsdbluezd {
     std::signal(SIGPIPE, SIG_IGN);
 
     auto syscalls = createPlatformBtSyscalls();
-    FreeBsdNetgraphBackend backend(*syscalls, m_config.adapterPrefix, m_config.sandboxEnabled);
+    FreeBsdNetgraphBackend backend(*syscalls, m_config.adapterPrefix, m_config.sandboxEnabled, m_config.verbose);
+    if (m_config.sandboxEnabled) {
+      if (auto hres = backend.prepareForSandbox(); !hres.has_value()) {
+        std::fprintf(stderr, "bsdbluezd: helper prepare failed: %s\n", hres.error().message.c_str());
+        return 1;
+      }
+    }
     FileDeviceStore store(m_config.stateDir, m_config.hcsecdKeysPath, m_config.hcsecdConfPath);
     if (auto r = store.openStateRoot(); !r.has_value()) {
       std::fprintf(
@@ -135,9 +141,12 @@ namespace bsdbluezd {
     if (m_config.sandboxEnabled) {
       int dbusFd = -1;
       (void)::dbus_connection_get_unix_fd(conn.get(), &dbusFd);
-      sandbox.setProtectedFds(store.rootDirFd(), devd.fd(), backend.eventFileDescriptors(), dbusFd);
+      sandbox.setProtectedFds(
+          store.rootDirFd(), devd.fd(), backend.eventFileDescriptors(), dbusFd, backend.helperFileDescriptor()
+      );
       if (auto entered = sandbox.enter(); entered.has_value() && *entered && m_config.verbose) {
         std::puts("bsdbluezd: entered Capsicum capability mode");
+        (void)std::fflush(stdout);
       }
     }
 

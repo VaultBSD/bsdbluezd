@@ -39,6 +39,7 @@ namespace bsdbluez::applet {
     constexpr auto kAdapterIface = "org.bluez.Adapter1";
     constexpr auto kDeviceIface = "org.bluez.Device1";
     constexpr auto kBatteryIface = "org.bluez.Battery1";
+    constexpr auto kAudioIface = "org.vaultbsd.bsdbluezd.Audio1";
 
     [[nodiscard]] QString friendlyDbusError(const QDBusError& err, const QString& fallback) {
       if (!err.message().isEmpty()) {
@@ -131,8 +132,9 @@ namespace bsdbluez::applet {
     return snap;
   }
 
-  DeviceSnapshot
-  BluezDbusClient::parseDeviceProps(const QString& path, const QVariantMap& devProps, const QVariantMap& batProps) {
+  DeviceSnapshot BluezDbusClient::parseDeviceProps(
+      const QString& path, const QVariantMap& devProps, const QVariantMap& batProps, const QVariantMap& audioProps
+  ) {
     DeviceSnapshot snap{};
     snap.path = path.toStdString();
     const auto adapterVar = devProps.value(QString::fromUtf8("Adapter"));
@@ -179,6 +181,32 @@ namespace bsdbluez::applet {
         snap.batteryPct = static_cast<std::uint8_t>(std::min<uint>(pct, 100U));
       }
     }
+    if (!audioProps.isEmpty()) {
+      const QStringList availProfs = audioProps.value(QString::fromUtf8("AvailableProfiles")).toStringList();
+      snap.availableAudioProfiles.reserve(static_cast<std::size_t>(availProfs.size()));
+      for (const QString& p : availProfs) {
+        snap.availableAudioProfiles.push_back(p.toStdString());
+      }
+      snap.activeAudioProfile = audioProps.value(QString::fromUtf8("ActiveProfile")).toString().toStdString();
+      const QStringList availCodecs = audioProps.value(QString::fromUtf8("AvailableCodecs")).toStringList();
+      snap.availableAudioCodecs.reserve(static_cast<std::size_t>(availCodecs.size()));
+      for (const QString& c : availCodecs) {
+        snap.availableAudioCodecs.push_back(c.toStdString());
+      }
+      snap.activeAudioCodec = audioProps.value(QString::fromUtf8("ActiveCodec")).toString().toStdString();
+      snap.audioQuality = audioProps.value(QString::fromUtf8("AudioQuality")).toString().toStdString();
+      snap.audioDspDevice = audioProps.value(QString::fromUtf8("DspDevice")).toString().toStdString();
+      bool rateOk = false;
+      const uint rate = audioProps.value(QString::fromUtf8("SampleRate")).toUInt(&rateOk);
+      if (rateOk) {
+        snap.audioSampleRate = static_cast<std::uint32_t>(rate);
+      }
+      bool chOk = false;
+      const uint ch = audioProps.value(QString::fromUtf8("Channels")).toUInt(&chOk);
+      if (chOk) {
+        snap.audioChannels = static_cast<std::uint8_t>(std::min<uint>(ch, 255U));
+      }
+    }
     return snap;
   }
 
@@ -200,7 +228,7 @@ namespace bsdbluez::applet {
     );
     m_bus.connect(
         svc, QString(), propsIface, QString::fromUtf8("PropertiesChanged"), this,
-        SLOT(onPropertiesChanged(QString, QVariantMap, QStringList))
+        SLOT(onPropertiesChanged(QString, QVariantMap, QStringList, QDBusMessage))
     );
     m_signalsSubscribed = true;
   }
@@ -231,6 +259,7 @@ namespace bsdbluez::applet {
       const QString aIface = QString::fromUtf8(kAdapterIface);
       const QString dIface = QString::fromUtf8(kDeviceIface);
       const QString bIface = QString::fromUtf8(kBatteryIface);
+      const QString auIface = QString::fromUtf8(kAudioIface);
 
       for (auto it = m_cachedObjects.cbegin(); it != m_cachedObjects.cend(); ++it) {
         const QString objPath = it.key().path();
@@ -239,7 +268,9 @@ namespace bsdbluez::applet {
           adapters.push_back(parseAdapterProps(objPath, ifaces.value(aIface)));
         }
         if (ifaces.contains(dIface)) {
-          devices.push_back(parseDeviceProps(objPath, ifaces.value(dIface), ifaces.value(bIface)));
+          devices.push_back(
+              parseDeviceProps(objPath, ifaces.value(dIface), ifaces.value(bIface), ifaces.value(auIface))
+          );
         }
       }
       Q_EMIT daemonAvailabilityChanged(true);
@@ -378,6 +409,30 @@ namespace bsdbluez::applet {
     launchVoidCall(msg, 5000, QString::fromUtf8("CancelPairing failed"));
   }
 
+  void BluezDbusClient::setAudioProfile(const QString& devicePath, const QString& profile) {
+    if (!isValidObjectPath(devicePath.toStdString())) {
+      Q_EMIT operationFailed(QString::fromUtf8("Invalid Bluetooth device D-Bus object path"));
+      return;
+    }
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QString::fromUtf8(kBluezService), devicePath, QString::fromUtf8(kAudioIface), QString::fromUtf8("SetProfile")
+    );
+    msg << profile;
+    launchVoidCall(msg, 10000, QString::fromUtf8("Audio profile switch failed"), {}, true);
+  }
+
+  void BluezDbusClient::setAudioCodec(const QString& devicePath, const QString& codec, const QString& quality) {
+    if (!isValidObjectPath(devicePath.toStdString())) {
+      Q_EMIT operationFailed(QString::fromUtf8("Invalid Bluetooth device D-Bus object path"));
+      return;
+    }
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QString::fromUtf8(kBluezService), devicePath, QString::fromUtf8(kAudioIface), QString::fromUtf8("SetCodec")
+    );
+    msg << codec << quality;
+    launchVoidCall(msg, 10000, QString::fromUtf8("Audio codec switch failed"), {}, true);
+  }
+
   void BluezDbusClient::onBluezRegistered() { refreshAll(); }
 
   void BluezDbusClient::onBluezUnregistered() {
@@ -394,11 +449,12 @@ namespace bsdbluez::applet {
     const QString aIface = QString::fromUtf8(kAdapterIface);
     const QString dIface = QString::fromUtf8(kDeviceIface);
     const QString bIface = QString::fromUtf8(kBatteryIface);
+    const QString auIface = QString::fromUtf8(kAudioIface);
     if (entry.contains(aIface)) {
       Q_EMIT adapterUpdated(parseAdapterProps(objPath, entry.value(aIface)));
     }
     if (entry.contains(dIface)) {
-      Q_EMIT deviceUpdated(parseDeviceProps(objPath, entry.value(dIface), entry.value(bIface)));
+      Q_EMIT deviceUpdated(parseDeviceProps(objPath, entry.value(dIface), entry.value(bIface), entry.value(auIface)));
     }
   }
 
@@ -410,6 +466,7 @@ namespace bsdbluez::applet {
     const QString aIface = QString::fromUtf8(kAdapterIface);
     const QString dIface = QString::fromUtf8(kDeviceIface);
     const QString bIface = QString::fromUtf8(kBatteryIface);
+    const QString auIface = QString::fromUtf8(kAudioIface);
     bool emittedDeviceRemoval = false;
 
     for (const QString& iface : ifaces) {
@@ -419,8 +476,10 @@ namespace bsdbluez::applet {
       } else if (iface == dIface) {
         Q_EMIT deviceRemoved(path.path());
         emittedDeviceRemoval = true;
-      } else if (iface == bIface && !emittedDeviceRemoval && objIt.value().contains(dIface)) {
-        Q_EMIT deviceUpdated(parseDeviceProps(path.path(), objIt.value().value(dIface), {}));
+      } else if ((iface == bIface || iface == auIface) && !emittedDeviceRemoval && objIt.value().contains(dIface)) {
+        Q_EMIT deviceUpdated(parseDeviceProps(
+            path.path(), objIt.value().value(dIface), objIt.value().value(bIface), objIt.value().value(auIface)
+        ));
       }
     }
     if (objIt.value().isEmpty()) {
@@ -429,20 +488,24 @@ namespace bsdbluez::applet {
   }
 
   void BluezDbusClient::onPropertiesChanged(
-      const QString& interfaceName, const QVariantMap& changed, const QStringList& invalidated
+      const QString& interfaceName, const QVariantMap& changed, const QStringList& invalidated, const QDBusMessage& msg
   ) {
-    const QString objPath = message().path();
+    const QString objPath = msg.path().isEmpty() ? message().path() : msg.path();
     if (!isValidObjectPath(objPath.toStdString())) {
       return;
     }
     const QDBusObjectPath key(objPath);
     auto objIt = m_cachedObjects.find(key);
     if (objIt == m_cachedObjects.end()) {
+      refreshAll();
       return;
     }
     auto ifaceIt = objIt.value().find(interfaceName);
     if (ifaceIt == objIt.value().end()) {
-      return;
+      if (interfaceName != QString::fromUtf8(kAudioIface)) {
+        return;
+      }
+      ifaceIt = objIt.value().insert(interfaceName, QVariantMap{});
     }
     auto& props = ifaceIt.value();
     for (auto it = changed.cbegin(); it != changed.cend(); ++it) {
@@ -462,11 +525,12 @@ namespace bsdbluez::applet {
     const QString aIface = QString::fromUtf8(kAdapterIface);
     const QString dIface = QString::fromUtf8(kDeviceIface);
     const QString bIface = QString::fromUtf8(kBatteryIface);
+    const QString auIface = QString::fromUtf8(kAudioIface);
 
     if (iface == aIface && ifaces.contains(aIface)) {
       Q_EMIT adapterUpdated(parseAdapterProps(path, ifaces.value(aIface)));
-    } else if ((iface == dIface || iface == bIface) && ifaces.contains(dIface)) {
-      Q_EMIT deviceUpdated(parseDeviceProps(path, ifaces.value(dIface), ifaces.value(bIface)));
+    } else if ((iface == dIface || iface == bIface || iface == auIface) && ifaces.contains(dIface)) {
+      Q_EMIT deviceUpdated(parseDeviceProps(path, ifaces.value(dIface), ifaces.value(bIface), ifaces.value(auIface)));
     }
   }
 

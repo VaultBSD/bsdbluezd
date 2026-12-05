@@ -17,9 +17,10 @@ namespace bsdbluez::applet {
 
   AppletController::AppletController(
       AppletStateModel* model, IBluetoothClient* client, BluezAgent* agent, SniService* sni, DbusMenuService* menu,
-      MainWindow* window, QObject* parent
+      MainWindow* window, PulseAudioRouter* audioRouter, QObject* parent
   )
-      : QObject(parent), m_model(model), m_client(client), m_agent(agent), m_sni(sni), m_menu(menu), m_window(window) {
+      : QObject(parent), m_model(model), m_client(client), m_agent(agent), m_sni(sni), m_menu(menu), m_window(window),
+        m_audioRouter(audioRouter) {
     if (m_client != nullptr) {
       connect(m_client, &IBluetoothClient::daemonAvailabilityChanged, this, [this](bool available) {
         m_model->setDaemonAvailable(available);
@@ -51,7 +52,11 @@ namespace bsdbluez::applet {
         syncViews();
       });
       connect(m_client, &IBluetoothClient::deviceUpdated, this, [this](DeviceSnapshot dev) {
+        const bool nowConnected = dev.connected;
         m_model->upsertDevice(std::move(dev));
+        if (nowConnected && m_model->statusIsError()) {
+          m_model->setStatusBanner({}, false);
+        }
         syncViews();
       });
       connect(m_client, &IBluetoothClient::deviceRemoved, this, [this](const QString& path) {
@@ -147,7 +152,29 @@ namespace bsdbluez::applet {
           }
         }
       });
+      connect(m_window, &MainWindow::audioProfileRequested, this, [this](const QString& dPath, const QString& profile) {
+        if (m_client != nullptr && !dPath.isEmpty()) {
+          m_client->setAudioProfile(dPath, profile);
+        }
+      });
+      connect(
+          m_window, &MainWindow::audioCodecRequested, this,
+          [this](const QString& dPath, const QString& codec, const QString& quality) {
+            if (m_client != nullptr && !dPath.isEmpty()) {
+              m_client->setAudioCodec(dPath, codec, quality);
+            }
+          }
+      );
       connect(m_window, &MainWindow::quitRequested, this, &AppletController::quitRequested);
+    }
+
+    if (m_audioRouter != nullptr) {
+      connect(m_audioRouter, &PulseAudioRouter::audioRouteChanged, this, [this](const QString& msg, bool isError) {
+        m_model->setStatusBanner(msg.toStdString(), isError);
+        if (m_window != nullptr) {
+          m_window->showBanner(msg, isError);
+        }
+      });
     }
   }
 
@@ -194,7 +221,7 @@ namespace bsdbluez::applet {
     return {};
   }
 
-  void AppletController::handleMenuAction(MenuActionKind kind, const QString& targetPath) {
+  void AppletController::handleMenuAction(MenuActionKind kind, const QString& targetPath, const QString& actionArg) {
     const auto activeAd = m_model->activeAdapter();
     QString adapterPath = targetPath;
     if (adapterPath.isEmpty() && activeAd.has_value()) {
@@ -241,6 +268,19 @@ namespace bsdbluez::applet {
         }
       }
       break;
+    case MenuActionKind::SetAudioProfile:
+      if (m_client != nullptr && !targetPath.isEmpty() && !actionArg.isEmpty()) {
+        m_client->setAudioProfile(targetPath, actionArg);
+      }
+      break;
+    case MenuActionKind::SetAudioCodec:
+      if (m_client != nullptr && !targetPath.isEmpty() && !actionArg.isEmpty()) {
+        const qsizetype sep = actionArg.indexOf(QChar::fromLatin1(':'));
+        const QString codec = (sep >= 0) ? actionArg.left(sep) : actionArg;
+        const QString quality = (sep >= 0) ? actionArg.mid(sep + 1) : QString{};
+        m_client->setAudioCodec(targetPath, codec, quality);
+      }
+      break;
     case MenuActionKind::OpenWindow:
       if (m_window != nullptr) {
         m_window->renderModel(*m_model);
@@ -264,6 +304,53 @@ namespace bsdbluez::applet {
     }
     if (m_window != nullptr) {
       m_window->renderModel(*m_model);
+    }
+    if (m_audioRouter != nullptr) {
+      const auto connected = m_model->connectedDevices();
+      const DeviceSnapshot* activeAudio = nullptr;
+      const DeviceSnapshot* anyAudio1 = nullptr;
+      const DeviceSnapshot* legacyAudio = nullptr;
+      for (const auto& d : connected) {
+        if (!d.availableAudioProfiles.empty()) {
+          if (activeAudio == nullptr && d.activeAudioProfile != "off" && !d.audioDspDevice.empty()) {
+            activeAudio = &d;
+            break;
+          }
+          if (anyAudio1 == nullptr) {
+            anyAudio1 = &d;
+          }
+        } else if (legacyAudio == nullptr && isAudioCapableDevice(d)) {
+          legacyAudio = &d;
+        }
+      }
+      const DeviceSnapshot* chosen = activeAudio;
+      if (chosen == nullptr) {
+        chosen = anyAudio1;
+      }
+      if (chosen == nullptr) {
+        chosen = legacyAudio;
+      }
+      if (chosen != nullptr) {
+        if (!chosen->availableAudioProfiles.empty()) {
+          if (chosen->activeAudioProfile == "off" || chosen->audioDspDevice.empty()) {
+            m_audioRouter->onAudioDeviceDisconnected();
+          } else {
+            m_audioRouter->syncAudioRoute(
+                AudioRouteTarget{
+                    .deviceName = displayNameForDevice(*chosen),
+                    .profile = chosen->activeAudioProfile,
+                    .dspDevice = chosen->audioDspDevice,
+                    .sampleRate = chosen->audioSampleRate,
+                    .channels = chosen->audioChannels,
+                }
+            );
+          }
+        } else {
+          m_audioRouter->onConnectedAudioDevice(QString::fromStdString(displayNameForDevice(*chosen)));
+        }
+      } else {
+        m_audioRouter->onAudioDeviceDisconnected();
+      }
     }
   }
 

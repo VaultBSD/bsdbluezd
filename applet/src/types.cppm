@@ -44,6 +44,8 @@ namespace bsdbluez::applet {
     ConnectDevice,      ///< Connect (or pair + connect) the targeted device path.
     DisconnectDevice,   ///< Disconnect the targeted connected device path.
     ForgetDevice,       ///< Remove/unpair the targeted device from the adapter.
+    SetAudioProfile,    ///< Switch active Bluetooth audio profile (a2dp_sink, hfp_hf, off).
+    SetAudioCodec,      ///< Switch active Bluetooth audio codec and quality.
     OpenWindow,         ///< Show and raise the Bluetooth Manager window.
     Quit,               ///< Gracefully exit the tray applet process.
   };
@@ -71,22 +73,30 @@ namespace bsdbluez::applet {
 
   /// @brief Snapshot of an org.bluez.Device1 (+ optional Battery1) object.
   export struct DeviceSnapshot {
-    std::string path;                       ///< D-Bus object path ("/org/bluez/hci0/dev_...").
-    std::string adapterPath;                ///< Owning adapter D-Bus path.
-    std::string address;                    ///< Remote Bluetooth address.
-    std::string name;                       ///< Advertised remote name.
-    std::string alias;                      ///< Display alias falling back to name/address.
-    std::string icon;                       ///< Freedesktop/BlueZ icon name hint.
-    std::uint32_t deviceClass = 0U;         ///< 24-bit Class of Device bitfield.
-    bool paired = false;                    ///< Link key / LTK bonded with adapter.
-    bool bonded = false;                    ///< Persistent bond flag.
-    bool trusted = false;                   ///< Auto-connect / incoming connection trust.
-    bool blocked = false;                   ///< Blocked status.
-    bool connected = false;                 ///< Active ACL/profile connection status.
-    bool legacyPairing = false;             ///< Legacy PIN pairing flag.
-    std::optional<std::int16_t> rssi;       ///< Last observed RSSI in dBm.
-    std::optional<std::uint8_t> batteryPct; ///< Battery1 Percentage (0..100).
-    std::vector<std::string> uuids;         ///< Advertised/resolved service UUIDs.
+    std::string path;                                ///< D-Bus object path ("/org/bluez/hci0/dev_...").
+    std::string adapterPath;                         ///< Owning adapter D-Bus path.
+    std::string address;                             ///< Remote Bluetooth address.
+    std::string name;                                ///< Advertised remote name.
+    std::string alias;                               ///< Display alias falling back to name/address.
+    std::string icon;                                ///< Freedesktop/BlueZ icon name hint.
+    std::uint32_t deviceClass = 0U;                  ///< 24-bit Class of Device bitfield.
+    bool paired = false;                             ///< Link key / LTK bonded with adapter.
+    bool bonded = false;                             ///< Persistent bond flag.
+    bool trusted = false;                            ///< Auto-connect / incoming connection trust.
+    bool blocked = false;                            ///< Blocked status.
+    bool connected = false;                          ///< Active ACL/profile connection status.
+    bool legacyPairing = false;                      ///< Legacy PIN pairing flag.
+    std::optional<std::int16_t> rssi;                ///< Last observed RSSI in dBm.
+    std::optional<std::uint8_t> batteryPct;          ///< Battery1 Percentage (0..100).
+    std::vector<std::string> uuids;                  ///< Advertised/resolved service UUIDs.
+    std::vector<std::string> availableAudioProfiles; ///< Available org.vaultbsd.bsdbluezd.Audio1 profiles.
+    std::string activeAudioProfile;                  ///< Active profile ("a2dp_sink", "hfp_hf", "off", or "").
+    std::vector<std::string> availableAudioCodecs;   ///< Available codecs for active profile.
+    std::string activeAudioCodec;                    ///< Active codec ("aac", "sbc", "msbc", "cvsd", or "").
+    std::string audioQuality;                        ///< Quality preset ("high", "medium", "low", or "").
+    std::string audioDspDevice;         ///< Active DSP device ("/dev/dsp.bta2dp", "/dev/dsp.bthfp", or "").
+    std::uint32_t audioSampleRate = 0U; ///< Active sample rate in Hz.
+    std::uint8_t audioChannels = 0U;    ///< Active channel count (2, 1, or 0).
 
     /// @brief Defaulted equality comparison.
     [[nodiscard]] bool operator==(const DeviceSnapshot&) const = default;
@@ -118,6 +128,7 @@ namespace bsdbluez::applet {
     std::string childrenDisplay;                      ///< "submenu" when children exist.
     MenuActionKind actionKind = MenuActionKind::None; ///< Associated action on click.
     std::string targetPath;                           ///< Target adapter or device path.
+    std::string actionArg;                            ///< Optional action argument (e.g. profile or codec:quality).
     std::vector<MenuNode> children;                   ///< Ordered child items.
 
     /// @brief Defaulted equality comparison.
@@ -285,6 +296,63 @@ namespace bsdbluez::applet {
       return clean;
     }
     return "Unknown Device";
+  }
+
+  /// @brief Return human-readable label for a `org.vaultbsd.bsdbluezd.Audio1` profile name.
+  export [[nodiscard]] std::string audioProfileLabel(std::string_view profile) {
+    if (profile == "a2dp_sink") {
+      return "Headphones (A2DP)";
+    }
+    if (profile == "hfp_hf") {
+      return "Handsfree (HFP)";
+    }
+    if (profile == "off") {
+      return "Off";
+    }
+    return std::string(profile);
+  }
+
+  /// @brief Return human-readable label for an audio codec and optional quality preset.
+  export [[nodiscard]] std::string audioCodecLabel(std::string_view codec, std::string_view quality = {}) {
+    if (codec == "aac") {
+      if (quality == "medium") {
+        return "AAC (Medium)";
+      }
+      if (quality == "low") {
+        return "AAC (Low)";
+      }
+      return "AAC (High)";
+    }
+    if (codec == "sbc") {
+      if (quality == "medium") {
+        return "SBC (Medium)";
+      }
+      if (quality == "low") {
+        return "SBC (Low)";
+      }
+      return "SBC (High)";
+    }
+    if (codec == "msbc") {
+      return "mSBC (16 kHz)";
+    }
+    if (codec == "cvsd") {
+      return "CVSD (8 kHz)";
+    }
+    return std::string(codec);
+  }
+
+  /// @brief Return whether a device supports Bluetooth audio profiles via Audio1 or service UUIDs.
+  export [[nodiscard]] bool isAudioCapableDevice(const DeviceSnapshot& dev) noexcept {
+    if (!dev.availableAudioProfiles.empty()) {
+      return true;
+    }
+    return std::ranges::any_of(dev.uuids, [](const std::string& u) {
+      return u.starts_with("0000111e-")
+          || u.starts_with("00001108-")
+          || u.starts_with("0000110b-")
+          || u.starts_with("0000110d-")
+          || u.starts_with("0000110e-");
+    });
   }
 
   /// @brief Format an optional RSSI reading cleanly for UI badges.

@@ -90,6 +90,7 @@ namespace bsdbluezd {
     }
 
     std::vector<ManagerEvent> events;
+    std::vector<AudioSessionStart> pendingAudioStarts;
     {
       const std::scoped_lock lock(m_mutex);
       m_lastNowMs = nowMs;
@@ -99,7 +100,7 @@ namespace bsdbluezd {
         const std::uint32_t idx = parseAdapterIndex(info.id);
         const std::string path = adapterObjectPath(idx);
         seenPaths.insert(path);
-        adoptAdapterLocked(info, nowMs, events);
+        adoptAdapterLocked(info, nowMs, events, pendingAudioStarts);
       }
 
       std::vector<std::string> goneAdapters;
@@ -139,12 +140,16 @@ namespace bsdbluezd {
       }
     }
 
+    for (const auto& req : pendingAudioStarts) {
+      std::ignore = m_backend.setAudioSession(req.adapterId, req.addr, req.request);
+    }
     dispatchEvents(events);
     return {};
   }
 
   void BluetoothManager::adoptAdapterLocked(
-      const AdapterInfo& info, std::uint64_t nowMs, std::vector<ManagerEvent>& events
+      const AdapterInfo& info, std::uint64_t nowMs, std::vector<ManagerEvent>& events,
+      std::vector<AudioSessionStart>& pendingAudioStarts
   ) {
     const std::uint32_t idx = parseAdapterIndex(info.id);
     const std::string path = adapterObjectPath(idx);
@@ -286,10 +291,29 @@ namespace bsdbluezd {
     }
 
     // Mark active ACL connections reported at enumeration time.
-    for (const auto& remote : info.activeConnections) {
+    for (const auto& conn : info.activeConnections) {
       bool created = false;
-      auto& dev = ensureDeviceLocked(m_adaptersByPath.at(path), remote, created);
+      auto& dev = ensureDeviceLocked(m_adaptersByPath.at(path), conn.address, created);
       dev.connected = true;
+      dev.aclHandle = conn.handle;
+      if (!dev.servicesResolved) {
+        if (const auto sdpUuids = m_backend.querySdpUuids(info.id, conn.address); !sdpUuids.empty()) {
+          mergeUuids(dev.uuids, sdpUuids);
+          dev.servicesResolved = true;
+        }
+      }
+      reconcileAudioStateLocked(dev, events, !created);
+      if (dev.connected && dev.audio.present() && dev.audio.activeProfile != AudioProfile::Off) {
+        deactivateOtherAudioDevicesLocked(dev.path, events);
+        pendingAudioStarts.clear();
+        pendingAudioStarts.push_back(
+            AudioSessionStart{
+                .adapterId = info.id,
+                .addr = conn.address,
+                .request = makeAudioSessionRequest(dev.audio),
+            }
+        );
+      }
       if (created) {
         events.push_back(
             ManagerEvent{
@@ -410,6 +434,7 @@ namespace bsdbluezd {
   ) {
     std::vector<ManagerEvent> events;
     std::vector<CompletionCallback> callbacks;
+    std::string stopAudioAdapterId;
     {
       const std::scoped_lock lock(m_mutex);
       auto it = m_adaptersByPath.find(std::string(adapterPath));
@@ -444,6 +469,7 @@ namespace bsdbluezd {
             st.discoverableDeadlineMs = 0U;
             changed.emplace_back("Discoverable");
           }
+          stopAudioAdapterId = st.id;
           for (auto& [dpath, dev] : m_devicesByPath) {
             if (dev.adapterPath == adapterPath) {
               if (dev.connected) {
@@ -451,6 +477,7 @@ namespace bsdbluezd {
                 dev.aclHandle = 0;
                 dev.rssi.reset();
                 clearBatteryLocked(dev, events);
+                reconcileAudioStateLocked(dev, events, true);
                 events.push_back(
                     ManagerEvent{
                         .kind = ManagerEventKind::DevicePropertiesChanged,
@@ -570,6 +597,9 @@ namespace bsdbluezd {
       }
     }
 
+    if (!stopAudioAdapterId.empty()) {
+      m_backend.stopAudioSession(stopAudioAdapterId, BdAddr{});
+    }
     dispatchEvents(events);
     for (auto& cb : callbacks) {
       if (cb) {
@@ -683,6 +713,8 @@ namespace bsdbluezd {
   Result<void> BluetoothManager::removeDevice(std::string_view adapterPath, std::string_view devicePath) {
     std::vector<ManagerEvent> events;
     std::vector<CompletionCallback> callbacks;
+    std::string stopAdapterId;
+    BdAddr stopAddr{};
     {
       const std::scoped_lock lock(m_mutex);
       const auto ait = m_adaptersByPath.find(std::string(adapterPath));
@@ -693,6 +725,8 @@ namespace bsdbluezd {
       if (dit == m_devicesByPath.end() || dit->second.adapterPath != adapterPath) {
         return makeError(BluezError::DoesNotExist, "device not found");
       }
+      stopAdapterId = ait->second.state.id;
+      stopAddr = dit->second.address;
       if (dit->second.connected && dit->second.aclHandle != 0U) {
         std::ignore = m_backend.disconnectDevice(ait->second.state.id, dit->second.aclHandle);
       }
@@ -708,6 +742,7 @@ namespace bsdbluezd {
       );
       m_devicesByPath.erase(dit);
     }
+    m_backend.stopAudioSession(stopAdapterId, stopAddr);
     dispatchEvents(events);
     for (auto& cb : callbacks) {
       if (cb) {
@@ -858,9 +893,12 @@ namespace bsdbluezd {
 
   Result<void> BluetoothManager::disconnectDevice(std::string_view devicePath) {
     std::vector<ManagerEvent> events;
+    std::string stopAdapterId;
+    BdAddr stopAddr{};
+    std::uint16_t aclHandle = 0U;
     {
       const std::scoped_lock lock(m_mutex);
-      auto dit = m_devicesByPath.find(std::string(devicePath));
+      const auto dit = m_devicesByPath.find(std::string(devicePath));
       if (dit == m_devicesByPath.end()) {
         return makeError(BluezError::DoesNotExist, "device not found");
       }
@@ -871,13 +909,25 @@ namespace bsdbluezd {
       if (ait == m_adaptersByPath.end()) {
         return makeError(BluezError::DoesNotExist, "adapter not found");
       }
-      if (auto r = m_backend.disconnectDevice(ait->second.state.id, dit->second.aclHandle); !r.has_value()) {
-        return r;
-      }
-      // Update immediately only if backend doesn't emit async handle=0 stub; real HCI also sends DisconnectionComplete.
-      if (dit->second.aclHandle == 0U) {
+      stopAdapterId = ait->second.state.id;
+      stopAddr = dit->second.address;
+      aclHandle = dit->second.aclHandle;
+    }
+
+    // Stop HFP/SCO child sessions before issuing ACL HCI_Disconnect so eSCO/RFCOMM tear down cleanly first.
+    m_backend.stopAudioSession(stopAdapterId, stopAddr);
+    if (auto r = m_backend.disconnectDevice(stopAdapterId, aclHandle); !r.has_value()) {
+      return r;
+    }
+
+    // Update immediately only for handle=0 stubs; real HCI adapters emit DisconnectionComplete.
+    if (aclHandle == 0U) {
+      const std::scoped_lock lock(m_mutex);
+      if (auto dit = m_devicesByPath.find(std::string(devicePath));
+          dit != m_devicesByPath.end() && dit->second.connected && dit->second.aclHandle == 0U) {
         dit->second.connected = false;
         clearBatteryLocked(dit->second, events);
+        reconcileAudioStateLocked(dit->second, events, true);
         events.push_back(
             ManagerEvent{
                 .kind = ManagerEventKind::DevicePropertiesChanged,
@@ -900,6 +950,41 @@ namespace bsdbluezd {
       cb(makeError(BluezError::InvalidArguments, "invalid UUID"));
       return;
     }
+    const bool wantsA2dp = isA2dpAudioUuid(*norm);
+    const bool wantsHfp = isHfpAudioUuid(*norm);
+    bool alreadyConnected = false;
+    {
+      const std::scoped_lock lock(m_mutex);
+      const auto dit = m_devicesByPath.find(std::string(devicePath));
+      if (dit == m_devicesByPath.end()) {
+        cb(makeError(BluezError::DoesNotExist, "device not found"));
+        return;
+      }
+      if (dit->second.blocked) {
+        cb(makeError(BluezError::Failed, "device is blocked"));
+        return;
+      }
+      alreadyConnected = dit->second.connected;
+      if (!alreadyConnected) {
+        if (wantsA2dp) {
+          dit->second.audio.activeProfile = AudioProfile::A2dpSink;
+          dit->second.audio.hasProfileOverride = true;
+        } else if (wantsHfp) {
+          dit->second.audio.activeProfile = AudioProfile::HfpHf;
+          dit->second.audio.hasProfileOverride = true;
+        }
+      }
+    }
+    if (alreadyConnected) {
+      if (wantsA2dp) {
+        cb(setAudioProfile(devicePath, "a2dp_sink"));
+      } else if (wantsHfp) {
+        cb(setAudioProfile(devicePath, "hfp_hf"));
+      } else {
+        cb({});
+      }
+      return;
+    }
     connectDeviceAsync(devicePath, cb);
   }
 
@@ -908,7 +993,184 @@ namespace bsdbluezd {
     if (!norm.has_value()) {
       return makeError(BluezError::InvalidArguments, "invalid UUID");
     }
+    const bool isA2dp = isA2dpAudioUuid(*norm);
+    const bool isHfp = isHfpAudioUuid(*norm);
+    bool deactivateAudioOnly = false;
+    bool keepForHold = false;
+    {
+      const std::scoped_lock lock(m_mutex);
+      const auto dit = m_devicesByPath.find(std::string(devicePath));
+      if (dit == m_devicesByPath.end()) {
+        return makeError(BluezError::DoesNotExist, "device not found");
+      }
+      if (!dit->second.connected) {
+        return makeError(BluezError::NotConnected, "device is not connected");
+      }
+      const auto& dev = dit->second;
+      if ((isA2dp && dev.audio.activeProfile == AudioProfile::A2dpSink)
+          || (isHfp && dev.audio.activeProfile == AudioProfile::HfpHf)) {
+        deactivateAudioOnly = true;
+      } else if (const auto ait = m_adaptersByPath.find(dev.adapterPath); ait != m_adaptersByPath.end()) {
+        keepForHold = m_backend.hasL2capHold(ait->second.state.id, dev.address);
+      }
+    }
+    if (deactivateAudioOnly) {
+      return setAudioProfile(devicePath, "off");
+    }
+    if (keepForHold) {
+      return {};
+    }
     return disconnectDevice(devicePath);
+  }
+
+  Result<void> BluetoothManager::setAudioProfile(std::string_view devicePath, std::string_view profile) {
+    const auto parsedProfile = parseAudioProfile(profile);
+    if (!parsedProfile.has_value()) {
+      return makeError(BluezError::InvalidArguments, "invalid audio profile: " + std::string(profile));
+    }
+
+    std::string adapterId;
+    BdAddr addr{};
+    bool connected = false;
+    AudioSessionRequest req{};
+    {
+      const std::scoped_lock lock(m_mutex);
+      const auto dit = m_devicesByPath.find(std::string(devicePath));
+      if (dit == m_devicesByPath.end()) {
+        return makeError(BluezError::DoesNotExist, "device not found");
+      }
+      const DeviceState& dev = dit->second;
+      if (!dev.audio.present()
+          || std::ranges::find(dev.audio.availableProfiles, profile) == dev.audio.availableProfiles.end()) {
+        return makeError(BluezError::NotSupported, "audio profile not supported by device");
+      }
+      const auto ait = m_adaptersByPath.find(dev.adapterPath);
+      if (ait == m_adaptersByPath.end()) {
+        return makeError(BluezError::DoesNotExist, "adapter not found");
+      }
+      adapterId = ait->second.state.id;
+      addr = dev.address;
+      connected = dev.connected;
+      AudioState target = dev.audio;
+      target.activeProfile = *parsedProfile;
+      req = makeAudioSessionRequest(target);
+    }
+
+    if (connected) {
+      if (auto r = m_backend.setAudioSession(adapterId, addr, req); !r.has_value()) {
+        return r;
+      }
+    }
+
+    std::vector<ManagerEvent> events;
+    {
+      const std::scoped_lock lock(m_mutex);
+      const auto dit = m_devicesByPath.find(std::string(devicePath));
+      if (dit == m_devicesByPath.end()) {
+        return makeError(BluezError::DoesNotExist, "device not found");
+      }
+      DeviceState& dev = dit->second;
+      const AudioState prev = dev.audio;
+      dev.audio.activeProfile = *parsedProfile;
+      dev.audio.hasProfileOverride = true;
+      reconcileAudioStateLocked(dev, events, true, &prev);
+      if (dev.connected && dev.audio.present() && dev.audio.activeProfile != AudioProfile::Off) {
+        deactivateOtherAudioDevicesLocked(dev.path, events);
+      }
+      if (const auto ait = m_adaptersByPath.find(dev.adapterPath);
+          ait != m_adaptersByPath.end() && !ait->second.state.address.isZero()) {
+        std::ignore = m_store.saveDevice(ait->second.state.address, dev);
+      }
+    }
+    dispatchEvents(events);
+    return {};
+  }
+
+  Result<void>
+  BluetoothManager::setAudioCodec(std::string_view devicePath, std::string_view codec, std::string_view quality) {
+    const auto parsedCodec = parseAudioCodec(codec);
+    if (!parsedCodec.has_value() || *parsedCodec == AudioCodec::None) {
+      return makeError(BluezError::InvalidArguments, "invalid audio codec: " + std::string(codec));
+    }
+    std::optional<AudioQuality> parsedQuality;
+    if (!quality.empty()) {
+      parsedQuality = parseAudioQuality(quality);
+      if (!parsedQuality.has_value()) {
+        return makeError(BluezError::InvalidArguments, "invalid audio quality: " + std::string(quality));
+      }
+    }
+
+    std::string adapterId;
+    BdAddr addr{};
+    bool connected = false;
+    AudioSessionRequest req{};
+    {
+      const std::scoped_lock lock(m_mutex);
+      const auto dit = m_devicesByPath.find(std::string(devicePath));
+      if (dit == m_devicesByPath.end()) {
+        return makeError(BluezError::DoesNotExist, "device not found");
+      }
+      const DeviceState& dev = dit->second;
+      if (!dev.audio.present() || dev.audio.activeProfile == AudioProfile::Off) {
+        return makeError(BluezError::NotSupported, "no active audio profile");
+      }
+      const auto allowed = dev.audio.availableCodecs();
+      if (std::ranges::find(allowed, codec) == allowed.end()) {
+        return makeError(BluezError::InvalidArguments, "codec not valid for active audio profile");
+      }
+      const auto ait = m_adaptersByPath.find(dev.adapterPath);
+      if (ait == m_adaptersByPath.end()) {
+        return makeError(BluezError::DoesNotExist, "adapter not found");
+      }
+      adapterId = ait->second.state.id;
+      addr = dev.address;
+      connected = dev.connected;
+      AudioState target = dev.audio;
+      if (target.activeProfile == AudioProfile::A2dpSink) {
+        target.preferredA2dpCodec = *parsedCodec;
+      } else if (target.activeProfile == AudioProfile::HfpHf) {
+        target.preferredHfpCodec = *parsedCodec;
+      }
+      if (parsedQuality.has_value()) {
+        target.quality = *parsedQuality;
+      }
+      req = makeAudioSessionRequest(target);
+    }
+
+    if (connected) {
+      if (auto r = m_backend.switchAudioCodec(adapterId, addr, req); !r.has_value()) {
+        return r;
+      }
+    }
+
+    std::vector<ManagerEvent> events;
+    {
+      const std::scoped_lock lock(m_mutex);
+      const auto dit = m_devicesByPath.find(std::string(devicePath));
+      if (dit == m_devicesByPath.end()) {
+        return makeError(BluezError::DoesNotExist, "device not found");
+      }
+      DeviceState& dev = dit->second;
+      const AudioState prev = dev.audio;
+      if (dev.audio.activeProfile == AudioProfile::A2dpSink) {
+        dev.audio.preferredA2dpCodec = *parsedCodec;
+      } else if (dev.audio.activeProfile == AudioProfile::HfpHf) {
+        dev.audio.preferredHfpCodec = *parsedCodec;
+      }
+      if (parsedQuality.has_value()) {
+        dev.audio.quality = *parsedQuality;
+      }
+      reconcileAudioStateLocked(dev, events, true, &prev);
+      if (dev.connected && dev.audio.present() && dev.audio.activeProfile != AudioProfile::Off) {
+        deactivateOtherAudioDevicesLocked(dev.path, events);
+      }
+      if (const auto ait = m_adaptersByPath.find(dev.adapterPath);
+          ait != m_adaptersByPath.end() && !ait->second.state.address.isZero()) {
+        std::ignore = m_store.saveDevice(ait->second.state.address, dev);
+      }
+    }
+    dispatchEvents(events);
+    return {};
   }
 
   void BluetoothManager::pairDeviceAsync(
@@ -916,6 +1178,8 @@ namespace bsdbluezd {
   ) {
     std::string adapterId;
     BdAddr addr{};
+    std::uint16_t existingHandle = 0U;
+    bool alreadyConnectedWithHandle = false;
     {
       const std::scoped_lock lock(m_mutex);
       const auto dit = m_devicesByPath.find(std::string(devicePath));
@@ -938,20 +1202,25 @@ namespace bsdbluezd {
       }
       adapterId = ait->second.state.id;
       addr = dit->second.address;
+      alreadyConnectedWithHandle = dit->second.connected && dit->second.aclHandle != 0U;
+      existingHandle = dit->second.aclHandle;
       m_pendingOps[std::string(devicePath)].push_back(
           PendingOp{.cb = cb, .isPair = true, .initiatorSender = std::string(callerSender)}
       );
     }
 
-    if (auto r = m_backend.pairDevice(adapterId, addr); !r.has_value()) {
+    const Result<void> cmdRes = alreadyConnectedWithHandle
+        ? m_backend.sendHciCommand(adapterId, hci::buildAuthenticationRequestedCmd(existingHandle))
+        : m_backend.pairDevice(adapterId, addr);
+    if (!cmdRes.has_value()) {
       std::vector<CompletionCallback> callbacks;
       {
         const std::scoped_lock lock(m_mutex);
-        settlePendingOpsLocked(std::string(devicePath), r, callbacks);
+        settlePendingOpsLocked(std::string(devicePath), cmdRes, callbacks);
       }
       for (auto& fn : callbacks) {
         if (fn) {
-          fn(r);
+          fn(cmdRes);
         }
       }
     }
@@ -1032,6 +1301,161 @@ namespace bsdbluezd {
     }
     dispatchEvents(events);
     return {};
+  }
+
+  AudioSessionRequest BluetoothManager::makeAudioSessionRequest(const AudioState& audio) noexcept {
+    AudioSessionRequest req{};
+    req.profile = audio.activeProfile;
+    req.codec = audio.activeCodec();
+    req.quality = audio.quality;
+    if (audio.activeProfile == AudioProfile::A2dpSink) {
+      req.sampleRate = 48000U;
+    } else if (audio.activeProfile == AudioProfile::HfpHf) {
+      req.sampleRate = (req.codec == AudioCodec::Cvsd) ? 8000U : 16000U;
+    } else {
+      req.sampleRate = 0U;
+    }
+    return req;
+  }
+
+  void BluetoothManager::deactivateOtherAudioDevicesLocked(
+      std::string_view activeDevicePath, std::vector<ManagerEvent>& events
+  ) {
+    for (auto& [otherPath, otherDev] : m_devicesByPath) {
+      if (otherPath == activeDevicePath
+          || !otherDev.connected
+          || !otherDev.audio.present()
+          || otherDev.audio.activeProfile == AudioProfile::Off) {
+        continue;
+      }
+      const AudioState prev = otherDev.audio;
+      otherDev.audio.activeProfile = AudioProfile::Off;
+      otherDev.audio.hasProfileOverride = true;
+      reconcileAudioStateLocked(otherDev, events, true, &prev);
+    }
+  }
+
+  void BluetoothManager::reconcileAudioStateLocked(
+      DeviceState& dev, std::vector<ManagerEvent>& events, bool emitEvents, const AudioState* explicitPrev
+  ) {
+    const AudioState prev = explicitPrev != nullptr ? *explicitPrev : dev.audio;
+    const bool wasPresent = prev.present();
+    const auto prevCodecs = prev.availableCodecs();
+    const AudioCodec prevActiveCodec = prev.activeCodec();
+
+    bool hasA2dp = false;
+    bool hasHfp = false;
+    for (const auto& u : dev.uuids) {
+      hasA2dp = hasA2dp || isA2dpAudioUuid(u);
+      hasHfp = hasHfp || isHfpAudioUuid(u);
+    }
+
+    std::vector<std::string> avail;
+    if (hasA2dp) {
+      avail.emplace_back("a2dp_sink");
+    }
+    if (hasHfp) {
+      avail.emplace_back("hfp_hf");
+    }
+    if (hasA2dp || hasHfp) {
+      avail.emplace_back("off");
+    }
+    dev.audio.availableProfiles = std::move(avail);
+
+    if (dev.audio.availableProfiles.empty()) {
+      dev.audio.activeProfile = AudioProfile::Off;
+      dev.audio.dspDevice.clear();
+      dev.audio.sampleRate = 0U;
+      dev.audio.channels = 0U;
+      if (emitEvents && wasPresent) {
+        events.push_back(
+            ManagerEvent{
+                .kind = ManagerEventKind::AudioRemoved,
+                .objectPath = dev.path,
+                .device = dev,
+            }
+        );
+      }
+      return;
+    }
+
+    const std::string curProfStr = audioProfileToString(dev.audio.activeProfile);
+    const bool curSupported =
+        std::ranges::find(dev.audio.availableProfiles, curProfStr) != dev.audio.availableProfiles.end();
+    if (!dev.audio.hasProfileOverride || !curSupported) {
+      dev.audio.activeProfile = hasA2dp ? AudioProfile::A2dpSink : AudioProfile::HfpHf;
+    }
+
+    if (dev.connected) {
+      if (dev.audio.activeProfile == AudioProfile::A2dpSink) {
+        dev.audio.dspDevice = "/dev/dsp.bta2dp";
+        dev.audio.sampleRate = 48000U;
+        dev.audio.channels = 2U;
+      } else if (dev.audio.activeProfile == AudioProfile::HfpHf) {
+        dev.audio.dspDevice = "/dev/dsp.bthfp";
+        dev.audio.sampleRate = (dev.audio.preferredHfpCodec == AudioCodec::Cvsd) ? 8000U : 16000U;
+        dev.audio.channels = 1U;
+      } else {
+        dev.audio.dspDevice.clear();
+        dev.audio.sampleRate = 0U;
+        dev.audio.channels = 0U;
+      }
+    } else {
+      dev.audio.dspDevice.clear();
+      dev.audio.sampleRate = 0U;
+      dev.audio.channels = 0U;
+    }
+
+    if (!emitEvents) {
+      return;
+    }
+
+    if (!wasPresent) {
+      events.push_back(
+          ManagerEvent{
+              .kind = ManagerEventKind::AudioAdded,
+              .objectPath = dev.path,
+              .device = dev,
+          }
+      );
+      return;
+    }
+
+    std::vector<std::string> changed;
+    if (prev.availableProfiles != dev.audio.availableProfiles) {
+      changed.emplace_back("AvailableProfiles");
+    }
+    if (prev.activeProfile != dev.audio.activeProfile) {
+      changed.emplace_back("ActiveProfile");
+    }
+    if (prevCodecs != dev.audio.availableCodecs()) {
+      changed.emplace_back("AvailableCodecs");
+    }
+    if (prevActiveCodec != dev.audio.activeCodec()) {
+      changed.emplace_back("ActiveCodec");
+    }
+    if (prev.quality != dev.audio.quality) {
+      changed.emplace_back("AudioQuality");
+    }
+    if (prev.dspDevice != dev.audio.dspDevice) {
+      changed.emplace_back("DspDevice");
+    }
+    if (prev.sampleRate != dev.audio.sampleRate) {
+      changed.emplace_back("SampleRate");
+    }
+    if (prev.channels != dev.audio.channels) {
+      changed.emplace_back("Channels");
+    }
+    if (!changed.empty()) {
+      events.push_back(
+          ManagerEvent{
+              .kind = ManagerEventKind::AudioPropertiesChanged,
+              .objectPath = dev.path,
+              .changedProperties = std::move(changed),
+              .device = dev,
+          }
+      );
+    }
   }
 
   void BluetoothManager::clearBatteryLocked(DeviceState& dev, std::vector<ManagerEvent>& events) {
@@ -1115,6 +1539,35 @@ namespace bsdbluezd {
     m_pendingOps.erase(it);
   }
 
+  void
+  BluetoothManager::settleConnectOpsLocked(const std::string& devPath, std::vector<CompletionCallback>& callbacks) {
+    const auto it = m_pendingOps.find(devPath);
+    if (it == m_pendingOps.end()) {
+      return;
+    }
+    std::vector<PendingOp> remaining;
+    for (auto& op : it->second) {
+      if (op.isPair) {
+        remaining.push_back(std::move(op));
+      } else if (op.cb) {
+        callbacks.push_back(std::move(op.cb));
+      }
+    }
+    if (remaining.empty()) {
+      m_pendingOps.erase(it);
+    } else {
+      it->second = std::move(remaining);
+    }
+  }
+
+  bool BluetoothManager::hasPendingPairLocked(const std::string& devPath) const {
+    const auto it = m_pendingOps.find(devPath);
+    if (it == m_pendingOps.end()) {
+      return false;
+    }
+    return std::ranges::any_of(it->second, [](const PendingOp& op) { return op.isPair; });
+  }
+
   void BluetoothManager::dispatchEvents(const std::vector<ManagerEvent>& events) {
     for (const auto& ev : events) {
       m_notifier.notify(ev);
@@ -1174,6 +1627,7 @@ namespace bsdbluezd {
         changed.emplace_back("UUIDs");
       }
     }
+    reconcileAudioStateLocked(dev, events, !created);
 
     if (!passesAnyDiscoveryFilterLocked(adapter, dev)) {
       if (created) {
@@ -1206,6 +1660,9 @@ namespace bsdbluezd {
       AdapterEntry& adapter, const hci::EvtConnectionComplete& ev, std::vector<ManagerEvent>& events,
       std::vector<CompletionCallback>& callbacks
   ) {
+    if (ev.linkType != hci::kLinkTypeAcl) {
+      return;
+    }
     if (ev.status != 0U) {
       const std::string path = deviceObjectPath(adapter.state.path, ev.address);
       settlePendingOpsLocked(
@@ -1218,9 +1675,17 @@ namespace bsdbluezd {
     dev.connected = true;
     dev.aclHandle = ev.handle;
 
-    if (const auto sdpUuids = m_backend.querySdpUuids(adapter.state.id, ev.address); !sdpUuids.empty()) {
-      mergeUuids(dev.uuids, sdpUuids);
-      dev.servicesResolved = true;
+    const bool deferSdpUntilEncrypted =
+        (ev.encryptionEnabled == 0U) && (dev.paired || dev.hasLinkKey || hasPendingPairLocked(dev.path));
+    if (!deferSdpUntilEncrypted) {
+      if (const auto sdpUuids = m_backend.querySdpUuids(adapter.state.id, ev.address); !sdpUuids.empty()) {
+        mergeUuids(dev.uuids, sdpUuids);
+        dev.servicesResolved = true;
+      }
+    }
+    reconcileAudioStateLocked(dev, events, !created);
+    if (dev.connected && dev.audio.present() && dev.audio.activeProfile != AudioProfile::Off) {
+      deactivateOtherAudioDevicesLocked(dev.path, events);
     }
 
     if (created) {
@@ -1241,12 +1706,12 @@ namespace bsdbluezd {
           }
       );
     }
-    settlePendingOpsLocked(dev.path, {}, callbacks);
+    settleConnectOpsLocked(dev.path, callbacks);
   }
 
   void BluetoothManager::onDisconnectionCompleteLocked(
       AdapterEntry& adapter, const hci::EvtDisconnectionComplete& ev, std::vector<ManagerEvent>& events,
-      std::vector<CompletionCallback>& callbacks
+      std::vector<CompletionCallback>& callbacks, std::optional<BdAddr>& stoppedAudioAddr
   ) {
     if (ev.status != 0U) {
       return;
@@ -1256,7 +1721,9 @@ namespace bsdbluezd {
         dev.connected = false;
         dev.aclHandle = 0U;
         dev.rssi.reset();
+        stoppedAudioAddr = dev.address;
         clearBatteryLocked(dev, events);
+        reconcileAudioStateLocked(dev, events, true);
         events.push_back(
             ManagerEvent{
                 .kind = ManagerEventKind::DevicePropertiesChanged,
@@ -1284,6 +1751,8 @@ namespace bsdbluezd {
     };
     std::optional<AgentDispatch> pendingAgentDispatch;
     std::vector<std::uint8_t> immediateHciReply;
+    std::optional<AudioSessionStart> pendingAudioStart;
+    std::optional<BdAddr> stoppedAudioAddr;
 
     {
       const std::scoped_lock lock(m_mutex);
@@ -1334,14 +1803,36 @@ namespace bsdbluezd {
                 }
               },
               [&](const hci::EvtConnectionComplete& ev) {
+                if (ev.linkType != hci::kLinkTypeAcl) {
+                  return;
+                }
                 if (ev.status != 0U) {
                   opResult = makeError(hci::mapHciStatusToBluezError(ev.status), "HCI connection failed");
                 }
                 onConnectionCompleteLocked(adapter, ev, events, callbacks);
+                if (ev.status == 0U) {
+                  const std::string dpath = deviceObjectPath(adapter.state.path, ev.address);
+                  if (const auto dit = m_devicesByPath.find(dpath); dit != m_devicesByPath.end()) {
+                    if (ev.encryptionEnabled == 0U
+                        && (dit->second.paired || dit->second.hasLinkKey || hasPendingPairLocked(dpath))) {
+                      immediateHciReply = hci::buildAuthenticationRequestedCmd(ev.handle);
+                    } else if (
+                        ev.encryptionEnabled != 0U
+                        && dit->second.audio.present()
+                        && dit->second.audio.activeProfile != AudioProfile::Off
+                    ) {
+                      pendingAudioStart = AudioSessionStart{
+                          .adapterId = adapter.state.id,
+                          .addr = dit->second.address,
+                          .request = makeAudioSessionRequest(dit->second.audio),
+                      };
+                    }
+                  }
+                }
               },
               [&](const hci::EvtDisconnectionComplete& ev) {
                 opResult = makeError(hci::mapHciStatusToBluezError(ev.reason), "HCI disconnected");
-                onDisconnectionCompleteLocked(adapter, ev, events, callbacks);
+                onDisconnectionCompleteLocked(adapter, ev, events, callbacks, stoppedAudioAddr);
               },
               [&](const hci::EvtIoCapabilityRequest& ev) {
                 std::string ownerHint;
@@ -1352,7 +1843,7 @@ namespace bsdbluezd {
                 const auto agent = m_agents.selectAgent(ownerHint);
                 const std::uint8_t ioCap =
                     agent.has_value() ? hci::capabilityToIoCap(agent->capability) : static_cast<std::uint8_t>(0x03U);
-                immediateHciReply = hci::buildIoCapReplyCmd(ev.address, ioCap, 0x05U);
+                immediateHciReply = hci::buildIoCapReplyCmd(ev.address, ioCap, 0x04U);
               },
               [&](const hci::EvtUserConfirmationRequest& ev) {
                 const std::string dpath = deviceObjectPath(adapter.state.path, ev.address);
@@ -1464,10 +1955,49 @@ namespace bsdbluezd {
                               .device = dev,
                           }
                       );
+                      immediateHciReply = hci::buildSetConnectionEncryptionCmd(ev.handle, true);
                     } else {
                       opResult = makeError(hci::mapHciStatusToBluezError(ev.status), "authentication failed");
                     }
                     settlePendingOpsLocked(dpath, opResult, callbacks);
+                    break;
+                  }
+                }
+              },
+              [&](const hci::EvtEncryptionChange& ev) {
+                if (ev.status != 0U || ev.enabled == 0U) {
+                  return;
+                }
+                for (auto& [dpath, dev] : m_devicesByPath) {
+                  if (dev.adapterPath == adapter.state.path && dev.aclHandle == ev.handle) {
+                    if (!dev.servicesResolved) {
+                      if (const auto sdpUuids = m_backend.querySdpUuids(adapter.state.id, dev.address);
+                          !sdpUuids.empty()) {
+                        mergeUuids(dev.uuids, sdpUuids);
+                        dev.servicesResolved = true;
+                        reconcileAudioStateLocked(dev, events, true);
+                        if (dev.connected && dev.audio.present() && dev.audio.activeProfile != AudioProfile::Off) {
+                          deactivateOtherAudioDevicesLocked(dev.path, events);
+                        }
+                        std::ignore = m_store.saveDevice(adapter.state.address, dev);
+                        events.push_back(
+                            ManagerEvent{
+                                .kind = ManagerEventKind::DevicePropertiesChanged,
+                                .objectPath = dpath,
+                                .changedProperties = {"UUIDs", "ServicesResolved"},
+                                .device = dev,
+                            }
+                        );
+                      }
+                    }
+                    if (dev.audio.present() && dev.audio.activeProfile != AudioProfile::Off) {
+                      deactivateOtherAudioDevicesLocked(dev.path, events);
+                      pendingAudioStart = AudioSessionStart{
+                          .adapterId = adapter.state.id,
+                          .addr = dev.address,
+                          .request = makeAudioSessionRequest(dev.audio),
+                      };
+                    }
                     break;
                   }
                 }
@@ -1478,6 +2008,13 @@ namespace bsdbluezd {
       );
     }
 
+    if (stoppedAudioAddr.has_value()) {
+      m_backend.stopAudioSession(adapterId, *stoppedAudioAddr);
+    }
+    if (pendingAudioStart.has_value()) {
+      std::ignore =
+          m_backend.setAudioSession(pendingAudioStart->adapterId, pendingAudioStart->addr, pendingAudioStart->request);
+    }
     if (!immediateHciReply.empty()) {
       std::ignore = m_backend.sendHciCommand(adapterId, immediateHciReply);
     }

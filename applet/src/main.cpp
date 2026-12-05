@@ -37,6 +37,8 @@ int main(int argc, char** argv) noexcept {
       return 0;
     }
 
+    configureDefaultPlatformTheme();
+
     QApplication app(argc, argv);
     QApplication::setApplicationName(QString::fromUtf8("bsdbluez-applet"));
     QApplication::setApplicationVersion(QString::fromUtf8(BSDBLUEZD_VERSION));
@@ -49,13 +51,17 @@ int main(int argc, char** argv) noexcept {
         cfg->bluezBus == BusMode::Session ? QDBusConnection::sessionBus() : QDBusConnection::systemBus();
     const QDBusConnection sessionBus = QDBusConnection::sessionBus();
 
+    ThemeSync themeSync(sessionBus);
+    themeSync.applyInitialTheme();
+
     AppletStateModel model;
     BluezDbusClient client(bluezBus);
     BluezAgent agent(bluezBus);
     SniService sni(&model, sessionBus);
     DbusMenuService menu(&model, sessionBus);
     MainWindow window(false);
-    AppletController controller(&model, &client, &agent, &sni, &menu, &window);
+    PulseAudioRouter audioRouter;
+    AppletController controller(&model, &client, &agent, &sni, &menu, &window, &audioRouter);
 
     QObject::connect(&controller, &AppletController::quitRequested, &app, &QCoreApplication::quit);
     controller.start(cfg->startWindow);

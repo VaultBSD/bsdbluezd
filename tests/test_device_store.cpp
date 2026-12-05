@@ -205,6 +205,77 @@ int main() {
   TEST_CHECK(memStore.removeDevice(adapterAddr, dev.address).has_value());
   TEST_CHECK(memStore.loadDevices(ad.path, adapterAddr)->empty());
 
+  // Per-device audio_profile / a2dp_codec / hfp_codec / audio_quality persistence roundtrip
+  DeviceState audioDev{};
+  audioDev.adapterPath = ad.path;
+  audioDev.address = *BdAddr::parse("11:22:33:44:55:66");
+  audioDev.path = deviceObjectPath(ad.path, audioDev.address);
+  audioDev.name = "WH-1000XM5";
+  audioDev.alias = "WH-1000XM5";
+  audioDev.paired = true;
+  audioDev.bonded = true;
+  audioDev.uuids = {
+      "0000110b-0000-1000-8000-00805f9b34fb",
+      "0000111e-0000-1000-8000-00805f9b34fb",
+  };
+  audioDev.audio.activeProfile = AudioProfile::HfpHf;
+  audioDev.audio.hasProfileOverride = true;
+  audioDev.audio.preferredA2dpCodec = AudioCodec::Sbc;
+  audioDev.audio.preferredHfpCodec = AudioCodec::Cvsd;
+  audioDev.audio.quality = AudioQuality::Medium;
+  TEST_CHECK(store.saveDevice(adapterAddr, audioDev).has_value());
+  {
+    FileDeviceStore reloadStore(stateDir.string(), "", "");
+    const auto reloaded = reloadStore.loadDevices(ad.path, adapterAddr);
+    TEST_CHECK(reloaded.has_value());
+    bool foundAudio = false;
+    for (const auto& d : *reloaded) {
+      if (d.address == audioDev.address) {
+        foundAudio = true;
+        TEST_CHECK(d.audio.present());
+        TEST_CHECK(d.audio.availableProfiles == (std::vector<std::string>{"a2dp_sink", "hfp_hf", "off"}));
+        TEST_CHECK(d.audio.activeProfile == AudioProfile::HfpHf);
+        TEST_CHECK(d.audio.hasProfileOverride);
+        TEST_CHECK(d.audio.preferredA2dpCodec == AudioCodec::Sbc);
+        TEST_CHECK(d.audio.preferredHfpCodec == AudioCodec::Cvsd);
+        TEST_CHECK(d.audio.quality == AudioQuality::Medium);
+        TEST_CHECK(d.audio.dspDevice.empty());
+        TEST_CHECK(d.audio.sampleRate == 0U);
+        TEST_CHECK(d.audio.channels == 0U);
+      }
+    }
+    TEST_CHECK(foundAudio);
+  }
+
+  // Default audio profile when audio_profile is not explicitly persisted: A2DP Sink if 0x110B present.
+  DeviceState defaultAudioDev{};
+  defaultAudioDev.adapterPath = ad.path;
+  defaultAudioDev.address = *BdAddr::parse("AA:BB:CC:11:22:33");
+  defaultAudioDev.path = deviceObjectPath(ad.path, defaultAudioDev.address);
+  defaultAudioDev.name = "DefaultHeadphones";
+  defaultAudioDev.uuids = {
+      "0000110b-0000-1000-8000-00805f9b34fb",
+      "0000111e-0000-1000-8000-00805f9b34fb",
+  };
+  TEST_CHECK(store.saveDevice(adapterAddr, defaultAudioDev).has_value());
+  {
+    FileDeviceStore reloadStore(stateDir.string(), "", "");
+    const auto reloaded = reloadStore.loadDevices(ad.path, adapterAddr);
+    TEST_CHECK(reloaded.has_value());
+    bool foundDefault = false;
+    for (const auto& d : *reloaded) {
+      if (d.address == defaultAudioDev.address) {
+        foundDefault = true;
+        TEST_CHECK(d.audio.activeProfile == AudioProfile::A2dpSink);
+        TEST_CHECK(!d.audio.hasProfileOverride);
+        TEST_CHECK(d.audio.preferredA2dpCodec == AudioCodec::Aac);
+        TEST_CHECK(d.audio.preferredHfpCodec == AudioCodec::Msbc);
+        TEST_CHECK(d.audio.quality == AudioQuality::High);
+      }
+    }
+    TEST_CHECK(foundDefault);
+  }
+
   fs::remove_all(tmpDir);
   return 0;
 }

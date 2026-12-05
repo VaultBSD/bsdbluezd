@@ -337,6 +337,37 @@ namespace bsdbluezd::dbus {
     return makeError(BluezError::InvalidArguments, "unknown Battery1 property: " + std::string(name));
   }
 
+  Result<PropertyValue> getAudioPropertyValue(const AudioState& audio, std::string_view name) {
+    if (!audio.present()) {
+      return makeError(BluezError::DoesNotExist, "Audio1 not present");
+    }
+    if (name == "AvailableProfiles") {
+      return PropertyValue::fromStringArray(audio.availableProfiles);
+    }
+    if (name == "ActiveProfile") {
+      return PropertyValue::fromString(audioProfileToString(audio.activeProfile));
+    }
+    if (name == "AvailableCodecs") {
+      return PropertyValue::fromStringArray(audio.availableCodecs());
+    }
+    if (name == "ActiveCodec") {
+      return PropertyValue::fromString(audioCodecToString(audio.activeCodec()));
+    }
+    if (name == "AudioQuality") {
+      return PropertyValue::fromString(audioQualityToString(audio.quality));
+    }
+    if (name == "DspDevice") {
+      return PropertyValue::fromString(audio.dspDevice);
+    }
+    if (name == "SampleRate") {
+      return PropertyValue::fromUint32(audio.sampleRate);
+    }
+    if (name == "Channels") {
+      return PropertyValue::fromUint8(audio.channels);
+    }
+    return makeError(BluezError::InvalidArguments, "unknown Audio1 property: " + std::string(name));
+  }
+
   bool appendAdapterPropertiesDict(DBusMessageIter* iter, const AdapterState& adapter) {
     static constexpr std::array<const char*, 15> kProps = {
         "Address",      "AddressType",         "Name",     "Alias",           "Class",       "Powered", "PowerState",
@@ -399,6 +430,24 @@ namespace bsdbluezd::dbus {
     return ::dbus_message_iter_close_container(iter, &dict) != 0 && ok;
   }
 
+  bool appendAudioPropertiesDict(DBusMessageIter* iter, const AudioState& audio) {
+    static constexpr std::array<const char*, 8> kAudioProps = {
+        "AvailableProfiles", "ActiveProfile", "AvailableCodecs", "ActiveCodec",
+        "AudioQuality",      "DspDevice",     "SampleRate",      "Channels",
+    };
+    DBusMessageIter dict{};
+    if (::dbus_message_iter_open_container(iter, DBUS_TYPE_ARRAY, "{sv}", &dict) == 0) {
+      return false;
+    }
+    bool ok = true;
+    for (const char* name : kAudioProps) {
+      if (const auto val = getAudioPropertyValue(audio, name); val.has_value()) {
+        ok = ok && appendDictEntry(&dict, name, *val);
+      }
+    }
+    return ::dbus_message_iter_close_container(iter, &dict) != 0 && ok;
+  }
+
   bool
   appendAdapterChangedDict(DBusMessageIter* iter, const AdapterState& adapter, const std::vector<std::string>& names) {
     DBusMessageIter dict{};
@@ -437,6 +486,20 @@ namespace bsdbluezd::dbus {
     bool ok = true;
     for (const auto& name : names) {
       if (const auto val = getBatteryPropertyValue(battery, name); val.has_value()) {
+        ok = ok && appendDictEntry(&dict, name.c_str(), *val);
+      }
+    }
+    return ::dbus_message_iter_close_container(iter, &dict) != 0 && ok;
+  }
+
+  bool appendAudioChangedDict(DBusMessageIter* iter, const AudioState& audio, const std::vector<std::string>& names) {
+    DBusMessageIter dict{};
+    if (::dbus_message_iter_open_container(iter, DBUS_TYPE_ARRAY, "{sv}", &dict) == 0) {
+      return false;
+    }
+    bool ok = true;
+    for (const auto& name : names) {
+      if (const auto val = getAudioPropertyValue(audio, name); val.has_value()) {
         ok = ok && appendDictEntry(&dict, name.c_str(), *val);
       }
     }
@@ -482,6 +545,14 @@ namespace bsdbluezd::dbus {
       ok = ok && appendBatteryPropertiesDict(&bentry, dev.battery);
       ok = ok && ::dbus_message_iter_close_container(&ifaces, &bentry) != 0;
     }
+    if (ok && dev.audio.present()) {
+      DBusMessageIter aentry{};
+      ok = ::dbus_message_iter_open_container(&ifaces, DBUS_TYPE_DICT_ENTRY, nullptr, &aentry) != 0;
+      const char* aiface = kAudioInterface;
+      ok = ok && ::dbus_message_iter_append_basic(&aentry, DBUS_TYPE_STRING, &aiface) != 0;
+      ok = ok && appendAudioPropertiesDict(&aentry, dev.audio);
+      ok = ok && ::dbus_message_iter_close_container(&ifaces, &aentry) != 0;
+    }
     return ::dbus_message_iter_close_container(iter, &ifaces) != 0 && ok;
   }
 
@@ -496,6 +567,20 @@ namespace bsdbluezd::dbus {
     ok = ok && ::dbus_message_iter_append_basic(&bentry, DBUS_TYPE_STRING, &biface) != 0;
     ok = ok && appendBatteryPropertiesDict(&bentry, dev.battery);
     ok = ok && ::dbus_message_iter_close_container(&ifaces, &bentry) != 0;
+    return ::dbus_message_iter_close_container(iter, &ifaces) != 0 && ok;
+  }
+
+  bool appendInterfacesAddedAudio(DBusMessageIter* iter, const DeviceState& dev) {
+    DBusMessageIter ifaces{};
+    if (::dbus_message_iter_open_container(iter, DBUS_TYPE_ARRAY, "{sa{sv}}", &ifaces) == 0) {
+      return false;
+    }
+    DBusMessageIter aentry{};
+    bool ok = ::dbus_message_iter_open_container(&ifaces, DBUS_TYPE_DICT_ENTRY, nullptr, &aentry) != 0;
+    const char* aiface = kAudioInterface;
+    ok = ok && ::dbus_message_iter_append_basic(&aentry, DBUS_TYPE_STRING, &aiface) != 0;
+    ok = ok && appendAudioPropertiesDict(&aentry, dev.audio);
+    ok = ok && ::dbus_message_iter_close_container(&ifaces, &aentry) != 0;
     return ::dbus_message_iter_close_container(iter, &ifaces) != 0 && ok;
   }
 

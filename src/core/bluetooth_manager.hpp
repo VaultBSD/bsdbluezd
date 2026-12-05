@@ -71,6 +71,9 @@ namespace bsdbluezd {
     [[nodiscard]] Result<void> disconnectDevice(std::string_view devicePath);
     void connectProfileAsync(std::string_view devicePath, std::string_view uuid, const CompletionCallback& cb);
     [[nodiscard]] Result<void> disconnectProfile(std::string_view devicePath, std::string_view uuid);
+    [[nodiscard]] Result<void> setAudioProfile(std::string_view devicePath, std::string_view profile);
+    [[nodiscard]] Result<void>
+    setAudioCodec(std::string_view devicePath, std::string_view codec, std::string_view quality);
     void pairDeviceAsync(std::string_view devicePath, std::string_view callerSender, const CompletionCallback& cb);
     [[nodiscard]] Result<void> cancelPairing(std::string_view devicePath);
 
@@ -95,7 +98,22 @@ namespace bsdbluezd {
       std::map<std::string, DiscoveryFilter> senderFilters;
     };
 
-    void adoptAdapterLocked(const AdapterInfo& info, std::uint64_t nowMs, std::vector<ManagerEvent>& events);
+    struct AudioSessionStart {
+      std::string adapterId;
+      BdAddr addr{};
+      AudioSessionRequest request;
+    };
+
+    [[nodiscard]] static AudioSessionRequest makeAudioSessionRequest(const AudioState& audio) noexcept;
+    static void reconcileAudioStateLocked(
+        DeviceState& dev, std::vector<ManagerEvent>& events, bool emitEvents, const AudioState* explicitPrev = nullptr
+    );
+    void deactivateOtherAudioDevicesLocked(std::string_view activeDevicePath, std::vector<ManagerEvent>& events);
+
+    void adoptAdapterLocked(
+        const AdapterInfo& info, std::uint64_t nowMs, std::vector<ManagerEvent>& events,
+        std::vector<AudioSessionStart>& pendingAudioStarts
+    );
     [[nodiscard]] static std::uint32_t parseAdapterIndex(std::string_view adapterId) noexcept;
     [[nodiscard]] static bool matchesFilter(const DeviceState& dev, const DiscoveryFilter& filter);
     [[nodiscard]] static bool passesAnyDiscoveryFilterLocked(const AdapterEntry& adapter, const DeviceState& dev);
@@ -103,6 +121,8 @@ namespace bsdbluezd {
     static void clearBatteryLocked(DeviceState& dev, std::vector<ManagerEvent>& events);
     void
     settlePendingOpsLocked(const std::string& devPath, Result<void> result, std::vector<CompletionCallback>& callbacks);
+    void settleConnectOpsLocked(const std::string& devPath, std::vector<CompletionCallback>& callbacks);
+    [[nodiscard]] bool hasPendingPairLocked(const std::string& devPath) const;
     void dispatchEvents(const std::vector<ManagerEvent>& events);
 
     void
@@ -113,7 +133,7 @@ namespace bsdbluezd {
     );
     void onDisconnectionCompleteLocked(
         AdapterEntry& adapter, const hci::EvtDisconnectionComplete& ev, std::vector<ManagerEvent>& events,
-        std::vector<CompletionCallback>& callbacks
+        std::vector<CompletionCallback>& callbacks, std::optional<BdAddr>& stoppedAudioAddr
     );
 
     IAdapterBackend& m_backend;

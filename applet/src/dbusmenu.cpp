@@ -200,7 +200,9 @@ namespace bsdbluez::applet {
     if (!resolved.has_value() || resolved->kind == MenuActionKind::None) {
       return;
     }
-    Q_EMIT actionTriggered(resolved->kind, QString::fromStdString(resolved->targetPath));
+    Q_EMIT actionTriggered(
+        resolved->kind, QString::fromStdString(resolved->targetPath), QString::fromStdString(resolved->actionArg)
+    );
   }
 
   Int32List DbusMenuService::EventGroup(const DbusMenuEventList& events) {

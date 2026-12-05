@@ -141,7 +141,7 @@ namespace bsdbluezd::dbus {
     return xml;
   }
 
-  std::string deviceIntrospectionXml(bool withBattery) {
+  std::string deviceIntrospectionXml(bool withBattery, bool withAudio) {
     std::string xml = kIntrospectHeader;
     xml += kPropertiesInterfaceXml;
     xml += "  <interface name=\"org.bluez.Device1\">\n"
@@ -180,6 +180,25 @@ namespace bsdbluezd::dbus {
       xml += "  <interface name=\"org.bluez.Battery1\">\n"
              "    <property name=\"Percentage\" type=\"y\" access=\"read\"/>\n"
              "    <property name=\"Source\" type=\"s\" access=\"read\"/>\n"
+             "  </interface>\n";
+    }
+    if (withAudio) {
+      xml += "  <interface name=\"org.vaultbsd.bsdbluezd.Audio1\">\n"
+             "    <method name=\"SetProfile\">\n"
+             "      <arg name=\"profile\" type=\"s\" direction=\"in\"/>\n"
+             "    </method>\n"
+             "    <method name=\"SetCodec\">\n"
+             "      <arg name=\"codec\" type=\"s\" direction=\"in\"/>\n"
+             "      <arg name=\"quality\" type=\"s\" direction=\"in\"/>\n"
+             "    </method>\n"
+             "    <property name=\"AvailableProfiles\" type=\"as\" access=\"read\"/>\n"
+             "    <property name=\"ActiveProfile\" type=\"s\" access=\"read\"/>\n"
+             "    <property name=\"AvailableCodecs\" type=\"as\" access=\"read\"/>\n"
+             "    <property name=\"ActiveCodec\" type=\"s\" access=\"read\"/>\n"
+             "    <property name=\"AudioQuality\" type=\"s\" access=\"read\"/>\n"
+             "    <property name=\"DspDevice\" type=\"s\" access=\"read\"/>\n"
+             "    <property name=\"SampleRate\" type=\"u\" access=\"read\"/>\n"
+             "    <property name=\"Channels\" type=\"y\" access=\"read\"/>\n"
              "  </interface>\n";
     }
     xml += "</node>\n";

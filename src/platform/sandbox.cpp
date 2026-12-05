@@ -34,11 +34,12 @@ namespace bsdbluezd {
 
   Sandbox::~Sandbox() { reset(); }
 
-  void Sandbox::setProtectedFds(int stateDirFd, int devdFd, std::vector<int> hciFds, int dbusFd) {
+  void Sandbox::setProtectedFds(int stateDirFd, int devdFd, std::vector<int> hciFds, int dbusFd, int helperFd) {
     m_stateDirFd = stateDirFd;
     m_devdFd = devdFd;
     m_hciFds = std::move(hciFds);
     m_dbusFd = dbusFd;
+    m_helperFd = helperFd;
   }
 
   Result<void> Sandbox::prepare(AuthMode authMode) {
@@ -108,6 +109,14 @@ namespace bsdbluezd {
       if (::cap_rights_limit(m_dbusFd, &busRights) != 0) {
         const int err = errno != 0 ? errno : EPERM;
         return makeError(BluezError::Failed, "cap_rights_limit(dbusFd) failed", err);
+      }
+    }
+    if (m_helperFd >= 0) {
+      cap_rights_t helperRights{};
+      cap_rights_init(&helperRights, CAP_READ, CAP_WRITE, CAP_EVENT, CAP_FCNTL);
+      if (::cap_rights_limit(m_helperFd, &helperRights) != 0) {
+        const int err = errno != 0 ? errno : EPERM;
+        return makeError(BluezError::Failed, "cap_rights_limit(helperFd) failed", err);
       }
     }
     for (const int hfd : m_hciFds) {

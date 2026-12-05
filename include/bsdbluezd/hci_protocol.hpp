@@ -34,6 +34,7 @@ namespace bsdbluezd::hci {
   inline constexpr std::uint16_t kOpUserConfirmationNegReply = 0x042D;
   inline constexpr std::uint16_t kOpUserPasskeyReply = 0x042E;
   inline constexpr std::uint16_t kOpUserPasskeyNegReply = 0x042F;
+  inline constexpr std::uint16_t kOpSetEventMask = 0x0C01;
   inline constexpr std::uint16_t kOpWriteLocalName = 0x0C13;
   inline constexpr std::uint16_t kOpReadLocalName = 0x0C14;
   inline constexpr std::uint16_t kOpReadScanEnable = 0x0C19;
@@ -41,7 +42,10 @@ namespace bsdbluezd::hci {
   inline constexpr std::uint16_t kOpReadClassOfDevice = 0x0C23;
   inline constexpr std::uint16_t kOpWriteClassOfDevice = 0x0C24;
   inline constexpr std::uint16_t kOpWriteInquiryMode = 0x0C45;
+  inline constexpr std::uint16_t kOpReadSimplePairingMode = 0x0C55;
   inline constexpr std::uint16_t kOpWriteSimplePairingMode = 0x0C56;
+  inline constexpr std::uint16_t kOpReadSecureConnectionsHostSupport = 0x0C79;
+  inline constexpr std::uint16_t kOpWriteSecureConnectionsHostSupport = 0x0C7A;
   inline constexpr std::uint16_t kOpReadBdAddr = 0x1009;
   inline constexpr std::uint16_t kOpReadRssi = 0x1405;
 
@@ -66,6 +70,13 @@ namespace bsdbluezd::hci {
   inline constexpr std::uint8_t kEvtUserPasskeyRequest = 0x34;
   inline constexpr std::uint8_t kEvtSimplePairingComplete = 0x36;
   inline constexpr std::uint8_t kEvtUserPasskeyNotification = 0x3B;
+
+  /// @brief HCI link_type for synchronous SCO audio links.
+  inline constexpr std::uint8_t kLinkTypeSco = 0x00;
+  /// @brief HCI link_type for ACL data connections.
+  inline constexpr std::uint8_t kLinkTypeAcl = 0x01;
+  /// @brief HCI link_type for synchronous eSCO audio links.
+  inline constexpr std::uint8_t kLinkTypeEsco = 0x02;
 
   struct EirData {
     std::string localName;
@@ -101,7 +112,7 @@ namespace bsdbluezd::hci {
     std::uint8_t status = 0;
     std::uint16_t handle = 0;
     BdAddr address{};
-    std::uint8_t linkType = 0;
+    std::uint8_t linkType = kLinkTypeAcl;
     std::uint8_t encryptionEnabled = 0;
   };
 

@@ -115,6 +115,18 @@ namespace bsdbluezd {
         out += "link_key=" + formatKeyHex(d.linkKey) + "\n";
         out += "link_key_type=" + std::to_string(d.linkKeyType) + "\n";
       }
+      if (d.audio.hasProfileOverride || d.audio.activeProfile != AudioProfile::Off) {
+        out += "audio_profile=" + std::string(audioProfileToString(d.audio.activeProfile)) + "\n";
+      }
+      if (d.audio.present()
+          || d.audio.hasProfileOverride
+          || d.audio.preferredA2dpCodec != AudioCodec::Aac
+          || d.audio.preferredHfpCodec != AudioCodec::Msbc
+          || d.audio.quality != AudioQuality::High) {
+        out += "a2dp_codec=" + std::string(audioCodecToString(d.audio.preferredA2dpCodec)) + "\n";
+        out += "hfp_codec=" + std::string(audioCodecToString(d.audio.preferredHfpCodec)) + "\n";
+        out += "audio_quality=" + std::string(audioQualityToString(d.audio.quality)) + "\n";
+      }
       return out;
     }
 
@@ -181,6 +193,23 @@ namespace bsdbluezd {
           if (std::from_chars(v.data(), v.data() + v.size(), tmp).ec == std::errc{}) {
             d.linkKeyType = tmp;
           }
+        } else if (k == "audio_profile") {
+          if (const auto p = parseAudioProfile(v)) {
+            d.audio.activeProfile = *p;
+            d.audio.hasProfileOverride = true;
+          }
+        } else if (k == "a2dp_codec") {
+          if (const auto c = parseAudioCodec(v); c == AudioCodec::Aac || c == AudioCodec::Sbc) {
+            d.audio.preferredA2dpCodec = *c;
+          }
+        } else if (k == "hfp_codec") {
+          if (const auto c = parseAudioCodec(v); c == AudioCodec::Msbc || c == AudioCodec::Cvsd) {
+            d.audio.preferredHfpCodec = *c;
+          }
+        } else if (k == "audio_quality") {
+          if (const auto q = parseAudioQuality(v)) {
+            d.audio.quality = *q;
+          }
         }
       }
       if (d.address.isZero()) {
@@ -189,6 +218,24 @@ namespace bsdbluezd {
       d.path = deviceObjectPath(adapterPath, d.address);
       if (d.alias.empty()) {
         d.alias = d.name.empty() ? d.address.toString() : d.name;
+      }
+      bool hasA2dp = false;
+      bool hasHfp = false;
+      for (const auto& u : d.uuids) {
+        hasA2dp = hasA2dp || isA2dpAudioUuid(u);
+        hasHfp = hasHfp || isHfpAudioUuid(u);
+      }
+      if (hasA2dp) {
+        d.audio.availableProfiles.emplace_back("a2dp_sink");
+      }
+      if (hasHfp) {
+        d.audio.availableProfiles.emplace_back("hfp_hf");
+      }
+      if (hasA2dp || hasHfp) {
+        d.audio.availableProfiles.emplace_back("off");
+        if (!d.audio.hasProfileOverride) {
+          d.audio.activeProfile = hasA2dp ? AudioProfile::A2dpSink : AudioProfile::HfpHf;
+        }
       }
       return d;
     }
@@ -260,6 +307,9 @@ namespace bsdbluezd {
       copy.connected = false;
       copy.aclHandle = 0;
       copy.battery = BatteryState{};
+      copy.audio.dspDevice.clear();
+      copy.audio.sampleRate = 0U;
+      copy.audio.channels = 0U;
       out.push_back(std::move(copy));
     }
     return out;

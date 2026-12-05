@@ -24,6 +24,10 @@ namespace bsdbluezd {
     [[nodiscard]] virtual Result<void> writeHciPacket(int fd, std::span<const std::uint8_t> pkt) = 0;
     [[nodiscard]] virtual Result<std::vector<std::uint8_t>> readHciPacket(int fd) = 0;
     [[nodiscard]] virtual std::vector<std::string> querySdpUuids(const BdAddr& localAddr, const BdAddr& remoteAddr) = 0;
+    [[nodiscard]] virtual Result<int> openL2capHoldSocket(const BdAddr& /*localAddr*/, const BdAddr& /*remoteAddr*/) {
+      return makeError(BluezError::NotSupported, "L2CAP socket not supported");
+    }
+    virtual void closeL2capSocket(int /*fd*/) noexcept {}
   };
 
   [[nodiscard]] std::unique_ptr<IFreeBsdBtSyscalls> createPlatformBtSyscalls();
@@ -31,7 +35,8 @@ namespace bsdbluezd {
   class FreeBsdNetgraphBackend final : public IAdapterBackend {
   public:
     FreeBsdNetgraphBackend(
-        IFreeBsdBtSyscalls& syscalls, std::string adapterPrefix = "ubt", bool disableHotplugAfterSandbox = false
+        IFreeBsdBtSyscalls& syscalls, std::string adapterPrefix = "ubt", bool disableHotplugAfterSandbox = false,
+        bool verbose = false
     );
     ~FreeBsdNetgraphBackend() override;
 
@@ -59,8 +64,27 @@ namespace bsdbluezd {
 
     [[nodiscard]] Result<void> sendHciCommand(std::string_view adapterId, std::span<const std::uint8_t> pkt) override;
     [[nodiscard]] std::vector<std::string> querySdpUuids(std::string_view adapterId, const BdAddr& addr) override;
+    [[nodiscard]] Result<void>
+    setAudioSession(std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request) override;
+    [[nodiscard]] Result<void>
+    switchAudioCodec(std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request) override;
+    void stopAudioSession(std::string_view adapterId, const BdAddr& addr) override;
+    [[nodiscard]] bool hasL2capHold(std::string_view adapterId, const BdAddr& addr) const noexcept override;
+
+    /// @brief Build argv vector for `/usr/local/sbin/bta2dpd` or `/usr/local/sbin/bthfpd`.
+    [[nodiscard]] static std::vector<std::string> buildAudioDaemonArgs(
+        std::string_view hciNode, std::string_view ubtNode, std::string_view addrStr,
+        const AudioSessionRequest& request, bool verbose
+    );
     [[nodiscard]] std::vector<int> eventFileDescriptors() const override;
     [[nodiscard]] Result<void> processEvents(int fd) override;
+
+    /// @brief Fork an unsandboxed helper process (FreeBSD only) before entering Capsicum capability mode.
+    /// @return Helper IPC socket file descriptor on FreeBSD, or -1 when no helper is required.
+    [[nodiscard]] Result<int> prepareForSandbox();
+
+    /// @brief Return the IPC socket file descriptor for the pre-forked Capsicum helper, or -1.
+    [[nodiscard]] int helperFileDescriptor() const noexcept { return m_helperFd; }
 
     void setEventCallback(HciEventCallback callback) override;
 
@@ -73,13 +97,36 @@ namespace bsdbluezd {
       bool powered = true;
       bool discoverable = false;
       bool pairable = true;
+      std::map<std::string, int> l2capHoldFds;
+      std::map<std::uint16_t, std::string> handleToAddr;
+    };
+
+    struct TrackedAudioChild {
+      std::int64_t pid = -1;
+      std::string addr;
+      AudioProfile profile = AudioProfile::Off;
+      AudioCodec codec = AudioCodec::None;
+      AudioQuality quality = AudioQuality::High;
+      std::uint32_t sampleRate = 48000U;
     };
 
     [[nodiscard]] Result<void> updateScanEnable(OpenAdapter& ad);
+    [[nodiscard]] Result<int> openHoldHandle(const BdAddr& localAddr, const BdAddr& remoteAddr);
+    void closeHoldHandle(int handleOrFd) noexcept;
+    void ensureL2capHold(OpenAdapter& ad, const BdAddr& addr) noexcept;
+    void releaseL2capHold(OpenAdapter& ad, const std::string& addrKey) noexcept;
+    void stopTrackedAudioProcess() noexcept;
+    [[nodiscard]] Result<void> dispatchAudioHelperOp(
+        std::uint8_t op, std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request
+    );
 
     IFreeBsdBtSyscalls& m_sys;
     std::string m_adapterPrefix;
     bool m_disableHotplug = false;
+    bool m_verbose = false;
+    int m_helperFd = -1;
+    std::int64_t m_helperPid = -1;
+    TrackedAudioChild m_audioChild;
     std::map<std::string, OpenAdapter> m_openAdapters;
     std::map<std::string, AdapterInfo> m_knownAdapters;
     HciEventCallback m_callback;

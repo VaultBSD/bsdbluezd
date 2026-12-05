@@ -170,6 +170,120 @@ namespace bsdbluezd {
     return "public";
   }
 
+  const char* audioProfileToString(AudioProfile profile) noexcept {
+    switch (profile) {
+    case AudioProfile::Off:
+      return "off";
+    case AudioProfile::A2dpSink:
+      return "a2dp_sink";
+    case AudioProfile::HfpHf:
+      return "hfp_hf";
+    }
+    return "off";
+  }
+
+  std::optional<AudioProfile> parseAudioProfile(std::string_view text) noexcept {
+    if (text == "off") {
+      return AudioProfile::Off;
+    }
+    if (text == "a2dp_sink") {
+      return AudioProfile::A2dpSink;
+    }
+    if (text == "hfp_hf") {
+      return AudioProfile::HfpHf;
+    }
+    return std::nullopt;
+  }
+
+  const char* audioCodecToString(AudioCodec codec) noexcept {
+    switch (codec) {
+    case AudioCodec::None:
+      return "";
+    case AudioCodec::Aac:
+      return "aac";
+    case AudioCodec::Sbc:
+      return "sbc";
+    case AudioCodec::Msbc:
+      return "msbc";
+    case AudioCodec::Cvsd:
+      return "cvsd";
+    }
+    return "";
+  }
+
+  std::optional<AudioCodec> parseAudioCodec(std::string_view text) noexcept {
+    if (text == "aac") {
+      return AudioCodec::Aac;
+    }
+    if (text == "sbc") {
+      return AudioCodec::Sbc;
+    }
+    if (text == "msbc") {
+      return AudioCodec::Msbc;
+    }
+    if (text == "cvsd") {
+      return AudioCodec::Cvsd;
+    }
+    return std::nullopt;
+  }
+
+  const char* audioQualityToString(AudioQuality quality) noexcept {
+    switch (quality) {
+    case AudioQuality::High:
+      return "high";
+    case AudioQuality::Medium:
+      return "medium";
+    case AudioQuality::Low:
+      return "low";
+    }
+    return "high";
+  }
+
+  std::optional<AudioQuality> parseAudioQuality(std::string_view text) noexcept {
+    if (text == "high") {
+      return AudioQuality::High;
+    }
+    if (text == "medium") {
+      return AudioQuality::Medium;
+    }
+    if (text == "low") {
+      return AudioQuality::Low;
+    }
+    return std::nullopt;
+  }
+
+  bool isA2dpAudioUuid(std::string_view uuid) noexcept {
+    return uuid.starts_with("0000110b-") || uuid.starts_with("0000110d-");
+  }
+
+  bool isHfpAudioUuid(std::string_view uuid) noexcept {
+    return uuid.starts_with("0000111e-") || uuid.starts_with("00001108-");
+  }
+
+  std::vector<std::string> AudioState::availableCodecs() const {
+    switch (activeProfile) {
+    case AudioProfile::A2dpSink:
+      return {"aac", "sbc"};
+    case AudioProfile::HfpHf:
+      return {"msbc", "cvsd"};
+    case AudioProfile::Off:
+      return {};
+    }
+    return {};
+  }
+
+  AudioCodec AudioState::activeCodec() const noexcept {
+    switch (activeProfile) {
+    case AudioProfile::A2dpSink:
+      return preferredA2dpCodec;
+    case AudioProfile::HfpHf:
+      return preferredHfpCodec;
+    case AudioProfile::Off:
+      return AudioCodec::None;
+    }
+    return AudioCodec::None;
+  }
+
   bool BdAddr::isZero() const noexcept {
     return std::ranges::all_of(bytes, [](std::uint8_t b) noexcept { return b == 0U; });
   }

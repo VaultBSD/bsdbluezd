@@ -21,6 +21,7 @@ namespace bsdbluezd::dbus {
   inline constexpr const char* kAdapterInterface = "org.bluez.Adapter1";
   inline constexpr const char* kDeviceInterface = "org.bluez.Device1";
   inline constexpr const char* kBatteryInterface = "org.bluez.Battery1";
+  inline constexpr const char* kAudioInterface = "org.vaultbsd.bsdbluezd.Audio1";
   inline constexpr const char* kAgentInterface = "org.bluez.Agent1";
 
   [[nodiscard]] bool appendVariantBool(DBusMessageIter* iter, bool v);
@@ -38,10 +39,12 @@ namespace bsdbluezd::dbus {
   [[nodiscard]] Result<PropertyValue> getAdapterPropertyValue(const AdapterState& adapter, std::string_view name);
   [[nodiscard]] Result<PropertyValue> getDevicePropertyValue(const DeviceState& dev, std::string_view name);
   [[nodiscard]] Result<PropertyValue> getBatteryPropertyValue(const BatteryState& battery, std::string_view name);
+  [[nodiscard]] Result<PropertyValue> getAudioPropertyValue(const AudioState& audio, std::string_view name);
 
   [[nodiscard]] bool appendAdapterPropertiesDict(DBusMessageIter* iter, const AdapterState& adapter);
   [[nodiscard]] bool appendDevicePropertiesDict(DBusMessageIter* iter, const DeviceState& dev);
   [[nodiscard]] bool appendBatteryPropertiesDict(DBusMessageIter* iter, const BatteryState& battery);
+  [[nodiscard]] bool appendAudioPropertiesDict(DBusMessageIter* iter, const AudioState& audio);
 
   [[nodiscard]] bool
   appendAdapterChangedDict(DBusMessageIter* iter, const AdapterState& adapter, const std::vector<std::string>& names);
@@ -49,6 +52,8 @@ namespace bsdbluezd::dbus {
   appendDeviceChangedDict(DBusMessageIter* iter, const DeviceState& dev, const std::vector<std::string>& names);
   [[nodiscard]] bool
   appendBatteryChangedDict(DBusMessageIter* iter, const BatteryState& battery, const std::vector<std::string>& names);
+  [[nodiscard]] bool
+  appendAudioChangedDict(DBusMessageIter* iter, const AudioState& audio, const std::vector<std::string>& names);
 
   [[nodiscard]] bool appendManagedObjects(
       DBusMessageIter* iter, const std::vector<AdapterState>& adapters, const std::vector<DeviceState>& devices
@@ -56,6 +61,7 @@ namespace bsdbluezd::dbus {
   [[nodiscard]] bool appendInterfacesAddedAdapter(DBusMessageIter* iter, const AdapterState& adapter);
   [[nodiscard]] bool appendInterfacesAddedDevice(DBusMessageIter* iter, const DeviceState& dev);
   [[nodiscard]] bool appendInterfacesAddedBattery(DBusMessageIter* iter, const DeviceState& dev);
+  [[nodiscard]] bool appendInterfacesAddedAudio(DBusMessageIter* iter, const DeviceState& dev);
 
   [[nodiscard]] Result<DiscoveryFilter> decodeDiscoveryFilter(DBusMessageIter* dictIter);
   [[nodiscard]] Result<std::pair<BdAddr, AddressType>> decodeConnectDeviceDict(DBusMessageIter* dictIter);

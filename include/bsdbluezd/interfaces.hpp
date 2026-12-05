@@ -14,6 +14,14 @@
 
 namespace bsdbluezd {
 
+  /// @brief Open ACL connection discovered on an adapter during enumeration.
+  struct ActiveConnection {
+    /// @brief Remote Bluetooth device address.
+    BdAddr address{};
+    /// @brief Controller HCI ACL connection handle.
+    std::uint16_t handle = 0;
+  };
+
   struct AdapterInfo {
     std::string id;           // e.g. "hci0"
     std::string netgraphNode; // e.g. "ubt0hci"
@@ -23,7 +31,21 @@ namespace bsdbluezd {
     bool powered = true;
     bool discoverable = false;
     bool pairable = true;
-    std::vector<BdAddr> activeConnections;
+    std::vector<ActiveConnection> activeConnections;
+  };
+
+  /// @brief Desired audio backend session configuration for an active audio device.
+  struct AudioSessionRequest {
+    /// @brief Active audio profile (`a2dp_sink`, `hfp_hf`, or `off`).
+    AudioProfile profile = AudioProfile::Off;
+    /// @brief Preferred codec for the profile (`aac`, `sbc`, `msbc`, `cvsd`, or `none`).
+    AudioCodec codec = AudioCodec::None;
+    /// @brief Encoding quality preset (`high`, `medium`, `low`).
+    AudioQuality quality = AudioQuality::High;
+    /// @brief Requested output sample rate in Hz.
+    std::uint32_t sampleRate = 48000U;
+
+    bool operator==(const AudioSessionRequest&) const = default;
   };
 
   class IAdapterBackend {
@@ -52,6 +74,32 @@ namespace bsdbluezd {
     [[nodiscard]] virtual Result<void>
     sendHciCommand(std::string_view adapterId, std::span<const std::uint8_t> pkt) = 0;
     [[nodiscard]] virtual std::vector<std::string> querySdpUuids(std::string_view adapterId, const BdAddr& addr) = 0;
+    /// @brief Start or switch the mutually exclusive audio backend session for a connected audio device.
+    /// @param adapterId Local adapter identifier (e.g. "hci0").
+    /// @param addr Remote Bluetooth device address.
+    /// @param request Desired audio profile, codec, and quality parameters.
+    [[nodiscard]] virtual Result<void> setAudioSession(
+        std::string_view /*adapterId*/, const BdAddr& /*addr*/, const AudioSessionRequest& /*request*/
+    ) {
+      return {};
+    }
+    /// @brief Switch the codec or quality of an active audio session without dropping ACL.
+    /// @param adapterId Local adapter identifier (e.g. "hci0").
+    /// @param addr Remote Bluetooth device address.
+    /// @param request Updated codec, quality, and sample rate parameters.
+    [[nodiscard]] virtual Result<void> switchAudioCodec(
+        std::string_view /*adapterId*/, const BdAddr& /*addr*/, const AudioSessionRequest& /*request*/
+    ) {
+      return {};
+    }
+    /// @brief Stop any active audio backend session associated with a device.
+    /// @param adapterId Local adapter identifier (e.g. "hci0").
+    /// @param addr Remote Bluetooth device address, or zero address to stop any session on the adapter.
+    virtual void stopAudioSession(std::string_view /*adapterId*/, const BdAddr& /*addr*/) {}
+    /// @brief Return whether an L2CAP ACL hold socket is currently held for the device.
+    [[nodiscard]] virtual bool hasL2capHold(std::string_view /*adapterId*/, const BdAddr& /*addr*/) const noexcept {
+      return false;
+    }
     [[nodiscard]] virtual std::vector<int> eventFileDescriptors() const = 0;
     [[nodiscard]] virtual Result<void> processEvents(int fd) = 0;
 

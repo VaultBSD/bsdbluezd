@@ -7,6 +7,7 @@ module;
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -20,6 +21,7 @@ namespace bsdbluez::applet {
   export struct ResolvedMenuAction {
     MenuActionKind kind = MenuActionKind::None; ///< Operation to execute.
     std::string targetPath;                     ///< Adapter or device D-Bus path.
+    std::string actionArg;                      ///< Optional action argument (e.g. profile or codec:quality).
 
     /// @brief Defaulted equality comparison.
     [[nodiscard]] bool operator==(const ResolvedMenuAction&) const = default;
@@ -360,8 +362,9 @@ namespace bsdbluez::applet {
       });
     }
 
-    [[nodiscard]] std::int32_t allocateStableId(const std::string& targetPath, MenuActionKind kind) {
-      const auto key = std::make_pair(targetPath, kind);
+    [[nodiscard]] std::int32_t
+    allocateStableId(const std::string& targetPath, MenuActionKind kind, const std::string& arg = {}) {
+      const auto key = std::make_tuple(targetPath, kind, arg);
       if (const auto it = m_stableMenuIds.find(key); it != m_stableMenuIds.end()) {
         return it->second;
       }
@@ -380,6 +383,7 @@ namespace bsdbluez::applet {
           m_actionsById[node.id] = ResolvedMenuAction{
               .kind = node.actionKind,
               .targetPath = node.targetPath,
+              .actionArg = node.actionArg,
           };
         }
         m_menuRoot.children.push_back(std::move(node));
@@ -464,6 +468,103 @@ namespace bsdbluez::applet {
           const std::int32_t discId = allocateStableId(d.path, MenuActionKind::DisconnectDevice);
           const std::int32_t forgetId = allocateStableId(d.path, MenuActionKind::ForgetDevice);
 
+          std::vector<MenuNode> rowChildren;
+          if (!d.availableAudioProfiles.empty()) {
+            const std::int32_t profMenuId = allocateStableId(d.path, MenuActionKind::None, "audio_profile_menu");
+            MenuNode profMenu{
+                .id = profMenuId,
+                .label = "Audio Profile",
+                .iconName = "audio-headphones",
+                .childrenDisplay = "submenu",
+            };
+            for (const auto& prof : d.availableAudioProfiles) {
+              const std::int32_t pItemId = allocateStableId(d.path, MenuActionKind::SetAudioProfile, prof);
+              MenuNode pNode{
+                  .id = pItemId,
+                  .label = audioProfileLabel(prof),
+                  .toggleType = "radio",
+                  .toggleState = (d.activeAudioProfile == prof) ? 1 : 0,
+                  .actionKind = MenuActionKind::SetAudioProfile,
+                  .targetPath = d.path,
+                  .actionArg = prof,
+              };
+              m_actionsById[pItemId] = ResolvedMenuAction{
+                  .kind = pNode.actionKind,
+                  .targetPath = pNode.targetPath,
+                  .actionArg = pNode.actionArg,
+              };
+              profMenu.children.push_back(std::move(pNode));
+            }
+            rowChildren.push_back(std::move(profMenu));
+
+            const std::int32_t codecMenuId = allocateStableId(d.path, MenuActionKind::None, "audio_codec_menu");
+            const bool codecEnabled = (d.activeAudioProfile != "off" && !d.availableAudioCodecs.empty());
+            MenuNode codecMenu{
+                .id = codecMenuId,
+                .label = "Audio Codec",
+                .iconName = "preferences-desktop-sound",
+                .enabled = codecEnabled,
+                .childrenDisplay = codecEnabled ? "submenu" : "",
+            };
+            if (codecEnabled) {
+              const std::string curQual = d.audioQuality.empty() ? std::string("high") : d.audioQuality;
+              if (d.activeAudioProfile == "a2dp_sink") {
+                for (const auto& codec : d.availableAudioCodecs) {
+                  for (const std::string_view qual : {"high", "medium", "low"}) {
+                    std::string arg = codec;
+                    arg.push_back(':');
+                    arg.append(qual);
+                    const std::int32_t cItemId = allocateStableId(d.path, MenuActionKind::SetAudioCodec, arg);
+                    MenuNode cNode{
+                        .id = cItemId,
+                        .label = audioCodecLabel(codec, qual),
+                        .toggleType = "radio",
+                        .toggleState = (d.activeAudioCodec == codec && curQual == qual) ? 1 : 0,
+                        .actionKind = MenuActionKind::SetAudioCodec,
+                        .targetPath = d.path,
+                        .actionArg = arg,
+                    };
+                    m_actionsById[cItemId] = ResolvedMenuAction{
+                        .kind = cNode.actionKind,
+                        .targetPath = cNode.targetPath,
+                        .actionArg = cNode.actionArg,
+                    };
+                    codecMenu.children.push_back(std::move(cNode));
+                  }
+                }
+              } else {
+                for (const auto& codec : d.availableAudioCodecs) {
+                  std::string arg = codec;
+                  arg.push_back(':');
+                  arg.append(curQual);
+                  const std::int32_t cItemId = allocateStableId(d.path, MenuActionKind::SetAudioCodec, arg);
+                  MenuNode cNode{
+                      .id = cItemId,
+                      .label = audioCodecLabel(codec),
+                      .toggleType = "radio",
+                      .toggleState = (d.activeAudioCodec == codec) ? 1 : 0,
+                      .actionKind = MenuActionKind::SetAudioCodec,
+                      .targetPath = d.path,
+                      .actionArg = arg,
+                  };
+                  m_actionsById[cItemId] = ResolvedMenuAction{
+                      .kind = cNode.actionKind,
+                      .targetPath = cNode.targetPath,
+                      .actionArg = cNode.actionArg,
+                  };
+                  codecMenu.children.push_back(std::move(cNode));
+                }
+              }
+            }
+            rowChildren.push_back(std::move(codecMenu));
+            rowChildren.push_back(
+                MenuNode{
+                    .id = allocateStableId(d.path, MenuActionKind::None, "audio_sep"),
+                    .type = "separator",
+                }
+            );
+          }
+
           MenuNode discNode{
               .id = discId,
               .label = "Disconnect",
@@ -481,13 +582,15 @@ namespace bsdbluez::applet {
           m_actionsById[discId] = ResolvedMenuAction{.kind = discNode.actionKind, .targetPath = discNode.targetPath};
           m_actionsById[forgetId] =
               ResolvedMenuAction{.kind = forgetNode.actionKind, .targetPath = forgetNode.targetPath};
+          rowChildren.push_back(std::move(discNode));
+          rowChildren.push_back(std::move(forgetNode));
 
           MenuNode row{
               .id = rowId,
               .label = std::move(label),
               .iconName = iconNameForDevice(d.icon, d.deviceClass),
               .childrenDisplay = "submenu",
-              .children = {std::move(discNode), std::move(forgetNode)},
+              .children = std::move(rowChildren),
           };
           m_menuRoot.children.push_back(std::move(row));
         }
@@ -578,7 +681,7 @@ namespace bsdbluez::applet {
       );
 
       std::erase_if(m_stableMenuIds, [&](const auto& entry) {
-        const std::string& path = entry.first.first;
+        const std::string& path = std::get<0>(entry.first);
         const bool isActiveDevice =
             std::ranges::any_of(m_devices, [&](const DeviceSnapshot& dev) { return dev.path == path; });
         const bool isActiveAdapter =
@@ -599,7 +702,7 @@ namespace bsdbluez::applet {
     bool m_statusIsError = false;
     std::uint32_t m_revision = 1U;
     std::int32_t m_nextMenuId = kIdDynamicStart;
-    std::map<std::pair<std::string, MenuActionKind>, std::int32_t> m_stableMenuIds;
+    std::map<std::tuple<std::string, MenuActionKind, std::string>, std::int32_t> m_stableMenuIds;
     MenuNode m_menuRoot{.id = 0, .childrenDisplay = "submenu"};
     std::unordered_map<std::int32_t, ResolvedMenuAction> m_actionsById;
   };

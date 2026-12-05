@@ -47,10 +47,11 @@ namespace bsdbluezd::dbus {
     DBusHandlerResult handleProperties(DBusMessage* msg, const char* path, const char* method) const;
     DBusHandlerResult handleAdapter(DBusMessage* msg, const char* path, const char* method) const;
     DBusHandlerResult handleDevice(DBusMessage* msg, const char* path, const char* method);
+    DBusHandlerResult handleAudio(DBusMessage* msg, const char* path, const char* method);
 
     void emitPropertiesChanged(
         const std::string& path, const char* iface, const AdapterState* adapter, const DeviceState* dev,
-        const BatteryState* battery, const std::vector<std::string>& changed
+        const BatteryState* battery, const AudioState* audio, const std::vector<std::string>& changed
     ) const;
     void emitInterfacesAdded(
         const std::string& path, ManagerEventKind kind, const AdapterState* adapter, const DeviceState* dev

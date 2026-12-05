@@ -1,5 +1,5 @@
 PROJECT_NAME           = "bsdbluezd & bsdbluez-applet"
-PROJECT_NUMBER         = "0.1.0"
+PROJECT_NUMBER         = "0.2.0"
 PROJECT_BRIEF          = "FreeBSD BlueZ D-Bus daemon and Qt6 tray applet for Noctalia & KDE Plasma"
 OUTPUT_DIRECTORY       = build-docs
 CREATE_SUBDIRS         = NO

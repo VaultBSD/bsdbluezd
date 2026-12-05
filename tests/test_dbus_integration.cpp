@@ -867,6 +867,10 @@ namespace {
     TEST_CHECK(!auxSvc.attach(nullptr, "org.bluez").has_value());
     TEST_CHECK(!dbus::getBatteryPropertyValue(BatteryState{.present = false}, "Percentage").has_value());
     TEST_CHECK(!dbus::getBatteryPropertyValue(BatteryState{.present = true}, "Bogus").has_value());
+    TEST_CHECK(!dbus::getAudioPropertyValue(AudioState{}, "ActiveProfile").has_value());
+    TEST_CHECK(
+        !dbus::getAudioPropertyValue(AudioState{.availableProfiles = {"a2dp_sink", "off"}}, "Bogus").has_value()
+    );
     TEST_CHECK(!dbus::getAdapterPropertyValue(AdapterState{}, "Bogus").has_value());
     TEST_CHECK(!dbus::getDevicePropertyValue(DeviceState{}, "Bogus").has_value());
 
@@ -1295,6 +1299,231 @@ namespace {
     pkThread.join();
   }
 
+  void testAudio1DbusContract(
+      DBusConnection* cliConn, BluetoothManager& mgr, test::MockAdapterBackend& backend, test::MockAuthPolicy& auth
+  ) {
+    const auto devAddr = *BdAddr::parse("AA:BB:CC:DD:EE:11");
+    const std::string devPath = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_11";
+    backend.m_sdpUuids = {
+        "0000110b-0000-1000-8000-00805f9b34fb",
+        "0000111e-0000-1000-8000-00805f9b34fb",
+    };
+    mgr.handleHciEvent("hci0", hci::EvtInquiryResult{.entries = {hci::DiscoveryEntry{.address = devAddr}}});
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtConnectionComplete{
+            .status = 0U,
+            .handle = 0x0300U,
+            .address = devAddr,
+            .linkType = hci::kLinkTypeAcl,
+            .encryptionEnabled = 1U,
+        }
+    );
+
+    // 1. Introspect includes org.vaultbsd.bsdbluezd.Audio1
+    {
+      const UniqueDbusMessage req(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kIntrospectableInterface, "Introspect")
+      );
+      const UniqueDbusMessage rep(callSync(cliConn, req.get()));
+      TEST_CHECK(rep != nullptr && ::dbus_message_get_type(rep.get()) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+      const char* xml = nullptr;
+      UniqueDbusError err;
+      TEST_CHECK(::dbus_message_get_args(rep.get(), &err.err, DBUS_TYPE_STRING, &xml, DBUS_TYPE_INVALID) != 0);
+      TEST_CHECK(xml != nullptr && std::string_view(xml).contains(dbus::kAudioInterface));
+      TEST_CHECK(std::string_view(xml).contains("SetProfile"));
+      TEST_CHECK(std::string_view(xml).contains("SetCodec"));
+    }
+
+    // 2. GetManagedObjects includes Audio1 for this device
+    {
+      const UniqueDbusMessage req(
+          ::dbus_message_new_method_call("org.bluez", "/", dbus::kObjectManagerInterface, "GetManagedObjects")
+      );
+      const UniqueDbusMessage rep(callSync(cliConn, req.get()));
+      TEST_CHECK(rep != nullptr && ::dbus_message_get_type(rep.get()) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+      DBusMessageIter root{};
+      TEST_CHECK(::dbus_message_iter_init(rep.get(), &root) != 0);
+      bool sawAudioIface = false;
+      DBusMessageIter objArr{};
+      ::dbus_message_iter_recurse(&root, &objArr);
+      while (::dbus_message_iter_get_arg_type(&objArr) == DBUS_TYPE_DICT_ENTRY) {
+        DBusMessageIter objEntry{};
+        ::dbus_message_iter_recurse(&objArr, &objEntry);
+        const char* p = nullptr;
+        ::dbus_message_iter_get_basic(&objEntry, &p);
+        ::dbus_message_iter_next(&objEntry);
+        if (p != nullptr && devPath == p) {
+          DBusMessageIter ifArr{};
+          ::dbus_message_iter_recurse(&objEntry, &ifArr);
+          while (::dbus_message_iter_get_arg_type(&ifArr) == DBUS_TYPE_DICT_ENTRY) {
+            DBusMessageIter ifEntry{};
+            ::dbus_message_iter_recurse(&ifArr, &ifEntry);
+            const char* ifName = nullptr;
+            ::dbus_message_iter_get_basic(&ifEntry, &ifName);
+            if (ifName != nullptr && std::string_view(ifName) == dbus::kAudioInterface) {
+              sawAudioIface = true;
+            }
+            ::dbus_message_iter_next(&ifArr);
+          }
+        }
+        ::dbus_message_iter_next(&objArr);
+      }
+      TEST_CHECK(sawAudioIface);
+    }
+
+    // 3. Properties.GetAll & Properties.Get on Audio1
+    auto getProp = [&](const char* propName) -> PropertyValue {
+      const UniqueDbusMessage req(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kPropertiesInterface, "Get")
+      );
+      const char* iface = dbus::kAudioInterface;
+      TEST_CHECK(
+          ::dbus_message_append_args(
+              req.get(), DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &propName, DBUS_TYPE_INVALID
+          )
+          != 0
+      );
+      const UniqueDbusMessage rep(callSync(cliConn, req.get()));
+      TEST_CHECK(rep != nullptr && ::dbus_message_get_type(rep.get()) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+      DBusMessageIter it{};
+      TEST_CHECK(::dbus_message_iter_init(rep.get(), &it) != 0);
+      const auto val = dbus::readVariantPropertyValue(&it);
+      TEST_CHECK(val.has_value());
+      return *val;
+    };
+
+    {
+      const UniqueDbusMessage req(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kPropertiesInterface, "GetAll")
+      );
+      const char* iface = dbus::kAudioInterface;
+      TEST_CHECK(::dbus_message_append_args(req.get(), DBUS_TYPE_STRING, &iface, DBUS_TYPE_INVALID) != 0);
+      const UniqueDbusMessage rep(callSync(cliConn, req.get()));
+      TEST_CHECK(rep != nullptr && ::dbus_message_get_type(rep.get()) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+    }
+
+    TEST_CHECK(getProp("ActiveProfile").strVal == "a2dp_sink");
+    TEST_CHECK(getProp("AvailableProfiles").strArrayVal == (std::vector<std::string>{"a2dp_sink", "hfp_hf", "off"}));
+    TEST_CHECK(getProp("AvailableCodecs").strArrayVal == (std::vector<std::string>{"aac", "sbc"}));
+    TEST_CHECK(getProp("ActiveCodec").strVal == "aac");
+    TEST_CHECK(getProp("AudioQuality").strVal == "high");
+    TEST_CHECK(getProp("DspDevice").strVal == "/dev/dsp.bta2dp");
+    TEST_CHECK(getProp("SampleRate").u32Val == 48000U);
+    TEST_CHECK(getProp("Channels").u8Val == 2U);
+
+    // 4. Polkit rejection check on SetProfile / SetCodec
+    auth.setAllow(false);
+    {
+      const UniqueDbusMessage req(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kAudioInterface, "SetProfile")
+      );
+      const char* prof = "hfp_hf";
+      TEST_CHECK(::dbus_message_append_args(req.get(), DBUS_TYPE_STRING, &prof, DBUS_TYPE_INVALID) != 0);
+      TEST_CHECK(callMaybeError(cliConn, req.get()) == nullptr);
+    }
+    auth.setAllow(true);
+
+    // 5. SetProfile("hfp_hf") + SetCodec("cvsd", "low") + SetProfile("a2dp_sink") + SetCodec("sbc", "medium")
+    {
+      const UniqueDbusMessage req(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kAudioInterface, "SetProfile")
+      );
+      const char* prof = "hfp_hf";
+      TEST_CHECK(::dbus_message_append_args(req.get(), DBUS_TYPE_STRING, &prof, DBUS_TYPE_INVALID) != 0);
+      TEST_CHECK(::dbus_message_get_type(callSync(cliConn, req.get()).get()) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+    }
+    TEST_CHECK(getProp("ActiveProfile").strVal == "hfp_hf");
+    TEST_CHECK(getProp("ActiveCodec").strVal == "msbc");
+    TEST_CHECK(getProp("DspDevice").strVal == "/dev/dsp.bthfp");
+    TEST_CHECK(getProp("SampleRate").u32Val == 16000U);
+    TEST_CHECK(getProp("Channels").u8Val == 1U);
+
+    {
+      const UniqueDbusMessage req(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kAudioInterface, "SetCodec")
+      );
+      const char* codec = "cvsd";
+      const char* qual = "low";
+      TEST_CHECK(
+          ::dbus_message_append_args(req.get(), DBUS_TYPE_STRING, &codec, DBUS_TYPE_STRING, &qual, DBUS_TYPE_INVALID)
+          != 0
+      );
+      TEST_CHECK(::dbus_message_get_type(callSync(cliConn, req.get()).get()) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+    }
+    TEST_CHECK(getProp("ActiveCodec").strVal == "cvsd");
+    TEST_CHECK(getProp("AudioQuality").strVal == "low");
+    TEST_CHECK(getProp("SampleRate").u32Val == 8000U);
+
+    {
+      const UniqueDbusMessage req(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kAudioInterface, "SetProfile")
+      );
+      const char* prof = "a2dp_sink";
+      TEST_CHECK(::dbus_message_append_args(req.get(), DBUS_TYPE_STRING, &prof, DBUS_TYPE_INVALID) != 0);
+      TEST_CHECK(::dbus_message_get_type(callSync(cliConn, req.get()).get()) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+    }
+    {
+      const UniqueDbusMessage req(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kAudioInterface, "SetCodec")
+      );
+      const char* codec = "sbc";
+      const char* qual = "medium";
+      TEST_CHECK(
+          ::dbus_message_append_args(req.get(), DBUS_TYPE_STRING, &codec, DBUS_TYPE_STRING, &qual, DBUS_TYPE_INVALID)
+          != 0
+      );
+      TEST_CHECK(::dbus_message_get_type(callSync(cliConn, req.get()).get()) == DBUS_MESSAGE_TYPE_METHOD_RETURN);
+    }
+    TEST_CHECK(getProp("ActiveProfile").strVal == "a2dp_sink");
+    TEST_CHECK(getProp("ActiveCodec").strVal == "sbc");
+    TEST_CHECK(getProp("AudioQuality").strVal == "medium");
+    TEST_CHECK(getProp("DspDevice").strVal == "/dev/dsp.bta2dp");
+    TEST_CHECK(getProp("SampleRate").u32Val == 48000U);
+    TEST_CHECK(getProp("Channels").u8Val == 2U);
+
+    // Error paths: missing device, read-only Properties.Set, invalid args & unknown method on Audio1
+    {
+      const UniqueDbusMessage missingSetProf(
+          ::dbus_message_new_method_call("org.bluez", "/missing", dbus::kAudioInterface, "SetProfile")
+      );
+      TEST_CHECK(callMaybeError(cliConn, missingSetProf.get()) == nullptr);
+
+      const UniqueDbusMessage badProfArgs(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kAudioInterface, "SetProfile")
+      );
+      TEST_CHECK(callMaybeError(cliConn, badProfArgs.get()) == nullptr);
+
+      const UniqueDbusMessage audioSet(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kPropertiesInterface, "Set")
+      );
+      const char* aIface = dbus::kAudioInterface;
+      const char* aProp = "ActiveProfile";
+      DBusMessageIter aIt{};
+      ::dbus_message_iter_init_append(audioSet.get(), &aIt);
+      ::dbus_message_iter_append_basic(&aIt, DBUS_TYPE_STRING, &aIface);
+      ::dbus_message_iter_append_basic(&aIt, DBUS_TYPE_STRING, &aProp);
+      TEST_CHECK(dbus::appendVariantString(&aIt, "off"));
+      TEST_CHECK(callMaybeError(cliConn, audioSet.get()) == nullptr);
+
+      const UniqueDbusMessage badArgs(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kAudioInterface, "SetCodec")
+      );
+      const char* codec = "sbc";
+      TEST_CHECK(::dbus_message_append_args(badArgs.get(), DBUS_TYPE_STRING, &codec, DBUS_TYPE_INVALID) != 0);
+      TEST_CHECK(callMaybeError(cliConn, badArgs.get()) == nullptr);
+
+      const UniqueDbusMessage badMethod(
+          ::dbus_message_new_method_call("org.bluez", devPath.c_str(), dbus::kAudioInterface, "Bogus")
+      );
+      TEST_CHECK(callMaybeError(cliConn, badMethod.get()) == nullptr);
+    }
+
+    mgr.handleHciEvent("hci0", hci::EvtDisconnectionComplete{.status = 0U, .handle = 0x0300U, .reason = 0x16U});
+    TEST_CHECK(mgr.removeDevice("/org/bluez/hci0", devPath).has_value());
+    backend.m_sdpUuids.clear();
+  }
+
 } // namespace
 
 int main() {
@@ -1365,6 +1594,7 @@ int main() {
   testAdapterAndDeviceApis(cliConn.get(), mgr, auth, agentSt);
   testAgentClientAndAuth(agentClient, cliConn.get(), srvConn.get(), daemon.address, agentSt);
   testDirectCodecAndServiceEdgeCases(cliConn.get(), daemon.address, mgr, agents, auth);
+  testAudio1DbusContract(cliConn.get(), mgr, backend, auth);
 
   stopLoop.store(true, std::memory_order_relaxed);
   srvThread.join();

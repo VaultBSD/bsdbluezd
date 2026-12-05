@@ -76,11 +76,39 @@ namespace bsdbluezd {
     Random,
   };
 
+  enum class AudioProfile : std::uint8_t {
+    Off = 0,
+    A2dpSink,
+    HfpHf,
+  };
+
+  enum class AudioCodec : std::uint8_t {
+    None = 0,
+    Aac,
+    Sbc,
+    Msbc,
+    Cvsd,
+  };
+
+  enum class AudioQuality : std::uint8_t {
+    High = 0,
+    Medium,
+    Low,
+  };
+
   [[nodiscard]] const char* authModeToString(AuthMode mode) noexcept;
   [[nodiscard]] std::optional<AuthMode> parseAuthMode(std::string_view text) noexcept;
   [[nodiscard]] const char* powerStateToString(PowerState state) noexcept;
   [[nodiscard]] std::optional<AgentCapability> parseAgentCapability(std::string_view cap) noexcept;
   [[nodiscard]] const char* addressTypeToString(AddressType type) noexcept;
+  [[nodiscard]] const char* audioProfileToString(AudioProfile profile) noexcept;
+  [[nodiscard]] std::optional<AudioProfile> parseAudioProfile(std::string_view text) noexcept;
+  [[nodiscard]] const char* audioCodecToString(AudioCodec codec) noexcept;
+  [[nodiscard]] std::optional<AudioCodec> parseAudioCodec(std::string_view text) noexcept;
+  [[nodiscard]] const char* audioQualityToString(AudioQuality quality) noexcept;
+  [[nodiscard]] std::optional<AudioQuality> parseAudioQuality(std::string_view text) noexcept;
+  [[nodiscard]] bool isA2dpAudioUuid(std::string_view uuid) noexcept;
+  [[nodiscard]] bool isHfpAudioUuid(std::string_view uuid) noexcept;
 
   struct BdAddr {
     // Canonical byte order in wire/human representation: bytes[0] is MSB (OUI[0]), bytes[5] is LSB.
@@ -137,6 +165,24 @@ namespace bsdbluezd {
     bool operator==(const BatteryState&) const = default;
   };
 
+  struct AudioState {
+    std::vector<std::string> availableProfiles;
+    AudioProfile activeProfile = AudioProfile::Off;
+    bool hasProfileOverride = false;
+    AudioCodec preferredA2dpCodec = AudioCodec::Aac;
+    AudioCodec preferredHfpCodec = AudioCodec::Msbc;
+    AudioQuality quality = AudioQuality::High;
+    std::string dspDevice;
+    std::uint32_t sampleRate = 0;
+    std::uint8_t channels = 0;
+
+    [[nodiscard]] bool present() const noexcept { return !availableProfiles.empty(); }
+    [[nodiscard]] std::vector<std::string> availableCodecs() const;
+    [[nodiscard]] AudioCodec activeCodec() const noexcept;
+
+    bool operator==(const AudioState&) const = default;
+  };
+
   struct DeviceState {
     std::string adapterPath;
     std::string path;
@@ -160,6 +206,7 @@ namespace bsdbluezd {
     std::vector<std::string> uuids;
     std::string modalias;
     BatteryState battery;
+    AudioState audio;
     std::uint16_t aclHandle = 0;
     std::array<std::uint8_t, 16> linkKey{};
     bool hasLinkKey = false;
@@ -269,6 +316,9 @@ namespace bsdbluezd {
     BatteryAdded,
     BatteryRemoved,
     BatteryPropertiesChanged,
+    AudioAdded,
+    AudioRemoved,
+    AudioPropertiesChanged,
   };
 
   struct ManagerEvent {

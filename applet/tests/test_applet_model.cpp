@@ -398,6 +398,94 @@ namespace {
     model.setDaemonAvailable(false);
     CHECK(!model.daemonAvailable());
     CHECK(model.allDevices().empty());
+
+    // Audio Profile & Audio Codec radio submenus in menuTree()
+    model.setDaemonAvailable(true);
+    model.upsertAdapter(
+        AdapterSnapshot{
+            .path = "/org/bluez/hci0",
+            .address = "B0:60:88:AE:1B:C1",
+            .name = "flowx13",
+            .alias = "flowx13",
+            .powered = true,
+        }
+    );
+    DeviceSnapshot audioDev{
+        .path = "/org/bluez/hci0/dev_6C_12_70_1E_F8_90",
+        .adapterPath = "/org/bluez/hci0",
+        .address = "6C:12:70:1E:F8:90",
+        .name = "AirPods Pro 2",
+        .alias = "AirPods Pro 2",
+        .paired = true,
+        .bonded = true,
+        .connected = true,
+        .uuids = {"0000110b-0000-1000-8000-00805f9b34fb", "0000111e-0000-1000-8000-00805f9b34fb"},
+        .availableAudioProfiles = {"a2dp_sink", "hfp_hf", "off"},
+        .activeAudioProfile = "a2dp_sink",
+        .availableAudioCodecs = {"aac", "sbc"},
+        .activeAudioCodec = "aac",
+        .audioQuality = "high",
+        .audioDspDevice = "/dev/dsp.bta2dp",
+        .audioSampleRate = 48000U,
+        .audioChannels = 2U,
+    };
+    model.upsertDevice(audioDev);
+
+    const MenuNode* devRow = nullptr;
+    for (const auto& ch : model.menuTree().children) {
+      if (ch.label == "AirPods Pro 2") {
+        devRow = &ch;
+        break;
+      }
+    }
+    CHECK(devRow != nullptr);
+    CHECK(devRow->children.size() == 5U);
+    const MenuNode& profMenu = devRow->children[0];
+    const MenuNode& codecMenu = devRow->children[1];
+    CHECK(profMenu.label == "Audio Profile");
+    CHECK(profMenu.children.size() == 3U);
+    CHECK(profMenu.children[0].label == "Headphones (A2DP)");
+    CHECK(profMenu.children[0].toggleType == "radio");
+    CHECK(profMenu.children[0].toggleState == 1);
+    CHECK(profMenu.children[1].label == "Handsfree (HFP)");
+    CHECK(profMenu.children[1].toggleState == 0);
+    CHECK(profMenu.children[2].label == "Off");
+    CHECK(codecMenu.label == "Audio Codec");
+    CHECK(codecMenu.enabled);
+    CHECK(codecMenu.children.size() == 6U);
+    CHECK(codecMenu.children[0].label == "AAC (High)");
+    CHECK(codecMenu.children[0].toggleType == "radio");
+    CHECK(codecMenu.children[0].toggleState == 1);
+
+    const auto actProf = model.resolveMenuAction(profMenu.children[1].id);
+    CHECK(actProf.has_value());
+    CHECK(actProf->kind == MenuActionKind::SetAudioProfile);
+    CHECK(actProf->targetPath == audioDev.path);
+    CHECK(actProf->actionArg == "hfp_hf");
+
+    const auto actCodec = model.resolveMenuAction(codecMenu.children[3].id);
+    CHECK(actCodec.has_value());
+    CHECK(actCodec->kind == MenuActionKind::SetAudioCodec);
+    CHECK(actCodec->actionArg == "sbc:high");
+
+    // Switch to off -> Audio Codec submenu disabled
+    audioDev.activeAudioProfile = "off";
+    audioDev.availableAudioCodecs.clear();
+    audioDev.activeAudioCodec.clear();
+    audioDev.audioDspDevice.clear();
+    audioDev.audioSampleRate = 0U;
+    audioDev.audioChannels = 0U;
+    model.upsertDevice(audioDev);
+    const MenuNode* devRowOff = nullptr;
+    for (const auto& ch : model.menuTree().children) {
+      if (ch.label == "AirPods Pro 2") {
+        devRowOff = &ch;
+        break;
+      }
+    }
+    CHECK(devRowOff != nullptr);
+    CHECK(devRowOff->children[0].children[2].toggleState == 1);
+    CHECK(!devRowOff->children[1].enabled);
   }
 
 } // namespace

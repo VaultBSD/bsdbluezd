@@ -210,6 +210,7 @@ if not get_option('msan')
       'src/dbusmenu.cpp',
       'src/sni.cpp',
       'src/main_window.cpp',
+      'src/audio_router.cpp',
       'src/controller.cpp',
       qt_applet_obj,
     ],

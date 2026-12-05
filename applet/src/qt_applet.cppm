@@ -4,8 +4,9 @@ module;
 #include "dbus_metatypes.hpp"
 
 #include <QByteArray>
-#include <QCheckBox>
+#include <QCheckBox> // Keep before <QColor>/<QPalette> for Clang 23 clangd module ODR checks.
 #include <QCloseEvent>
+#include <QColor>
 #include <QComboBox>
 #include <QDBusArgument>
 #include <QDBusConnection>
@@ -18,6 +19,7 @@ module;
 #include <QDBusServiceWatcher>
 #include <QDBusVariant>
 #include <QDialog>
+#include <QEvent>
 #include <QFrame>
 #include <QIcon>
 #include <QImage>
@@ -27,11 +29,13 @@ module;
 #include <QMainWindow>
 #include <QMap>
 #include <QObject>
+#include <QPalette>
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QVariant>
 #include <QVariantMap>
@@ -43,6 +47,7 @@ module;
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 export module bsdbluez.applet.qt;
@@ -93,6 +98,109 @@ namespace bsdbluez::applet {
   /// @param state Visual Bluetooth state.
   /// @return QIcon backed by theme fallback or generated pixmaps.
   export [[nodiscard]] QIcon buildWindowIcon(TrayVisualState state);
+
+  /// @brief System color-scheme preference matching org.freedesktop.appearance color-scheme values.
+  export enum class SystemColorScheme : std::uint8_t {
+    /// @brief No explicit dark or light preference reported by the platform or portal.
+    Unknown = 0U,
+    /// @brief Platform or XDG portal requests a dark appearance.
+    PreferDark = 1U,
+    /// @brief Platform or XDG portal requests a light appearance.
+    PreferLight = 2U,
+  };
+
+  /// @brief Return whether the given QPalette uses a dark window background.
+  /// @param palette Palette to inspect.
+  /// @return True when QPalette::Window lightness is below 0.5.
+  export [[nodiscard]] bool isDarkPalette(const QPalette& palette);
+
+  /// @brief Compute a readable muted secondary text color for the given QPalette.
+  /// @param palette Active widget or application palette.
+  /// @return Placeholder/muted foreground color guaranteed to contrast with QPalette::Window.
+  export [[nodiscard]] QColor mutedTextColor(const QPalette& palette);
+
+  /// @brief Build a complete dark QPalette suitable for Fusion when no platform theme plugin is loaded.
+  /// @return Dark QPalette with Active, Inactive, Disabled, and bevel color roles populated.
+  export [[nodiscard]] QPalette buildDarkFallbackPalette();
+
+  /// @brief Parse an XDG Desktop Portal org.freedesktop.appearance.color-scheme reply variant.
+  /// @param value Raw QVariant returned by org.freedesktop.portal.Settings.Read or SettingChanged.
+  /// @return Decoded SystemColorScheme value (Unknown if unrecognized or invalid).
+  export [[nodiscard]] SystemColorScheme parsePortalColorSchemeReply(const QVariant& value);
+
+  /// @brief Resolve effective color-scheme preference from Qt style hints and XDG portal fallback.
+  /// @param styleHintsScheme Preference reported by QStyleHints::colorScheme().
+  /// @param portalScheme Preference reported by org.freedesktop.portal.Settings.
+  /// @return Effective SystemColorScheme preferring styleHintsScheme when known, else portalScheme.
+  export [[nodiscard]] SystemColorScheme
+  resolveEffectiveColorScheme(SystemColorScheme styleHintsScheme, SystemColorScheme portalScheme);
+
+  /// @brief Choose a fallback QT_QPA_PLATFORMTHEME plugin name when none is configured in the environment.
+  /// @param hasEnvOverride True when QT_QPA_PLATFORMTHEME is already defined in the environment.
+  /// @param kdeGlobalsExists True when a kdeglobals configuration file exists in XDG config.
+  /// @param hasKdePlugin True when KDEPlasmaPlatformTheme6.so is present in Qt platformthemes plugins.
+  /// @param hasPortalPlugin True when libqxdgdesktopportal.so is present in Qt platformthemes plugins.
+  /// @return Platform theme name ("kde", "xdgdesktopportal"), or empty string if no override should be applied.
+  export [[nodiscard]] QString
+  selectDefaultPlatformTheme(bool hasEnvOverride, bool kdeGlobalsExists, bool hasKdePlugin, bool hasPortalPlugin);
+
+  /// @brief Configure QT_QPA_PLATFORMTHEME before QApplication creation when unset and a platform plugin is available.
+  export void configureDefaultPlatformTheme();
+
+  /// @brief Synchronizes QApplication palette with system KDE/QStyleHints and XDG Desktop Portal color-scheme.
+  export class ThemeSync final : public QObject {
+    Q_OBJECT
+
+  public:
+    /// @brief Construct ThemeSync bound to the session D-Bus connection.
+    /// @param sessionBus Session D-Bus connection used to query org.freedesktop.portal.Settings.
+    /// @param parent Optional QObject parent.
+    explicit ThemeSync(QDBusConnection sessionBus, QObject* parent = nullptr);
+
+    /// @brief Destructor.
+    ~ThemeSync() override;
+
+    ThemeSync(const ThemeSync&) = delete;
+    ThemeSync& operator=(const ThemeSync&) = delete;
+    ThemeSync(ThemeSync&&) = delete;
+    ThemeSync& operator=(ThemeSync&&) = delete;
+
+    /// @brief Query initial system/portal color-scheme, apply fallback dark palette if needed, and watch live changes.
+    void applyInitialTheme();
+
+    /// @brief Reconcile QApplication palette against explicit style-hints and portal color-scheme preferences.
+    /// @param styleHintsScheme Current preference from QStyleHints::colorScheme().
+    /// @param portalScheme Current preference from org.freedesktop.portal.Settings.
+    void syncWithSchemes(SystemColorScheme styleHintsScheme, SystemColorScheme portalScheme);
+
+    /// @brief Return whether ThemeSync currently holds an injected fallback dark palette.
+    /// @return True if ThemeSync applied buildDarkFallbackPalette() over a light default palette.
+    [[nodiscard]] bool isUsingFallbackDarkPalette() const noexcept { return m_appliedFallbackDark; }
+
+    /// @brief Return the last known color-scheme preference reported by XDG Desktop Portal.
+    /// @return Most recent SystemColorScheme observed from portal Read or SettingChanged.
+    [[nodiscard]] SystemColorScheme lastPortalScheme() const noexcept { return m_portalScheme; }
+
+  Q_SIGNALS:
+    /// @brief Emitted when effective dark/light theme state is evaluated or updated.
+    /// @param isDark True when the active application palette is dark.
+    void themeChanged(bool isDark);
+
+  private Q_SLOTS:
+    void onPortalSettingChanged(const QString& ns, const QString& key, const QDBusVariant& value);
+
+  private:
+    [[nodiscard]] SystemColorScheme queryPortalColorScheme() const;
+    [[nodiscard]] static SystemColorScheme currentStyleHintsScheme();
+    void logThemeState(SystemColorScheme styleHintsScheme, SystemColorScheme resolved) const;
+
+    QDBusConnection m_bus;
+    QPalette m_savedLightPalette;
+    SystemColorScheme m_portalScheme = SystemColorScheme::Unknown;
+    bool m_hasSavedLightPalette = false;
+    bool m_appliedFallbackDark = false;
+    bool m_subscribed = false;
+  };
 
   /// @brief Abstract Qt QObject interface decoupling UI/Controller from live org.bluez D-Bus calls.
   export class IBluetoothClient : public QObject {
@@ -147,6 +255,17 @@ namespace bsdbluez::applet {
     /// @brief Cancel an active pairing flow on the specified device.
     /// @param devicePath Target device D-Bus object path.
     virtual void cancelPairing(const QString& devicePath) = 0;
+
+    /// @brief Call org.vaultbsd.bsdbluezd.Audio1.SetProfile asynchronously.
+    /// @param devicePath Target device D-Bus object path.
+    /// @param profile Desired profile ("a2dp_sink", "hfp_hf", or "off").
+    virtual void setAudioProfile(const QString& devicePath, const QString& profile) = 0;
+
+    /// @brief Call org.vaultbsd.bsdbluezd.Audio1.SetCodec asynchronously.
+    /// @param devicePath Target device D-Bus object path.
+    /// @param codec Desired codec ("aac", "sbc", "msbc", or "cvsd").
+    /// @param quality Desired quality preset ("high", "medium", or "low").
+    virtual void setAudioCodec(const QString& devicePath, const QString& codec, const QString& quality) = 0;
 
   Q_SIGNALS:
     /// @brief Emitted when org.bluez appears or vanishes on D-Bus.
@@ -224,26 +343,38 @@ namespace bsdbluez::applet {
     /// @copydoc IBluetoothClient::cancelPairing
     void cancelPairing(const QString& devicePath) override;
 
+    /// @copydoc IBluetoothClient::setAudioProfile
+    void setAudioProfile(const QString& devicePath, const QString& profile) override;
+
+    /// @copydoc IBluetoothClient::setAudioCodec
+    void setAudioCodec(const QString& devicePath, const QString& codec, const QString& quality) override;
+
     /// @brief Parse an org.bluez.Adapter1 property map into AdapterSnapshot.
     /// @param path Object path of the adapter.
     /// @param props Interface property dictionary.
     /// @return Populated AdapterSnapshot.
     [[nodiscard]] static AdapterSnapshot parseAdapterProps(const QString& path, const QVariantMap& props);
 
-    /// @brief Parse an org.bluez.Device1 (+ optional Battery1) property map into DeviceSnapshot.
+    /// @brief Parse an org.bluez.Device1 (+ optional Battery1 and Audio1) property map into DeviceSnapshot.
     /// @param path Object path of the device.
     /// @param devProps Device1 property dictionary.
     /// @param batProps Optional Battery1 property dictionary.
+    /// @param audioProps Optional org.vaultbsd.bsdbluezd.Audio1 property dictionary.
     /// @return Populated DeviceSnapshot.
-    [[nodiscard]] static DeviceSnapshot
-    parseDeviceProps(const QString& path, const QVariantMap& devProps, const QVariantMap& batProps);
+    [[nodiscard]] static DeviceSnapshot parseDeviceProps(
+        const QString& path, const QVariantMap& devProps, const QVariantMap& batProps,
+        const QVariantMap& audioProps = {}
+    );
 
   private Q_SLOTS:
     void onBluezRegistered();
     void onBluezUnregistered();
     void onInterfacesAdded(const QDBusObjectPath& path, const bsdbluez::applet::BluezInterfaceMap& ifaces);
     void onInterfacesRemoved(const QDBusObjectPath& path, const QStringList& ifaces);
-    void onPropertiesChanged(const QString& interfaceName, const QVariantMap& changed, const QStringList& invalidated);
+    void onPropertiesChanged(
+        const QString& interfaceName, const QVariantMap& changed, const QStringList& invalidated,
+        const QDBusMessage& msg
+    );
 
   private:
     void subscribeSignals();
@@ -440,7 +571,7 @@ namespace bsdbluez::applet {
     Q_SCRIPTABLE void LayoutUpdated(quint32 revision, qint32 parent);
 
     /// @brief Emitted locally (not exported on D-Bus) when a menu item click activates an action.
-    void actionTriggered(bsdbluez::applet::MenuActionKind kind, QString targetPath);
+    void actionTriggered(bsdbluez::applet::MenuActionKind kind, QString targetPath, QString actionArg);
 
     /// @brief Emitted locally (not exported on D-Bus) when AboutToShow is called for root (id == 0).
     void aboutToOpenRootMenu();
@@ -651,6 +782,27 @@ namespace bsdbluez::applet {
     /// @brief Trigger Forget button click programmatically.
     void clickForgetAction();
 
+    /// @brief Programmatically select an audio profile in the row combo box (if present).
+    void selectAudioProfile(const QString& profile);
+
+    /// @brief Programmatically select an audio codec+quality in the row combo box (if present).
+    void selectAudioCodec(const QString& codec, const QString& quality);
+
+    /// @brief Return currently selected audio profile userData, or empty when absent.
+    [[nodiscard]] QString selectedAudioProfile() const;
+
+    /// @brief Return currently selected audio codec+quality userData (`codec:quality`), or empty when absent.
+    [[nodiscard]] QString selectedAudioCodec() const;
+
+    /// @brief Return number of profile choices in the row combo box (0 when hidden/not audio).
+    [[nodiscard]] int audioProfileCount() const;
+
+    /// @brief Return number of codec choices in the row combo box (0 when hidden/not active).
+    [[nodiscard]] int audioCodecCount() const;
+
+    /// @brief Refresh secondary label palette and device icon from the active widget palette.
+    void refreshTheme();
+
   Q_SIGNALS:
     /// @brief Emitted when Connect is clicked on a disconnected/new device.
     void connectRequested(const QString& devicePath);
@@ -661,9 +813,27 @@ namespace bsdbluez::applet {
     /// @brief Emitted when Forget is clicked to remove/unpair the device.
     void forgetRequested(const QString& adapterPath, const QString& devicePath);
 
+    /// @brief Emitted when user selects a different audio profile in the device row.
+    void audioProfileRequested(const QString& devicePath, const QString& profile);
+
+    /// @brief Emitted when user selects a different audio codec/quality in the device row.
+    void audioCodecRequested(const QString& devicePath, const QString& codec, const QString& quality);
+
+  protected:
+    /// @brief Re-apply muted text palette and icon tinting on palette/theme changes.
+    /// @param event Incoming Qt change event.
+    void changeEvent(QEvent* event) override;
+
   private:
     QString m_adapterPath;
     QString m_devicePath;
+    QString m_iconThemeName;
+    bool m_connected = false;
+    bool m_updatingAudioControls = false;
+    QLabel* m_iconLabel = nullptr;
+    QLabel* m_metaLabel = nullptr;
+    QComboBox* m_profileCombo = nullptr;
+    QComboBox* m_codecCombo = nullptr;
     QPushButton* m_primaryBtn = nullptr;
     QPushButton* m_forgetBtn = nullptr;
   };
@@ -769,6 +939,12 @@ namespace bsdbluez::applet {
     /// @brief Emitted when user clicks Forget on a device row.
     void forgetDeviceRequested(const QString& adapterPath, const QString& devicePath);
 
+    /// @brief Emitted when user selects an audio profile on a connected device row.
+    void audioProfileRequested(const QString& devicePath, const QString& profile);
+
+    /// @brief Emitted when user selects an audio codec/quality on a connected device row.
+    void audioCodecRequested(const QString& devicePath, const QString& codec, const QString& quality);
+
     /// @brief Emitted when user accepts or rejects an interactive PairingDialog.
     void pairingDecisionReady(bool accepted, const QString& secret);
 
@@ -779,13 +955,20 @@ namespace bsdbluez::applet {
     /// @brief Hide to tray instead of terminating unless quit-on-close is set.
     void closeEvent(QCloseEvent* event) override;
 
+    /// @brief Refresh banner and child device row styling when system palette or theme changes.
+    /// @param event Incoming Qt change event.
+    void changeEvent(QEvent* event) override;
+
   private:
     void rebuildDeviceLists(bool hasActiveAdapter, const std::string& activeAdapterPath);
+    void refreshBannerStyle();
+    void refreshThemeStyles();
     static void clearLayout(QVBoxLayout* layout);
 
     bool m_quitOnClose = false;
     bool m_updatingControls = false;
     bool m_isDiscovering = false;
+    bool m_bannerIsError = false;
     QString m_activeAdapterPath;
 
     QComboBox* m_adapterCombo = nullptr;
@@ -795,6 +978,7 @@ namespace bsdbluez::applet {
     QProgressBar* m_scanProgress = nullptr;
     QLineEdit* m_searchInput = nullptr;
     QLabel* m_bannerLabel = nullptr;
+    QWidget* m_scrollBody = nullptr;
 
     QLabel* m_connectedEmptyLabel = nullptr;
     QVBoxLayout* m_connectedLayout = nullptr;
@@ -805,6 +989,100 @@ namespace bsdbluez::applet {
     std::vector<DeviceSnapshot> m_lastDevices;
     bool m_hasActiveAdapter = false;
     bool m_adapterPowered = false;
+  };
+
+  /// @brief Target OSS/PulseAudio configuration derived from `org.vaultbsd.bsdbluezd.Audio1`.
+  export struct AudioRouteTarget {
+    std::string deviceName;                   ///< Human-readable device label.
+    std::string profile = "hfp_hf";           ///< Active profile ("a2dp_sink", "hfp_hf", or "off").
+    std::string dspDevice = "/dev/dsp.bthfp"; ///< Target OSS DSP device node.
+    std::uint32_t sampleRate = 16000U;        ///< Target sample rate in Hz.
+    std::uint8_t channels = 1U;               ///< Target channel count (2 or 1).
+
+    /// @brief Defaulted equality comparison.
+    [[nodiscard]] bool operator==(const AudioRouteTarget&) const = default;
+  };
+
+  /// @brief Automatic PulseAudio default sink/source switcher for FreeBSD Bluetooth OSS audio nodes.
+  export class PulseAudioRouter final : public QObject {
+    Q_OBJECT
+
+  public:
+    /// @brief Predicate checking whether the Bluetooth OSS audio character device is ready.
+    using DeviceReadyFn = std::function<bool()>;
+
+    /// @brief Predicate checking whether a specific OSS device path is ready.
+    using DevicePathReadyFn = std::function<bool(const QString& dspPath)>;
+
+    /// @brief Callback executing a PulseAudio control command (`pactl`) and capturing stdout/stderr.
+    using PactlRunnerFn = std::function<bool(const QStringList& args, QString* stdOut, QString* stdErr)>;
+
+    /// @brief Construct router watching for /dev/dsp.bta2dp or /dev/dsp.bthfp and managing PulseAudio OSS routing.
+    /// @param parent Optional QObject parent.
+    explicit PulseAudioRouter(QObject* parent = nullptr);
+
+    /// @brief Construct router with injectable legacy device readiness predicate and PulseAudio command runner.
+    /// @param deviceReadyFn Predicate returning true when the DSP node is accessible.
+    /// @param pactlRunnerFn Runner executing `pactl` commands.
+    /// @param pollIntervalMs Timer interval in milliseconds while waiting for device readiness.
+    /// @param parent Optional QObject parent.
+    PulseAudioRouter(
+        DeviceReadyFn deviceReadyFn, PactlRunnerFn pactlRunnerFn, int pollIntervalMs = 500, QObject* parent = nullptr
+    );
+
+    /// @brief Construct router with path-aware device readiness predicate and PulseAudio command runner.
+    /// @param devicePathReadyFn Predicate taking DSP device path and returning true when ready.
+    /// @param pactlRunnerFn Runner executing `pactl` commands.
+    /// @param pollIntervalMs Timer interval in milliseconds while waiting for device readiness.
+    /// @param parent Optional QObject parent.
+    PulseAudioRouter(
+        DevicePathReadyFn devicePathReadyFn, PactlRunnerFn pactlRunnerFn, int pollIntervalMs = 500,
+        QObject* parent = nullptr
+    );
+
+    /// @brief Unload any active Bluetooth headset module and restore the prior default sink/source.
+    ~PulseAudioRouter() override;
+
+    PulseAudioRouter(const PulseAudioRouter&) = delete;
+    PulseAudioRouter& operator=(const PulseAudioRouter&) = delete;
+    PulseAudioRouter(PulseAudioRouter&&) = delete;
+    PulseAudioRouter& operator=(PulseAudioRouter&&) = delete;
+
+    /// @brief Synchronize PulseAudio routing with an Audio1 target configuration.
+    /// @param target Target profile, DSP device, sample rate, and channels.
+    void syncAudioRoute(const AudioRouteTarget& target);
+
+    /// @brief Begin waiting for /dev/dsp.bthfp and switch default audio streams to the connected Bluetooth device.
+    /// @param deviceName Display label of the connected headset.
+    void onConnectedAudioDevice(const QString& deviceName);
+
+    /// @brief Unload the Bluetooth OSS sink/source and restore the previous system defaults.
+    void onAudioDeviceDisconnected();
+
+    /// @brief Query whether a Bluetooth OSS module is currently loaded and routed.
+    [[nodiscard]] bool isRouted() const noexcept { return m_moduleId >= 0; }
+
+  Q_SIGNALS:
+    /// @brief Emitted when audio routing switches to a headset or restores system defaults.
+    void audioRouteChanged(QString message, bool isError);
+
+  private:
+    void tryAttachDevice();
+    void restoreDefaultRoute();
+    void unloadStaleHeadsetModules();
+    void moveAllStreams(const QString& listKind, const QString& moveCmd, const QString& targetName);
+    [[nodiscard]] QString findFallbackNode(const QString& listKind, const QString& excludePrefix);
+
+    QTimer m_waitTimer;
+    DevicePathReadyFn m_devicePathReadyFn;
+    PactlRunnerFn m_pactlRunnerFn;
+    AudioRouteTarget m_target;
+    QString m_activeDeviceName;
+    QString m_prevSink;
+    QString m_prevSource;
+    int m_moduleId = -1;
+    int m_attempts = 0;
+    bool m_activeRequested = false;
   };
 
   /// @brief Top-level application coordinator wiring IBluetoothClient, AppletStateModel, SNI, DBusMenu, Agent, and
@@ -820,10 +1098,11 @@ namespace bsdbluez::applet {
     /// @param sni StatusNotifierItem D-Bus service (nullable).
     /// @param menu com.canonical.dbusmenu service (nullable).
     /// @param window MainWindow instance (nullable).
+    /// @param audioRouter Optional PulseAudio automatic audio router (nullable).
     /// @param parent Optional QObject parent.
     AppletController(
         AppletStateModel* model, IBluetoothClient* client, BluezAgent* agent, SniService* sni, DbusMenuService* menu,
-        MainWindow* window, QObject* parent = nullptr
+        MainWindow* window, PulseAudioRouter* audioRouter = nullptr, QObject* parent = nullptr
     );
 
     /// @brief Destructor.
@@ -844,7 +1123,8 @@ namespace bsdbluez::applet {
     /// @brief Execute a menu action dispatched from DBusMenu Event/EventGroup.
     /// @param kind Resolved MenuActionKind.
     /// @param targetPath Target adapter or device path.
-    void handleMenuAction(MenuActionKind kind, const QString& targetPath);
+    /// @param actionArg Optional action argument (e.g. audio profile or codec:quality).
+    void handleMenuAction(MenuActionKind kind, const QString& targetPath, const QString& actionArg = {});
 
     /// @brief Read-only access to the underlying state model.
     [[nodiscard]] const AppletStateModel& model() const noexcept { return *m_model; }
@@ -863,6 +1143,7 @@ namespace bsdbluez::applet {
     SniService* m_sni = nullptr;
     DbusMenuService* m_menu = nullptr;
     MainWindow* m_window = nullptr;
+    PulseAudioRouter* m_audioRouter = nullptr;
   };
 
 } // namespace bsdbluez::applet
