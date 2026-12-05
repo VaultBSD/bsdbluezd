@@ -245,7 +245,8 @@ namespace bsdbluezd::test {
     Result<void>
     setAudioSession(std::string_view /*adapterId*/, const BdAddr& addr, const AudioSessionRequest& request) override {
       const std::scoped_lock lock(m_mutex);
-      if (m_failNextOp) {
+      if (m_failAudioSession || m_failNextOp) {
+        m_failAudioSession = false;
         m_failNextOp = false;
         return makeError(BluezError::Failed, "setAudioSession failed");
       }
@@ -272,6 +273,14 @@ namespace bsdbluezd::test {
       m_callSequence.emplace_back("stopAudio");
     }
 
+    std::optional<AudioRuntimeStatus> queryAudioStatus(std::string_view adapterId) override {
+      const std::scoped_lock lock(m_mutex);
+      if (const auto it = m_audioStatusByAdapter.find(std::string(adapterId)); it != m_audioStatusByAdapter.end()) {
+        return it->second;
+      }
+      return m_audioStatus;
+    }
+
     bool hasL2capHold(std::string_view /*adapterId*/, const BdAddr& addr) const noexcept override {
       const std::scoped_lock lock(m_mutex);
       return m_l2capHolds.contains(addr.toString());
@@ -285,6 +294,7 @@ namespace bsdbluezd::test {
     std::vector<AdapterInfo> m_adapters;
     bool m_failEnumerate = false;
     bool m_failNextOp = false;
+    bool m_failAudioSession = false;
     std::vector<std::string> m_openIds;
     std::vector<std::string> m_closedIds;
     std::vector<bool> m_poweredCalls;
@@ -302,6 +312,8 @@ namespace bsdbluezd::test {
     std::vector<std::pair<BdAddr, AudioSessionRequest>> m_audioStarts;
     std::vector<std::pair<BdAddr, AudioSessionRequest>> m_codecSwitches;
     std::vector<BdAddr> m_audioStops;
+    std::optional<AudioRuntimeStatus> m_audioStatus;
+    std::map<std::string, AudioRuntimeStatus> m_audioStatusByAdapter;
     std::map<std::string, bool> m_l2capHolds;
     std::vector<std::string> m_callSequence;
     HciEventCallback m_callback;

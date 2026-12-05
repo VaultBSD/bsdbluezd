@@ -109,6 +109,9 @@ namespace bsdbluezd {
         DeviceState& dev, std::vector<ManagerEvent>& events, bool emitEvents, const AudioState* explicitPrev = nullptr
     );
     void deactivateOtherAudioDevicesLocked(std::string_view activeDevicePath, std::vector<ManagerEvent>& events);
+    void revertFailedAudioSession(std::string_view adapterId, const BdAddr& addr, std::vector<ManagerEvent>& events);
+    [[nodiscard]] std::vector<std::string> collectActiveAudioAdapterIdsLocked() const;
+    void reconcileAudioRuntimeStatus(const std::vector<std::string>& adapterIds, std::vector<ManagerEvent>& events);
 
     void adoptAdapterLocked(
         const AdapterInfo& info, std::uint64_t nowMs, std::vector<ManagerEvent>& events,

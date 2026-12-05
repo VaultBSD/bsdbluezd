@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -46,6 +47,24 @@ namespace bsdbluezd {
     std::uint32_t sampleRate = 48000U;
 
     bool operator==(const AudioSessionRequest&) const = default;
+  };
+
+  /// @brief Live audio child daemon runtime status reported by the platform backend.
+  struct AudioRuntimeStatus {
+    /// @brief True when the audio daemon child process is currently alive.
+    bool running = false;
+    /// @brief Canonical remote Bluetooth device address associated with the active audio session.
+    std::string addr;
+    /// @brief Active audio profile (`a2dp_sink`, `hfp_hf`, or `off`).
+    AudioProfile profile = AudioProfile::Off;
+    /// @brief Negotiated sample rate in Hz (e.g. `44100` or `48000`).
+    std::uint32_t sampleRate = 0U;
+    /// @brief Negotiated audio channel count.
+    std::uint8_t channels = 0U;
+    /// @brief Negotiated audio codec.
+    AudioCodec codec = AudioCodec::None;
+
+    bool operator==(const AudioRuntimeStatus&) const = default;
   };
 
   class IAdapterBackend {
@@ -96,6 +115,12 @@ namespace bsdbluezd {
     /// @param adapterId Local adapter identifier (e.g. "hci0").
     /// @param addr Remote Bluetooth device address, or zero address to stop any session on the adapter.
     virtual void stopAudioSession(std::string_view /*adapterId*/, const BdAddr& /*addr*/) {}
+    /// @brief Query the live status and negotiated parameters of the active audio daemon on an adapter.
+    /// @param adapterId Local adapter identifier (e.g. "hci0").
+    /// @return Live runtime status, or `std::nullopt` if the backend does not track live audio child state.
+    [[nodiscard]] virtual std::optional<AudioRuntimeStatus> queryAudioStatus(std::string_view /*adapterId*/) {
+      return std::nullopt;
+    }
     /// @brief Return whether an L2CAP ACL hold socket is currently held for the device.
     [[nodiscard]] virtual bool hasL2capHold(std::string_view /*adapterId*/, const BdAddr& /*addr*/) const noexcept {
       return false;

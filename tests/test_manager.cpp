@@ -6,15 +6,24 @@
 #include "tests/mock_backend.hpp"
 #include "tests/test_check.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <expected>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+#include <csignal>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -969,7 +978,7 @@ namespace {
           a2dpArgs
           == (std::vector<std::string>{
               "/usr/local/sbin/bta2dpd", "-f", "-k", "-u", "ubt0hci", "-d", "6C:12:70:1E:F8:90", "-c", "aac", "-q",
-              "high", "-r", "48000", "-n", "dsp.bta2dp", "-v"
+              "high", "-r", "48000", "-n", "dsp.bta2dp", "-s", "/var/run/bsdbluezd-a2dp.state", "-v"
           })
       );
 
@@ -987,7 +996,7 @@ namespace {
           sbcArgs
           == (std::vector<std::string>{
               "/usr/local/sbin/bta2dpd", "-f", "-k", "-u", "ubt0hci", "-d", "6C:12:70:1E:F8:90", "-c", "sbc", "-q",
-              "medium", "-r", "44100", "-n", "dsp.bta2dp"
+              "medium", "-r", "44100", "-n", "dsp.bta2dp", "-s", "/var/run/bsdbluezd-a2dp.state"
           })
       );
 
@@ -1324,13 +1333,505 @@ namespace {
     TEST_CHECK(syncBackend.m_audioStarts.front().first == dev2Addr);
   }
 
+  void testAudioArgsStateParsingAndReconciliation(std::string_view selfExe) {
+    using namespace bsdbluezd;
+    (void)selfExe;
+
+    // 1. buildAudioDaemonArgs: A2DP passes -s <state_file>; HFP does not.
+    const auto a2dpDefaultArgs = FreeBsdNetgraphBackend::buildAudioDaemonArgs(
+        "ubt0hci", "ubt0", "6C:12:70:1E:F8:90",
+        AudioSessionRequest{
+            .profile = AudioProfile::A2dpSink,
+            .codec = AudioCodec::Aac,
+            .quality = AudioQuality::High,
+            .sampleRate = 48000U,
+        },
+        false
+    );
+    auto findFlagVal = [](const std::vector<std::string>& args, std::string_view flag) -> std::optional<std::string> {
+      for (std::size_t i = 0U; i + 1U < args.size(); ++i) {
+        if (args[i] == flag) {
+          return args[i + 1U];
+        }
+      }
+      return std::nullopt;
+    };
+    TEST_CHECK(findFlagVal(a2dpDefaultArgs, "-s") == std::optional<std::string>{"/var/run/bsdbluezd-a2dp.state"});
+
+    const auto a2dpCustomArgs = FreeBsdNetgraphBackend::buildAudioDaemonArgs(
+        "ubt0hci", "ubt0", "6C:12:70:1E:F8:90",
+        AudioSessionRequest{
+            .profile = AudioProfile::A2dpSink,
+            .codec = AudioCodec::Sbc,
+            .quality = AudioQuality::Medium,
+            .sampleRate = 44100U,
+        },
+        true, "/tmp/custom-a2dp.state"
+    );
+    TEST_CHECK(findFlagVal(a2dpCustomArgs, "-s") == std::optional<std::string>{"/tmp/custom-a2dp.state"});
+    TEST_CHECK(findFlagVal(a2dpCustomArgs, "-r") == std::optional<std::string>{"44100"});
+    TEST_CHECK(std::ranges::find(a2dpCustomArgs, "-v") != a2dpCustomArgs.end());
+
+    const auto hfpArgs = FreeBsdNetgraphBackend::buildAudioDaemonArgs(
+        "ubt0hci", "ubt0", "6C:12:70:1E:F8:90",
+        AudioSessionRequest{
+            .profile = AudioProfile::HfpHf,
+            .codec = AudioCodec::Msbc,
+            .quality = AudioQuality::High,
+            .sampleRate = 16000U,
+        },
+        false, "/tmp/custom-a2dp.state"
+    );
+    TEST_CHECK(!findFlagVal(hfpArgs, "-s").has_value());
+
+    // 2. parseA2dpStateContent handles valid, whitespace/comment, and invalid/empty inputs.
+    const auto parsedAac441 =
+        FreeBsdNetgraphBackend::parseA2dpStateContent("# negotiated\ncodec = aac\r\nsample_rate=44100\nchannels=2\n");
+    TEST_CHECK(parsedAac441.has_value());
+    TEST_CHECK(parsedAac441->codec == AudioCodec::Aac);
+    TEST_CHECK(parsedAac441->sampleRate == 44100U);
+    TEST_CHECK(parsedAac441->channels == 2U);
+
+    const auto parsedSbc = FreeBsdNetgraphBackend::parseA2dpStateContent("codec=SBC\nsample_rate=48000\nchannels=2");
+    TEST_CHECK(parsedSbc.has_value());
+    TEST_CHECK(parsedSbc->codec == AudioCodec::Sbc);
+    TEST_CHECK(parsedSbc->sampleRate == 48000U);
+
+    TEST_CHECK(!FreeBsdNetgraphBackend::parseA2dpStateContent("").has_value());
+    TEST_CHECK(
+        !FreeBsdNetgraphBackend::parseA2dpStateContent("codec=invalid\nsample_rate=0\nchannels=99\n").has_value()
+    );
+
+    // 3. Default IAdapterBackend::queryAudioStatus and FreeBsdNetgraphBackend Linux/config helpers.
+    MockBtSyscalls sysCfg;
+    FreeBsdNetgraphBackend ngCfg(sysCfg, "ubt", false, false);
+    ngCfg.setA2dpStateFilePath("/tmp/bsdbluezd-nonexistent.state");
+    ngCfg.setAudioDaemonPathsForTest("/usr/bin/false", "/usr/bin/false");
+#if !defined(__FreeBSD__) || !defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    TEST_CHECK(!ngCfg.queryAudioStatus("hci0").has_value());
+    TEST_CHECK(ngCfg
+                   .setAudioSession(
+                       "hci0", *BdAddr::parse("6C:12:70:1E:F8:90"),
+                       AudioSessionRequest{.profile = AudioProfile::A2dpSink, .codec = AudioCodec::Aac}
+                   )
+                   .has_value());
+    ngCfg.stopAudioSession("hci0", BdAddr{});
+#endif
+
+    class MinimalBackend final : public IAdapterBackend {
+    public:
+      Result<std::vector<AdapterInfo>> enumerateAdapters() override { return std::vector<AdapterInfo>{}; }
+      Result<void> openAdapter(std::string_view /*adapterId*/) override { return {}; }
+      void closeAdapter(std::string_view /*adapterId*/) override {}
+      Result<void> setPowered(std::string_view /*adapterId*/, bool /*powered*/) override { return {}; }
+      Result<void> setDiscoverable(std::string_view /*adapterId*/, bool /*discoverable*/) override { return {}; }
+      Result<void> setPairable(std::string_view /*adapterId*/, bool /*pairable*/) override { return {}; }
+      Result<void> setLocalName(std::string_view /*adapterId*/, std::string_view /*alias*/) override { return {}; }
+      Result<void> startDiscovery(std::string_view /*adapterId*/) override { return {}; }
+      Result<void> stopDiscovery(std::string_view /*adapterId*/) override { return {}; }
+      Result<void> connectDevice(std::string_view /*adapterId*/, const BdAddr& /*addr*/) override { return {}; }
+      Result<void> disconnectDevice(std::string_view /*adapterId*/, std::uint16_t /*handle*/) override { return {}; }
+      Result<void> pairDevice(std::string_view /*adapterId*/, const BdAddr& /*addr*/) override { return {}; }
+      Result<void> cancelPairing(std::string_view /*adapterId*/, const BdAddr& /*addr*/) override { return {}; }
+      Result<void> sendHciCommand(std::string_view /*adapterId*/, std::span<const std::uint8_t> /*pkt*/) override {
+        return {};
+      }
+      std::vector<std::string> querySdpUuids(std::string_view /*adapterId*/, const BdAddr& /*addr*/) override {
+        return {};
+      }
+      [[nodiscard]] std::vector<int> eventFileDescriptors() const override { return {}; }
+      Result<void> processEvents(int /*fd*/) override { return {}; }
+      void setEventCallback(HciEventCallback /*callback*/) override {}
+    } minimalBackend;
+    TEST_CHECK(!minimalBackend.queryAudioStatus("hci0").has_value());
+
+    // 4. UUIDs emission on onConnectionCompleteLocked when SDP adds new UUIDs, and omitted when unchanged.
+    test::MockAdapterBackend backend;
+    MemoryDeviceStore store;
+    AgentRegistry agents;
+    test::MockAgentClient agentClient;
+    test::MockNotifier notifier;
+    const auto adAddr = *BdAddr::parse("B0:60:88:AE:1B:C1");
+    const auto devAddr = *BdAddr::parse("6C:12:70:1E:F8:90");
+    const std::string devPath = "/org/bluez/hci0/dev_6C_12_70_1E_F8_90";
+    backend.m_adapters.push_back(
+        AdapterInfo{
+            .id = "hci0",
+            .netgraphNode = "ubt0hci",
+            .address = adAddr,
+            .name = "flowx13",
+            .powered = true,
+        }
+    );
+    DeviceState preDev{};
+    preDev.adapterPath = "/org/bluez/hci0";
+    preDev.path = devPath;
+    preDev.address = devAddr;
+    preDev.name = "AirPods";
+    preDev.alias = "AirPods";
+    TEST_CHECK(store.saveDevice(adAddr, preDev).has_value());
+
+    BluetoothManager mgr(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr.initialize(100U).has_value());
+    std::ignore = notifier.takeEvents();
+
+    backend.m_sdpUuids = {
+        "0000110b-0000-1000-8000-00805f9b34fb",
+        "0000111e-0000-1000-8000-00805f9b34fb",
+    };
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtConnectionComplete{
+            .status = 0U,
+            .handle = 0x0101U,
+            .address = devAddr,
+            .linkType = hci::kLinkTypeAcl,
+            .encryptionEnabled = 1U,
+        }
+    );
+    auto evs = notifier.takeEvents();
+    bool sawUuidsChanged = false;
+    for (const auto& ev : evs) {
+      if (ev.kind == ManagerEventKind::DevicePropertiesChanged
+          && ev.objectPath == devPath
+          && std::ranges::find(ev.changedProperties, "Connected") != ev.changedProperties.end()
+          && std::ranges::find(ev.changedProperties, "ServicesResolved") != ev.changedProperties.end()
+          && std::ranges::find(ev.changedProperties, "UUIDs") != ev.changedProperties.end()) {
+        sawUuidsChanged = true;
+      }
+    }
+    TEST_CHECK(sawUuidsChanged);
+
+    // 5. Negotiated 44100 Hz SampleRate & ActiveCodec propagation via tick() / syncAdapters(), preserved across
+    // inquiry.
+    backend.m_audioStatus = AudioRuntimeStatus{
+        .running = true,
+        .addr = devAddr.toString(),
+        .profile = AudioProfile::A2dpSink,
+        .sampleRate = 44100U,
+        .channels = 1U,
+        .codec = AudioCodec::Sbc,
+    };
+    mgr.tick(200U);
+    auto d = mgr.getDevice(devPath);
+    TEST_CHECK(d.has_value());
+    TEST_CHECK(d->audio.sampleRate == 44100U);
+    TEST_CHECK(d->audio.activeCodec() == AudioCodec::Sbc);
+    TEST_CHECK(d->audio.channels == 1U);
+    evs = notifier.takeEvents();
+    bool sawRateAndCodecChanged = false;
+    for (const auto& ev : evs) {
+      if (ev.kind == ManagerEventKind::AudioPropertiesChanged && ev.objectPath == devPath) {
+        const bool hasRate = std::ranges::find(ev.changedProperties, "SampleRate") != ev.changedProperties.end();
+        const bool hasCodec = std::ranges::find(ev.changedProperties, "ActiveCodec") != ev.changedProperties.end();
+        if (hasRate
+            && hasCodec
+            && ev.device.has_value()
+            && ev.device->audio.sampleRate == 44100U
+            && ev.device->audio.activeCodec() == AudioCodec::Sbc) {
+          sawRateAndCodecChanged = true;
+        }
+      }
+    }
+    TEST_CHECK(sawRateAndCodecChanged);
+
+    // Inquiry event calling reconcileAudioStateLocked preserves 44100 Hz.
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtInquiryResult{
+            .entries = {hci::DiscoveryEntry{.address = devAddr, .rssi = static_cast<std::int8_t>(-40)}}
+        }
+    );
+    TEST_CHECK(mgr.getDevice(devPath)->audio.sampleRate == 44100U);
+
+    // 6. Child crash (queryAudioStatus running=false) -> reverts Audio1 to Off and emits AudioPropertiesChanged.
+    std::ignore = notifier.takeEvents();
+    backend.m_audioStatus = AudioRuntimeStatus{.running = false};
+    mgr.tick(300U);
+    d = mgr.getDevice(devPath);
+    TEST_CHECK(d.has_value());
+    TEST_CHECK(d->audio.activeProfile == AudioProfile::Off);
+    TEST_CHECK(d->audio.dspDevice.empty());
+    TEST_CHECK(d->audio.sampleRate == 0U);
+    TEST_CHECK(d->audio.channels == 0U);
+    evs = notifier.takeEvents();
+    bool sawCrashRevert = false;
+    for (const auto& ev : evs) {
+      if (ev.kind == ManagerEventKind::AudioPropertiesChanged
+          && ev.objectPath == devPath
+          && ev.device.has_value()
+          && ev.device->audio.activeProfile == AudioProfile::Off
+          && ev.device->audio.dspDevice.empty()) {
+        sawCrashRevert = true;
+      }
+    }
+    TEST_CHECK(sawCrashRevert);
+
+    // Also test HFP negotiated codec update (msbc -> cvsd, 8000 Hz) and addr mismatch -> Off via syncAdapters().
+    TEST_CHECK(mgr.setAudioProfile(devPath, "hfp_hf").has_value());
+    backend.m_audioStatus = AudioRuntimeStatus{
+        .running = true,
+        .addr = devAddr.toString(),
+        .profile = AudioProfile::HfpHf,
+        .sampleRate = 8000U,
+        .channels = 1U,
+        .codec = AudioCodec::Cvsd,
+    };
+    TEST_CHECK(mgr.syncAdapters(400U).has_value());
+    TEST_CHECK(mgr.getDevice(devPath)->audio.activeCodec() == AudioCodec::Cvsd);
+    TEST_CHECK(mgr.getDevice(devPath)->audio.sampleRate == 8000U);
+
+    backend.m_audioStatus = AudioRuntimeStatus{
+        .running = true,
+        .addr = "11:22:33:44:55:66",
+        .profile = AudioProfile::A2dpSink,
+        .sampleRate = 48000U,
+        .channels = 2U,
+        .codec = AudioCodec::Aac,
+    };
+    TEST_CHECK(mgr.syncAdapters(500U).has_value());
+    TEST_CHECK(mgr.getDevice(devPath)->audio.activeProfile == AudioProfile::Off);
+
+    // 7. setAudioSession failure rollback on handleHciEvent connect and syncAdapters connect.
+    test::MockAdapterBackend failBackend;
+    MemoryDeviceStore failStore;
+    test::MockNotifier failNotifier;
+    failBackend.m_sdpUuids = {"0000110b-0000-1000-8000-00805f9b34fb"};
+    failBackend.m_adapters.push_back(
+        AdapterInfo{
+            .id = "hci0",
+            .netgraphNode = "ubt0hci",
+            .address = adAddr,
+            .name = "flowx13",
+            .powered = true,
+        }
+    );
+    BluetoothManager failMgr(failBackend, failStore, agents, agentClient, failNotifier);
+    TEST_CHECK(failMgr.initialize(100U).has_value());
+    std::ignore = failNotifier.takeEvents();
+
+    failBackend.m_failAudioSession = true;
+    failMgr.handleHciEvent(
+        "hci0",
+        hci::EvtConnectionComplete{
+            .status = 0U,
+            .handle = 0x0105U,
+            .address = devAddr,
+            .linkType = hci::kLinkTypeAcl,
+            .encryptionEnabled = 1U,
+        }
+    );
+    const auto rolledBack = failMgr.getDevice(devPath);
+    TEST_CHECK(rolledBack.has_value());
+    TEST_CHECK(rolledBack->connected);
+    TEST_CHECK(rolledBack->audio.activeProfile == AudioProfile::Off);
+    TEST_CHECK(rolledBack->audio.dspDevice.empty());
+    TEST_CHECK(rolledBack->audio.sampleRate == 0U);
+    TEST_CHECK(rolledBack->audio.channels == 0U);
+    const auto failEvs = failNotifier.takeEvents();
+    bool sawRollbackEvent = false;
+    for (const auto& ev : failEvs) {
+      if (ev.kind == ManagerEventKind::AudioPropertiesChanged
+          && ev.objectPath == devPath
+          && ev.device.has_value()
+          && ev.device->audio.activeProfile == AudioProfile::Off
+          && ev.device->audio.dspDevice.empty()) {
+        sawRollbackEvent = true;
+      }
+    }
+    TEST_CHECK(sawRollbackEvent);
+
+    // syncAdapters rollback when pre-existing active connection fails setAudioSession.
+    test::MockAdapterBackend syncFailBackend;
+    MemoryDeviceStore syncFailStore;
+    test::MockNotifier syncFailNotifier;
+    syncFailBackend.m_sdpUuids = {"0000110b-0000-1000-8000-00805f9b34fb"};
+    syncFailBackend.m_adapters.push_back(
+        AdapterInfo{
+            .id = "hci0",
+            .netgraphNode = "ubt0hci",
+            .address = adAddr,
+            .name = "flowx13",
+            .powered = true,
+            .activeConnections = {ActiveConnection{.address = devAddr, .handle = 0x0201U}},
+        }
+    );
+    syncFailBackend.m_failAudioSession = true;
+    BluetoothManager syncFailMgr(syncFailBackend, syncFailStore, agents, agentClient, syncFailNotifier);
+    TEST_CHECK(syncFailMgr.initialize(100U).has_value());
+    const auto syncRolled = syncFailMgr.getDevice(devPath);
+    TEST_CHECK(syncRolled.has_value());
+    TEST_CHECK(syncRolled->audio.activeProfile == AudioProfile::Off);
+    TEST_CHECK(syncRolled->audio.dspDevice.empty());
+
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    // 8. FreeBSD child audio process lifecycle: O_CLOEXEC execv error pipe, state file unlink/parse,
+    //    SIGCHLD prompt reaping, and kHelperOpQueryAudioStatus across sandboxed helper IPC.
+    const std::string tmpDir = "/tmp/bsdbluezd-audio-test-" + std::to_string(static_cast<long>(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    const std::string stateFile = tmpDir + "/a2dp.state";
+    const std::string badExec = tmpDir + "/bad-exec";
+    {
+      const int fd = ::open(badExec.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0755);
+      TEST_CHECK(fd >= 0);
+      const std::string_view shebang = "#!/nonexistent-bsdbluezd-interp\n";
+      TEST_CHECK(::write(fd, shebang.data(), shebang.size()) == static_cast<ssize_t>(shebang.size()));
+      (void)::close(fd);
+    }
+
+    MockBtSyscalls sys;
+    // 8a. execv failure returns BluezError::Failed (via O_CLOEXEC pipe) and unlinks stale state file.
+    {
+      FreeBsdNetgraphBackend ngBad(sys, "ubt", false, false);
+      ngBad.setA2dpStateFilePath(stateFile);
+      ngBad.setAudioDaemonPathsForTest(badExec, "/usr/bin/false");
+      TEST_CHECK(ngBad.prepareForSandbox().has_value());
+      TEST_CHECK(ngBad.enumerateAdapters().has_value());
+      TEST_CHECK(ngBad.openAdapter("hci0").has_value());
+      {
+        const int sfd = ::open(stateFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        TEST_CHECK(sfd >= 0);
+        const std::string_view stale = "codec=aac\nsample_rate=48000\nchannels=2\n";
+        (void)::write(sfd, stale.data(), stale.size());
+        (void)::close(sfd);
+      }
+      const auto r = ngBad.setAudioSession(
+          "hci0", devAddr,
+          AudioSessionRequest{
+              .profile = AudioProfile::A2dpSink,
+              .codec = AudioCodec::Aac,
+              .quality = AudioQuality::High,
+              .sampleRate = 48000U,
+          }
+      );
+      TEST_CHECK(!r.has_value());
+      TEST_CHECK(r.error().code == BluezError::Failed);
+      TEST_CHECK(::access(stateFile.c_str(), F_OK) != 0);
+    }
+
+    // 8b. Live child via self-reexec: stale state unlinked before spawn, negotiated 44100/sbc read back
+    //     via kHelperOpQueryAudioStatus, then stopAudioSession reaps child and unlinks stateFile.
+    if (!selfExe.empty() && ::access(std::string(selfExe).c_str(), X_OK) == 0) {
+      FreeBsdNetgraphBackend ngLive(sys, "ubt", false, false);
+      ngLive.setA2dpStateFilePath(stateFile);
+      ngLive.setAudioDaemonPathsForTest(std::string(selfExe), "/usr/bin/false");
+      TEST_CHECK(ngLive.prepareForSandbox().has_value());
+      TEST_CHECK(ngLive.enumerateAdapters().has_value());
+      TEST_CHECK(ngLive.openAdapter("hci0").has_value());
+      const auto r = ngLive.setAudioSession(
+          "hci0", devAddr,
+          AudioSessionRequest{
+              .profile = AudioProfile::A2dpSink,
+              .codec = AudioCodec::Aac,
+              .quality = AudioQuality::High,
+              .sampleRate = 48000U,
+          }
+      );
+      TEST_CHECK(r.has_value());
+      std::optional<AudioRuntimeStatus> st;
+      for (int i = 0; i < 40; ++i) {
+        st = ngLive.queryAudioStatus("hci0");
+        if (st.has_value() && st->running && st->sampleRate == 44100U) {
+          break;
+        }
+        ::usleep(25000);
+      }
+      TEST_CHECK(st.has_value());
+      TEST_CHECK(st->running);
+      TEST_CHECK(st->addr == devAddr.toString());
+      TEST_CHECK(st->profile == AudioProfile::A2dpSink);
+      TEST_CHECK(st->codec == AudioCodec::Sbc);
+      TEST_CHECK(st->sampleRate == 44100U);
+      TEST_CHECK(st->channels == 2U);
+
+      // Different adapter returns running=false.
+      const auto otherSt = ngLive.queryAudioStatus("hci7");
+      TEST_CHECK(otherSt.has_value() && !otherSt->running);
+
+      ngLive.stopAudioSession("hci0", devAddr);
+      const auto stoppedSt = ngLive.queryAudioStatus("hci0");
+      TEST_CHECK(stoppedSt.has_value() && !stoppedSt->running);
+      TEST_CHECK(::access(stateFile.c_str(), F_OK) != 0);
+    }
+
+    // 8c. Immediate-exit child (/usr/bin/false) is promptly reaped by helper SIGCHLD self-pipe.
+    {
+      FreeBsdNetgraphBackend ngCrash(sys, "ubt", false, false);
+      ngCrash.setA2dpStateFilePath(stateFile);
+      ngCrash.setAudioDaemonPathsForTest("/usr/bin/false", "/usr/bin/false");
+      TEST_CHECK(ngCrash.prepareForSandbox().has_value());
+      TEST_CHECK(ngCrash.enumerateAdapters().has_value());
+      TEST_CHECK(ngCrash.openAdapter("hci0").has_value());
+      const auto r = ngCrash.setAudioSession(
+          "hci0", devAddr,
+          AudioSessionRequest{
+              .profile = AudioProfile::A2dpSink,
+              .codec = AudioCodec::Aac,
+              .quality = AudioQuality::High,
+              .sampleRate = 48000U,
+          }
+      );
+      TEST_CHECK(r.has_value());
+      std::optional<AudioRuntimeStatus> st;
+      for (int i = 0; i < 40; ++i) {
+        st = ngCrash.queryAudioStatus("hci0");
+        if (st.has_value() && !st->running) {
+          break;
+        }
+        ::usleep(25000);
+      }
+      TEST_CHECK(st.has_value() && !st->running);
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+#endif
+  }
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+  if (argc > 1 && std::string_view(argv[1]) == "-f") {
+    std::string statePath;
+    for (int i = 1; i + 1 < argc; ++i) {
+      if (std::string_view(argv[i]) == "-s") {
+        statePath = argv[i + 1];
+        break;
+      }
+    }
+    if (!statePath.empty()) {
+      const int fd = ::open(statePath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd >= 0) {
+        const std::string_view body = "codec=sbc\nsample_rate=44100\nchannels=2\n";
+        (void)::write(fd, body.data(), body.size());
+        (void)::close(fd);
+      }
+    }
+    for (;;) {
+      ::pause();
+    }
+  }
+  std::string selfExe = (argc > 0 && argv[0] != nullptr) ? std::string(argv[0]) : std::string{};
+  {
+    std::array<int, 4> mib{CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+    std::array<char, 1024> pathBuf{};
+    std::size_t pathLen = pathBuf.size();
+    if (::sysctl(mib.data(), 4U, pathBuf.data(), &pathLen, nullptr, 0) == 0 && pathLen > 1U) {
+      selfExe.assign(pathBuf.data(), pathLen - 1U);
+    }
+  }
+#else
+  (void)argc;
+  (void)argv;
+  const std::string selfExe;
+#endif
   using namespace bsdbluezd;
   testNetgraphBackend();
   testAudioProfileAndCodecSwitching();
   testMultiDeviceExclusiveAudio();
+  testAudioArgsStateParsingAndReconciliation(selfExe);
 
   test::MockAdapterBackend backend;
   MemoryDeviceStore store;

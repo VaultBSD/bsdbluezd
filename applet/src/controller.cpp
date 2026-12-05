@@ -52,11 +52,7 @@ namespace bsdbluez::applet {
         syncViews();
       });
       connect(m_client, &IBluetoothClient::deviceUpdated, this, [this](DeviceSnapshot dev) {
-        const bool nowConnected = dev.connected;
         m_model->upsertDevice(std::move(dev));
-        if (nowConnected && m_model->statusIsError()) {
-          m_model->setStatusBanner({}, false);
-        }
         syncViews();
       });
       connect(m_client, &IBluetoothClient::deviceRemoved, this, [this](const QString& path) {

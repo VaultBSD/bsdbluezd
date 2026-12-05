@@ -1215,6 +1215,26 @@ namespace {
     QApplication::processEvents(QEventLoop::AllEvents, 10);
     CHECK(router.isRouted());
 
+    // Error banner from PulseAudioRouter or SetProfile must NOT be cleared by unrelated deviceUpdated (RSSI/Battery1).
+    Q_EMIT router.audioRouteChanged(QString::fromUtf8("PulseAudio route failed"), true);
+    CHECK(model.statusIsError());
+    CHECK(win.bannerText() == QString::fromUtf8("PulseAudio route failed"));
+    offDev.rssi = static_cast<std::int16_t>(-49);
+    offDev.batteryPct = static_cast<std::uint8_t>(82);
+    Q_EMIT client.deviceUpdated(offDev);
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    CHECK(model.statusIsError());
+    CHECK(win.bannerText() == QString::fromUtf8("PulseAudio route failed"));
+
+    Q_EMIT client.operationFailed(QString::fromUtf8("SetProfile failed"));
+    CHECK(model.statusIsError());
+    CHECK(win.bannerText() == QString::fromUtf8("SetProfile failed"));
+    activeDev.rssi = static_cast<std::int16_t>(-60);
+    Q_EMIT client.deviceUpdated(activeDev);
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    CHECK(model.statusIsError());
+    CHECK(win.bannerText() == QString::fromUtf8("SetProfile failed"));
+
     // 2. PulseAudioRouter rejects non-integer/negative pactl load-module stdout and never unloads module 0.
     for (const QString& badOutput : {QString::fromUtf8(""), QString::fromUtf8("not-an-id"), QString::fromUtf8("-3")}) {
       std::vector<QStringList> badCalls;

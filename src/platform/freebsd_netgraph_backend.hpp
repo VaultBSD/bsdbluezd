@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -69,12 +70,26 @@ namespace bsdbluezd {
     [[nodiscard]] Result<void>
     switchAudioCodec(std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request) override;
     void stopAudioSession(std::string_view adapterId, const BdAddr& addr) override;
+    [[nodiscard]] std::optional<AudioRuntimeStatus> queryAudioStatus(std::string_view adapterId) override;
     [[nodiscard]] bool hasL2capHold(std::string_view adapterId, const BdAddr& addr) const noexcept override;
+
+    /// @brief Default state file path passed via `-s` to `bta2dpd`.
+    static constexpr std::string_view kDefaultA2dpStateFile = "/var/run/bsdbluezd-a2dp.state";
+
+    /// @brief Override the state file path passed via `-s` to `bta2dpd` (useful for tests).
+    void setA2dpStateFilePath(std::string path);
+
+    /// @brief Override the audio daemon executable paths (useful for tests).
+    void setAudioDaemonPathsForTest(std::string a2dpBin, std::string hfpBin);
+
+    /// @brief Parse `bta2dpd` state file content (`codec=...`, `sample_rate=...`, `channels=...`).
+    [[nodiscard]] static std::optional<AudioRuntimeStatus> parseA2dpStateContent(std::string_view content);
 
     /// @brief Build argv vector for `/usr/local/sbin/bta2dpd` or `/usr/local/sbin/bthfpd`.
     [[nodiscard]] static std::vector<std::string> buildAudioDaemonArgs(
         std::string_view hciNode, std::string_view ubtNode, std::string_view addrStr,
-        const AudioSessionRequest& request, bool verbose
+        const AudioSessionRequest& request, bool verbose, std::string_view stateFilePath = kDefaultA2dpStateFile,
+        std::string_view a2dpBin = "/usr/local/sbin/bta2dpd", std::string_view hfpBin = "/usr/local/sbin/bthfpd"
     );
     [[nodiscard]] std::vector<int> eventFileDescriptors() const override;
     [[nodiscard]] Result<void> processEvents(int fd) override;
@@ -103,11 +118,13 @@ namespace bsdbluezd {
 
     struct TrackedAudioChild {
       std::int64_t pid = -1;
+      std::string adapterId;
       std::string addr;
       AudioProfile profile = AudioProfile::Off;
       AudioCodec codec = AudioCodec::None;
       AudioQuality quality = AudioQuality::High;
       std::uint32_t sampleRate = 48000U;
+      std::string stateFilePath;
     };
 
     [[nodiscard]] Result<void> updateScanEnable(OpenAdapter& ad);
@@ -126,6 +143,9 @@ namespace bsdbluezd {
     bool m_verbose = false;
     int m_helperFd = -1;
     std::int64_t m_helperPid = -1;
+    std::string m_a2dpStateFile = std::string(kDefaultA2dpStateFile);
+    std::string m_a2dpDaemonBin = "/usr/local/sbin/bta2dpd";
+    std::string m_hfpDaemonBin = "/usr/local/sbin/bthfpd";
     TrackedAudioChild m_audioChild;
     std::map<std::string, OpenAdapter> m_openAdapters;
     std::map<std::string, AdapterInfo> m_knownAdapters;
