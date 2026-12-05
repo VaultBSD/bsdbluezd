@@ -14,6 +14,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+#include <unistd.h>
+#endif
+
 namespace {
 
   using namespace bsdbluezd;
@@ -229,39 +233,55 @@ namespace {
       vsys.m_returnNotSupported = true;
       TEST_CHECK(ngVerbose.connectDevice("hci1", d1).has_value());
       vsys.m_returnNotSupported = false;
-      TEST_CHECK(ngVerbose
-                     .setAudioSession(
-                         "hci1", d1,
-                         AudioSessionRequest{
-                             .profile = AudioProfile::A2dpSink,
-                             .codec = AudioCodec::Aac,
-                             .quality = AudioQuality::High,
-                             .sampleRate = 48000U,
-                         }
-                     )
-                     .has_value());
-      TEST_CHECK(ngVerbose
-                     .switchAudioCodec(
-                         "hci1", d1,
-                         AudioSessionRequest{
-                             .profile = AudioProfile::A2dpSink,
-                             .codec = AudioCodec::Sbc,
-                             .quality = AudioQuality::Medium,
-                             .sampleRate = 48000U,
-                         }
-                     )
-                     .has_value());
-      TEST_CHECK(ngVerbose
-                     .setAudioSession(
-                         "hci1", d1,
-                         AudioSessionRequest{
-                             .profile = AudioProfile::HfpHf,
-                             .codec = AudioCodec::Msbc,
-                             .quality = AudioQuality::High,
-                             .sampleRate = 16000U,
-                         }
-                     )
-                     .has_value());
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+      const bool hasBta2dpd = (::access("/usr/local/sbin/bta2dpd", X_OK) == 0);
+      const bool hasBthfpd = (::access("/usr/local/sbin/bthfpd", X_OK) == 0);
+#else
+      constexpr bool hasBta2dpd = true;
+      constexpr bool hasBthfpd = true;
+#endif
+      const auto a2dpRes = ngVerbose.setAudioSession(
+          "hci1", d1,
+          AudioSessionRequest{
+              .profile = AudioProfile::A2dpSink,
+              .codec = AudioCodec::Aac,
+              .quality = AudioQuality::High,
+              .sampleRate = 48000U,
+          }
+      );
+      if (hasBta2dpd) {
+        TEST_CHECK(a2dpRes.has_value());
+      } else {
+        TEST_CHECK(!a2dpRes.has_value() && a2dpRes.error().code == BluezError::NotAvailable);
+      }
+      const auto swRes = ngVerbose.switchAudioCodec(
+          "hci1", d1,
+          AudioSessionRequest{
+              .profile = AudioProfile::A2dpSink,
+              .codec = AudioCodec::Sbc,
+              .quality = AudioQuality::Medium,
+              .sampleRate = 48000U,
+          }
+      );
+      if (hasBta2dpd) {
+        TEST_CHECK(swRes.has_value());
+      } else {
+        TEST_CHECK(!swRes.has_value() && swRes.error().code == BluezError::NotAvailable);
+      }
+      const auto hfpRes = ngVerbose.setAudioSession(
+          "hci1", d1,
+          AudioSessionRequest{
+              .profile = AudioProfile::HfpHf,
+              .codec = AudioCodec::Msbc,
+              .quality = AudioQuality::High,
+              .sampleRate = 16000U,
+          }
+      );
+      if (hasBthfpd) {
+        TEST_CHECK(hfpRes.has_value());
+      } else {
+        TEST_CHECK(!hfpRes.has_value() && hfpRes.error().code == BluezError::NotAvailable);
+      }
       ngVerbose.stopAudioSession("hci1", d1);
 
       // Failed ACL Connection_Complete closes hold fd=91; succeeding ACL Connection_Complete + Disconnection_Complete
