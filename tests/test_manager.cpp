@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <filesystem>
@@ -1682,8 +1683,14 @@ namespace {
     }
 
     MockBtSyscalls sys;
+    const char* vgLauncher = std::getenv("VALGRIND_LAUNCHER");
+    const char* ldPreload = std::getenv("LD_PRELOAD");
+    const bool runningUnderValgrind =
+        (vgLauncher != nullptr) || (ldPreload != nullptr && std::string_view(ldPreload).contains("vgpreload"));
     // 8a. execv failure returns BluezError::Failed (via O_CLOEXEC pipe) and unlinks stale state file.
-    {
+    // Valgrind's sys_execve wrapper fatally aborts child processes when execve() fails ("EXEC FAILED"),
+    // so skip this intentional execve-failure subtest when running under Valgrind.
+    if (!runningUnderValgrind) {
       FreeBsdNetgraphBackend ngBad(sys, "ubt", false, false);
       ngBad.setA2dpStateFilePath(stateFile);
       ngBad.setAudioDaemonPathsForTest(badExec, "/usr/bin/false");
