@@ -91,6 +91,36 @@ CXX=clang++ FUZZ_SECONDS=15 ./tools/run_fuzzers.sh build-fuzz
 doxygen Doxyfile
 ```
 
+### Over-the-Air Audio & HFP Emulator (`tools/airpods_pro2_emulator.py`)
+
+For Linux-to-FreeBSD physical Bluetooth radio E2E testing (`BlueZ D-Bus` + `PipeWire`), `tools/airpods_pro2_emulator.py` emulates an AirPods Pro 2 headset (`A2DP Sink` + `HFP HF`) without touching desktop default sinks/sources and saves/restores `org.bluez.Adapter1` properties (`Powered`, `Alias`, `Discoverable`, `DiscoverableTimeout`, `Pairable`) on exit/`SIGINT`/`SIGTERM`/`SIGHUP`:
+
+```sh
+# 1. Start the mock headset + Just Works SSP agent + telemetry
+./tools/airpods_pro2_emulator.py serve --peer B0:60:88:AE:1B:C1 --status-file /tmp/airpods_emu.json
+
+# 2. Capture & analyze A2DP/HFP speaker audio (auto-handles PipeWire Stream/Output/Audio & Audio/Source)
+./tools/airpods_pro2_emulator.py capture-analyze --peer B0:60:88:AE:1B:C1 \
+  --rate 48000 --channels 2 --duration 3.0 --expect-left-freq 440 --expect-right-freq 880 \
+  --min-rms-db -20 --max-dropout-pct 5
+
+# 3. Synthesize and inject HFP uplink mic tone (handles both Audio/Sink and PipeWire Stream/Input/Audio)
+./tools/airpods_pro2_emulator.py inject-mic --peer B0:60:88:AE:1B:C1 --freq 1000 --rate 16000 --duration 4.0
+
+# 4. Pure-Python stdlib DSP analysis on any WAV or raw PCM capture (e.g. FreeBSD bsdbluez_headset_mic)
+./tools/airpods_pro2_emulator.py analyze-pcm /tmp/fb_mic.raw --rate 16000 --channels 1 --expect-freq 1000 --min-rms-db -20
+
+# 5. Loopback & controlled BlueZ/PipeWire faults
+./tools/airpods_pro2_emulator.py loopback --peer B0:60:88:AE:1B:C1 --rate 16000 --channels 1 --duration 5.0
+./tools/airpods_pro2_emulator.py fault disconnect --peer B0:60:88:AE:1B:C1
+./tools/airpods_pro2_emulator.py fault reconnect --peer B0:60:88:AE:1B:C1 --delay 1.0
+./tools/airpods_pro2_emulator.py fault card-profile --peer B0:60:88:AE:1B:C1 --profile audio-gateway
+./tools/airpods_pro2_emulator.py fault codec-switch --peer B0:60:88:AE:1B:C1 --codec aac
+
+# Run unit tests
+python3 -m unittest discover -s tools -p "test_airpods_pro2_emulator.py" -v
+```
+
 ### FreeBSD Native Build
 
 ```sh

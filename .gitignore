@@ -6,6 +6,8 @@ build*
 *.log
 vgcore.*
 .cache/
+__pycache__/
+*.py[cod]
 .release-distfiles/
 compile_commands.json
 dl/
