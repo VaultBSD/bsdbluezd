@@ -148,6 +148,7 @@ core_lib = static_library(
     'src/core/device_store.cpp',
     'src/core/agent_registry.cpp',
     'src/core/bluetooth_manager.cpp',
+    'src/core/sdp_server.cpp',
   ),
   include_directories: inc,
   cpp_args: common_cpp_args,

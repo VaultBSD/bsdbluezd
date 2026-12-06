@@ -46,6 +46,16 @@ t_agent = executable(
 )
 test('agent_registry', t_agent)
 
+t_sdp = executable(
+  'test_sdp_server',
+  files('test_sdp_server.cpp'),
+  include_directories: test_inc,
+  cpp_args: common_cpp_args,
+  link_args: common_link_args,
+  dependencies: [core_dep],
+)
+test('sdp_server', t_sdp)
+
 t_manager = executable(
   'test_manager',
   files('test_manager.cpp'),

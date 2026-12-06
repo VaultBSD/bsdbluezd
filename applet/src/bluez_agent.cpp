@@ -7,10 +7,17 @@ module;
 #include <QDBusMessage>
 #include <QDBusObjectPath>
 #include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <QObject>
 #include <QString>
+#include <QTimer>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
+#include <vector>
 
 module bsdbluez.applet.qt;
 
@@ -28,12 +35,53 @@ namespace bsdbluez::applet {
 
   } // namespace
 
-  BluezAgent::BluezAgent(QDBusConnection bus, QObject* parent) : QObject(parent), m_bus(std::move(bus)) {}
+  BluezAgent::BluezAgent(QDBusConnection bus, QObject* parent)
+      : QObject(parent), m_bus(std::move(bus)),
+        m_watcher(
+            std::make_unique<QDBusServiceWatcher>(
+                QString::fromUtf8(kBluezService), m_bus, QDBusServiceWatcher::WatchForOwnerChange, this
+            )
+        ) {
+    connect(m_watcher.get(), &QDBusServiceWatcher::serviceOwnerChanged, this, &BluezAgent::onBluezOwnerChanged);
+  }
 
-  BluezAgent::~BluezAgent() { unregisterFromBluez(); }
+  BluezAgent::~BluezAgent() {
+    for (const auto& watcher : m_pendingWatchers) {
+      if (watcher != nullptr) {
+        watcher->disconnect(this);
+      }
+    }
+    m_pendingWatchers.clear();
+    unregisterFromBluez();
+  }
+
+  void BluezAgent::launchCall(const QDBusPendingCall& call, std::function<void(QDBusPendingCallWatcher*)> onFinished) {
+    auto watcher = std::make_unique<QDBusPendingCallWatcher>(call);
+    auto* raw = watcher.get();
+    connect(raw, &QDBusPendingCallWatcher::finished, this, [this, raw, cb = std::move(onFinished)] {
+      cb(raw);
+      QTimer::singleShot(0, this, [this, raw] {
+        std::erase_if(m_pendingWatchers, [raw](const auto& ptr) { return ptr.get() == raw; });
+      });
+    });
+    m_pendingWatchers.push_back(std::move(watcher));
+  }
+
+  void BluezAgent::onBluezOwnerChanged(
+      const QString& /*serviceName*/, const QString& /*oldOwner*/, const QString& newOwner
+  ) {
+    ++m_regGeneration;
+    m_registering = false;
+    m_registered = false;
+    if (newOwner.isEmpty()) {
+      rejectPendingLocked();
+      return;
+    }
+    registerWithBluez();
+  }
 
   void BluezAgent::registerWithBluez() {
-    if (!m_bus.isConnected() || m_registered) {
+    if (!m_bus.isConnected() || m_registered || m_registering) {
       return;
     }
     if (!m_objectExported) {
@@ -45,24 +93,50 @@ namespace bsdbluez::applet {
     if (!m_objectExported) {
       return;
     }
+    m_registering = true;
+    const std::uint64_t gen = m_regGeneration;
+
     QDBusMessage reg = QDBusMessage::createMethodCall(
         QString::fromUtf8(kBluezService), QString::fromUtf8(kBluezRootPath), QString::fromUtf8(kAgentManagerIface),
         QString::fromUtf8("RegisterAgent")
     );
     reg << QDBusObjectPath(QString::fromUtf8(kObjectPath)) << QString::fromUtf8("KeyboardDisplay");
-    m_bus.asyncCall(reg, 3000);
 
-    QDBusMessage reqDef = QDBusMessage::createMethodCall(
-        QString::fromUtf8(kBluezService), QString::fromUtf8(kBluezRootPath), QString::fromUtf8(kAgentManagerIface),
-        QString::fromUtf8("RequestDefaultAgent")
-    );
-    reqDef << QDBusObjectPath(QString::fromUtf8(kObjectPath));
-    m_bus.asyncCall(reqDef, 3000);
-    m_registered = true;
+    launchCall(m_bus.asyncCall(reg, 3000), [this, gen](QDBusPendingCallWatcher* w) {
+      if (gen != m_regGeneration) {
+        return;
+      }
+      const QDBusPendingReply<> regReply(*w);
+      const bool regAlreadyExists =
+          regReply.isError() && regReply.error().name() == QString::fromUtf8("org.bluez.Error.AlreadyExists");
+      if (regReply.isError() && !regAlreadyExists) {
+        m_registering = false;
+        m_registered = false;
+        return;
+      }
+
+      QDBusMessage reqDef = QDBusMessage::createMethodCall(
+          QString::fromUtf8(kBluezService), QString::fromUtf8(kBluezRootPath), QString::fromUtf8(kAgentManagerIface),
+          QString::fromUtf8("RequestDefaultAgent")
+      );
+      reqDef << QDBusObjectPath(QString::fromUtf8(kObjectPath));
+      launchCall(m_bus.asyncCall(reqDef, 3000), [this, gen](QDBusPendingCallWatcher* dw) {
+        if (gen != m_regGeneration) {
+          return;
+        }
+        m_registering = false;
+        const QDBusPendingReply<> defReply(*dw);
+        const bool defAlreadyExists =
+            defReply.isError() && defReply.error().name() == QString::fromUtf8("org.bluez.Error.AlreadyExists");
+        m_registered = (!defReply.isError() || defAlreadyExists);
+      });
+    });
   }
 
   void BluezAgent::unregisterFromBluez() {
     rejectPendingLocked();
+    ++m_regGeneration;
+    m_registering = false;
     if (m_registered && m_bus.isConnected()) {
       QDBusMessage unreg = QDBusMessage::createMethodCall(
           QString::fromUtf8(kBluezService), QString::fromUtf8(kBluezRootPath), QString::fromUtf8(kAgentManagerIface),
@@ -70,8 +144,8 @@ namespace bsdbluez::applet {
       );
       unreg << QDBusObjectPath(QString::fromUtf8(kObjectPath));
       m_bus.asyncCall(unreg, 1000);
-      m_registered = false;
     }
+    m_registered = false;
     if (m_objectExported) {
       m_bus.unregisterObject(QString::fromUtf8(kObjectPath));
       m_objectExported = false;
@@ -136,6 +210,8 @@ namespace bsdbluez::applet {
 
   void BluezAgent::Release() {
     rejectPendingLocked();
+    ++m_regGeneration;
+    m_registering = false;
     m_registered = false;
     Q_EMIT pairingPromptCanceled();
   }

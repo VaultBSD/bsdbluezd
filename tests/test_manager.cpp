@@ -8,15 +8,20 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <expected>
+#include <fcntl.h>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <vector>
 
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
@@ -962,6 +967,213 @@ namespace {
     });
     TEST_CHECK(mgr.removeDevice("/org/bluez/hci0", zeroHandlePath).has_value());
     TEST_CHECK(removedPending);
+  }
+
+  void testBackendSdpListener() {
+    class SdpSocketSyscalls final : public IFreeBsdBtSyscalls {
+    public:
+      Result<std::vector<AdapterInfo>> enumerateHciNodes(std::string_view /*prefix*/) override {
+        return std::vector<AdapterInfo>{
+            AdapterInfo{
+                .id = "hci0",
+                .netgraphNode = "ubt0hci",
+                .address = *BdAddr::parse("B0:60:88:AE:1B:C1"),
+                .name = "flowx13",
+                .powered = true,
+            },
+        };
+      }
+      Result<int> openHciSocket(std::string_view /*node*/) override { return m_nextHciFd++; }
+      void closeHciSocket(int /*fd*/) noexcept override {}
+      Result<void> writeHciPacket(int /*fd*/, std::span<const std::uint8_t> /*pkt*/) override { return {}; }
+      Result<std::vector<std::uint8_t>> readHciPacket(int /*fd*/) override { return std::vector<std::uint8_t>{}; }
+      std::vector<std::string> querySdpUuids(const BdAddr& /*l*/, const BdAddr& /*r*/) override { return {}; }
+
+      Result<int> openSdpListener() override {
+        if (m_openErr != 0) {
+          return makeError(BluezError::Failed, "bind err", m_openErr);
+        }
+        const int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+          return makeError(BluezError::Failed, "socket failed", errno);
+        }
+        ::unlink(m_sockPath.c_str());
+        sockaddr_un sa{};
+        sa.sun_family = AF_UNIX;
+        std::memcpy(sa.sun_path, m_sockPath.c_str(), m_sockPath.size());
+        if (::bind(fd, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) < 0 || ::listen(fd, 8) < 0) {
+          const int err = errno;
+          ::close(fd);
+          return makeError(BluezError::Failed, "bind/listen failed", err);
+        }
+        return fd;
+      }
+
+      Result<int> acceptSdpClient(int listenFd) override {
+        if (m_failAccept) {
+          return makeError(BluezError::Failed, "accept failed", EIO);
+        }
+        const int cfd = ::accept(listenFd, nullptr, nullptr);
+        if (cfd < 0) {
+          if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return -1;
+          }
+          return makeError(BluezError::Failed, "accept failed", errno);
+        }
+        const int flags = ::fcntl(cfd, F_GETFL, 0);
+        if (flags >= 0) {
+          (void)::fcntl(
+              cfd, F_SETFL, static_cast<int>(static_cast<unsigned>(flags) | static_cast<unsigned>(O_NONBLOCK))
+          );
+        }
+        return cfd;
+      }
+
+      Result<std::vector<std::uint8_t>> recvSdpPdu(int clientFd) override {
+        if (m_failRecv) {
+          return makeError(BluezError::Failed, "recv failed", EIO);
+        }
+        std::array<std::uint8_t, 4096> buf{};
+        const ssize_t n = ::recv(clientFd, buf.data(), buf.size(), 0);
+        if (n < 0) {
+          if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return std::vector<std::uint8_t>{};
+          }
+          return makeError(BluezError::Failed, "recv failed", errno);
+        }
+        if (n == 0) {
+          return makeError(BluezError::DoesNotExist, "EOF");
+        }
+        return std::vector<std::uint8_t>(buf.begin(), buf.begin() + n);
+      }
+
+      Result<void> sendSdpPdu(int clientFd, std::span<const std::uint8_t> pdu) override {
+        if (m_failSend) {
+          return makeError(BluezError::Failed, "send failed", EPIPE);
+        }
+        const ssize_t n = ::send(clientFd, pdu.data(), pdu.size(), 0);
+        if (n < 0 || static_cast<std::size_t>(n) != pdu.size()) {
+          return makeError(BluezError::Failed, "send failed", errno);
+        }
+        return {};
+      }
+
+      void closeSdpSocket(int fd) noexcept override {
+        if (fd >= 0) {
+          ::close(fd);
+          m_closedSdp.push_back(fd);
+        }
+      }
+
+      std::string m_sockPath;
+      int m_nextHciFd = 1000;
+      int m_openErr = 0;
+      bool m_failAccept = false;
+      bool m_failRecv = false;
+      bool m_failSend = false;
+      std::vector<int> m_closedSdp;
+    };
+
+    const auto sockPath =
+        (std::filesystem::temp_directory_path() / ("bsdbluezd_sdp_test_" + std::to_string(::getpid()) + ".sock"))
+            .string();
+
+    // 1. EADDRINUSE & generic failure do not fail openAdapter.
+    {
+      SdpSocketSyscalls sys;
+      sys.m_sockPath = sockPath;
+      sys.m_openErr = EADDRINUSE;
+      FreeBsdNetgraphBackend ng(sys, "ubt", true, true);
+      TEST_CHECK(ng.enumerateAdapters().has_value());
+      TEST_CHECK(ng.openAdapter("hci0").has_value());
+      TEST_CHECK(ng.eventFileDescriptors().size() == 1U);
+      ng.closeAdapter("hci0");
+    }
+    {
+      SdpSocketSyscalls sys;
+      sys.m_sockPath = sockPath;
+      sys.m_openErr = EACCES;
+      FreeBsdNetgraphBackend ng(sys, "ubt", true, false);
+      TEST_CHECK(ng.enumerateAdapters().has_value());
+      TEST_CHECK(ng.openAdapter("hci0").has_value());
+      TEST_CHECK(ng.eventFileDescriptors().size() == 1U);
+    }
+
+    // 2. Live AF_UNIX SOCK_SEQPACKET listener accepts peer, answers 0x111F SDP query, handles EOF & errors.
+    {
+      SdpSocketSyscalls sys;
+      sys.m_sockPath = sockPath;
+      FreeBsdNetgraphBackend ng(sys, "ubt", true, true);
+      TEST_CHECK(ng.enumerateAdapters().has_value());
+      TEST_CHECK(ng.openAdapter("hci0").has_value());
+      const auto fds0 = ng.eventFileDescriptors();
+      TEST_CHECK(fds0.size() == 2U);
+      const int listenFd = fds0[1];
+
+      const int cli = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+      TEST_CHECK(cli >= 0);
+      sockaddr_un sa{};
+      sa.sun_family = AF_UNIX;
+      std::memcpy(sa.sun_path, sockPath.c_str(), sockPath.size());
+      TEST_CHECK(::connect(cli, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+
+      TEST_CHECK(ng.processEvents(listenFd).has_value());
+      const auto fds1 = ng.eventFileDescriptors();
+      TEST_CHECK(fds1.size() == 3U);
+      const int clientFd = fds1[2];
+
+      // Send BlueZ 0x111F ServiceSearchAttributeRequest
+      const std::array<std::uint8_t, 20> query = {
+          0x06U, 0x00U, 0x42U, 0x00U, 0x0FU, 0x35U, 0x03U, 0x19U, 0x11U, 0x1FU,
+          0xFFU, 0xFFU, 0x35U, 0x05U, 0x0AU, 0x00U, 0x00U, 0xFFU, 0xFFU, 0x00U,
+      };
+      TEST_CHECK(::send(cli, query.data(), query.size(), 0) == static_cast<ssize_t>(query.size()));
+      TEST_CHECK(ng.processEvents(clientFd).has_value());
+
+      std::array<std::uint8_t, 512> respBuf{};
+      const ssize_t rlen = ::recv(cli, respBuf.data(), respBuf.size(), 0);
+      TEST_CHECK(rlen > 7);
+      TEST_CHECK(respBuf[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchAttributeResponse));
+      TEST_CHECK(respBuf[1] == 0x00U && respBuf[2] == 0x42U);
+
+      // send error closes client
+      sys.m_failSend = true;
+      TEST_CHECK(::send(cli, query.data(), query.size(), 0) == static_cast<ssize_t>(query.size()));
+      TEST_CHECK(!ng.processEvents(clientFd).has_value());
+      TEST_CHECK(ng.eventFileDescriptors().size() == 2U);
+      sys.m_failSend = false;
+      ::close(cli);
+
+      // Second client -> clean EOF removes client
+      const int cli2 = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+      TEST_CHECK(cli2 >= 0);
+      TEST_CHECK(::connect(cli2, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+      TEST_CHECK(ng.processEvents(listenFd).has_value());
+      TEST_CHECK(ng.eventFileDescriptors().size() == 3U);
+      const int clientFd2 = ng.eventFileDescriptors()[2];
+      ::close(cli2);
+      TEST_CHECK(ng.processEvents(clientFd2).has_value());
+      TEST_CHECK(ng.eventFileDescriptors().size() == 2U);
+
+      // Recv error & accept error paths
+      const int cli3 = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+      TEST_CHECK(::connect(cli3, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+      TEST_CHECK(ng.processEvents(listenFd).has_value());
+      const int clientFd3 = ng.eventFileDescriptors()[2];
+      sys.m_failRecv = true;
+      TEST_CHECK(!ng.processEvents(clientFd3).has_value());
+      sys.m_failRecv = false;
+      ::close(cli3);
+
+      sys.m_failAccept = true;
+      TEST_CHECK(!ng.processEvents(listenFd).has_value());
+      sys.m_failAccept = false;
+
+      ng.closeAdapter("hci0");
+      TEST_CHECK(ng.eventFileDescriptors().empty());
+      TEST_CHECK(std::ranges::find(sys.m_closedSdp, listenFd) != sys.m_closedSdp.end());
+    }
+    ::unlink(sockPath.c_str());
   }
 
   void testAudioProfileAndCodecSwitching() {
@@ -2112,6 +2324,7 @@ int main(int argc, char** argv) {
 #endif
   using namespace bsdbluezd;
   testNetgraphBackend();
+  testBackendSdpListener();
   testAudioProfileAndCodecSwitching();
   testMultiDeviceExclusiveAudio();
   testAudioArgsStateParsingAndReconciliation(selfExe);
@@ -2161,7 +2374,13 @@ int main(int argc, char** argv) {
   TEST_CHECK(!mgr.initialize(1000).has_value());
   backend.m_failEnumerate = false;
   TEST_CHECK(mgr.initialize(1000).has_value());
-  TEST_CHECK(mgr.getAdapter("/org/bluez/hci0")->alias == "SavedAlias");
+  const auto adapter0 = mgr.getAdapter("/org/bluez/hci0");
+  TEST_CHECK(adapter0.has_value());
+  TEST_CHECK(adapter0->alias == "SavedAlias");
+  TEST_CHECK(std::ranges::find(adapter0->uuids, "0000110a-0000-1000-8000-00805f9b34fb") != adapter0->uuids.end());
+  TEST_CHECK(std::ranges::find(adapter0->uuids, "0000111f-0000-1000-8000-00805f9b34fb") != adapter0->uuids.end());
+  TEST_CHECK(std::ranges::find(adapter0->uuids, "00001112-0000-1000-8000-00805f9b34fb") != adapter0->uuids.end());
+  TEST_CHECK(std::ranges::find(adapter0->uuids, "00001200-0000-1000-8000-00805f9b34fb") != adapter0->uuids.end());
   TEST_CHECK(mgr.getDevice("/org/bluez/hci0/dev_6C_12_70_1E_F8_90")->paired);
   const auto preConnDev = mgr.getDevice("/org/bluez/hci0/dev_70_88_99_AA_BB_CC");
   TEST_CHECK(preConnDev.has_value() && preConnDev->connected && preConnDev->aclHandle == 0x0200U);

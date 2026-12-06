@@ -223,7 +223,9 @@ namespace bsdbluezd {
         "00001800-0000-1000-8000-00805f9b34fb", // Generic Access
         "00001801-0000-1000-8000-00805f9b34fb", // Generic Attribute
         "0000110a-0000-1000-8000-00805f9b34fb", // A2DP Audio Source
-        "0000111e-0000-1000-8000-00805f9b34fb", // Handsfree
+        "0000111f-0000-1000-8000-00805f9b34fb", // Handsfree Audio Gateway
+        "00001112-0000-1000-8000-00805f9b34fb", // Headset Audio Gateway
+        "00001200-0000-1000-8000-00805f9b34fb", // PnP Information
     };
 
     if (const auto storedAlias = m_store.loadAdapterAlias(info.address);

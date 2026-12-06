@@ -514,6 +514,84 @@ namespace bsdbluezd {
           ::close(fd);
         }
       }
+
+      Result<int> openSdpListener() override {
+        const int fd = ::socket(PF_BLUETOOTH, SOCK_SEQPACKET | SOCK_NONBLOCK, BLUETOOTH_PROTO_L2CAP);
+        if (fd < 0) {
+          const int err = errno;
+          return makeError(BluezError::Failed, "SDP L2CAP socket failed: " + std::string(std::strerror(err)), err);
+        }
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+        struct sockaddr_l2cap localSa{};
+        localSa.l2cap_len = sizeof(localSa);
+        localSa.l2cap_family = AF_BLUETOOTH;
+        localSa.l2cap_psm = htole16(NG_L2CAP_PSM_SDP);
+        if (::bind(fd, reinterpret_cast<const struct sockaddr*>(&localSa), sizeof(localSa)) < 0) {
+          const int err = errno;
+          ::close(fd);
+          return makeError(BluezError::Failed, "SDP L2CAP bind failed: " + std::string(std::strerror(err)), err);
+        }
+        if (::listen(fd, 8) < 0) {
+          const int err = errno;
+          ::close(fd);
+          return makeError(BluezError::Failed, "SDP L2CAP listen failed: " + std::string(std::strerror(err)), err);
+        }
+        return fd;
+      }
+
+      Result<int> acceptSdpClient(int listenFd) override {
+        const int cfd = ::accept(listenFd, nullptr, nullptr);
+        if (cfd < 0) {
+          const int err = errno;
+          if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
+            return -1;
+          }
+          return makeError(BluezError::Failed, "SDP accept failed: " + std::string(std::strerror(err)), err);
+        }
+        const int flags = ::fcntl(cfd, F_GETFL, 0);
+        if (flags >= 0) {
+          (void)::fcntl(
+              cfd, F_SETFL, static_cast<int>(static_cast<unsigned>(flags) | static_cast<unsigned>(O_NONBLOCK))
+          );
+        }
+        (void)::fcntl(cfd, F_SETFD, FD_CLOEXEC);
+        return cfd;
+      }
+
+      Result<std::vector<std::uint8_t>> recvSdpPdu(int clientFd) override {
+        std::array<std::uint8_t, 4096> buf{};
+        const ssize_t n = ::recv(clientFd, buf.data(), buf.size(), 0);
+        if (n < 0) {
+          const int err = errno;
+          if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
+            return std::vector<std::uint8_t>{};
+          }
+          return makeError(BluezError::Failed, "SDP recv failed: " + std::string(std::strerror(err)), err);
+        }
+        if (n == 0) {
+          return makeError(BluezError::DoesNotExist, "SDP client EOF");
+        }
+        return std::vector<std::uint8_t>(buf.begin(), buf.begin() + n);
+      }
+
+      Result<void> sendSdpPdu(int clientFd, std::span<const std::uint8_t> pdu) override {
+        if (clientFd < 0 || pdu.empty()) {
+          return makeError(BluezError::InvalidArguments, "invalid SDP PDU send");
+        }
+        const ssize_t n = ::send(clientFd, pdu.data(), pdu.size(), MSG_NOSIGNAL);
+        if (n < 0 || static_cast<std::size_t>(n) != pdu.size()) {
+          const int err = errno;
+          return makeError(BluezError::Failed, "SDP send failed: " + std::string(std::strerror(err)), err);
+        }
+        return {};
+      }
+
+      void closeSdpSocket(int fd) noexcept override {
+        if (fd >= 0) {
+          ::close(fd);
+        }
+      }
     };
 #else
     class StubFreeBsdBtSyscalls final : public IFreeBsdBtSyscalls {
@@ -1302,6 +1380,7 @@ namespace bsdbluezd {
 
   FreeBsdNetgraphBackend::~FreeBsdNetgraphBackend() {
     stopAudioSession("", BdAddr{});
+    closeSdpSockets();
     for (const auto& [id, ad] : m_openAdapters) {
       for (const auto& [addr, lfd] : ad.l2capHoldFds) {
         closeHoldHandle(lfd);
@@ -1366,6 +1445,7 @@ namespace bsdbluezd {
       }
     }
     m_openAdapters.emplace(ad.adapterId, ad);
+    ensureSdpListener();
 
     // Enable RSSI + EIR inquiry results (mode 0x02) best-effort.
     std::ignore = m_sys.writeHciPacket(ad.fd, hci::buildWriteUint8Cmd(hci::kOpWriteInquiryMode, 0x02U));
@@ -1383,6 +1463,9 @@ namespace bsdbluezd {
         m_sys.closeHciSocket(it->second.fd);
       }
       m_openAdapters.erase(it);
+    }
+    if (m_openAdapters.empty()) {
+      closeSdpSockets();
     }
   }
 
@@ -2017,18 +2100,121 @@ namespace bsdbluezd {
 #endif
   }
 
+  void FreeBsdNetgraphBackend::ensureSdpListener() noexcept {
+    if (m_sdpListenAttempted || m_sdpListenFd >= 0) {
+      return;
+    }
+    m_sdpListenAttempted = true;
+    auto sdpRes = m_sys.openSdpListener();
+    if (sdpRes.has_value()) {
+      m_sdpListenFd = *sdpRes;
+      if (m_verbose) {
+        (void)std::fprintf(stderr, "bsdbluezd: embedded SDP L2CAP PSM 1 listener active fd=%d\n", m_sdpListenFd);
+        (void)std::fflush(stderr);
+      }
+      return;
+    }
+    if (sdpRes.error().errnum == EADDRINUSE) {
+      (void)std::fprintf(
+          stderr, "bsdbluezd: warning: SDP L2CAP PSM 1 listener disabled (%s — legacy sdpd running?)\n",
+          sdpRes.error().message.c_str()
+      );
+      (void)std::fflush(stderr);
+    } else if (m_verbose || sdpRes.error().code != BluezError::NotSupported) {
+      (void)std::fprintf(
+          stderr, "bsdbluezd: warning: SDP L2CAP PSM 1 listener unavailable: %s\n", sdpRes.error().message.c_str()
+      );
+      (void)std::fflush(stderr);
+    }
+  }
+
+  void FreeBsdNetgraphBackend::closeSdpSockets() noexcept {
+    for (const int cfd : m_sdpClientFds) {
+      m_sys.closeSdpSocket(cfd);
+    }
+    m_sdpClientFds.clear();
+    if (m_sdpListenFd >= 0) {
+      m_sys.closeSdpSocket(m_sdpListenFd);
+      m_sdpListenFd = -1;
+    }
+    m_sdpListenAttempted = false;
+  }
+
+  Result<void> FreeBsdNetgraphBackend::processSdpListenEvents() {
+    constexpr std::size_t kMaxSdpClients = 16U;
+    for (int i = 0; i < 16; ++i) {
+      auto cfd = m_sys.acceptSdpClient(m_sdpListenFd);
+      if (!cfd.has_value()) {
+        return std::unexpected(cfd.error());
+      }
+      if (*cfd < 0) {
+        break;
+      }
+      if (m_sdpClientFds.size() >= kMaxSdpClients) {
+        m_sys.closeSdpSocket(*cfd);
+        continue;
+      }
+      m_sdpClientFds.push_back(*cfd);
+      if (m_verbose) {
+        (void)std::fprintf(stderr, "bsdbluezd: accepted SDP client fd=%d\n", *cfd);
+        (void)std::fflush(stderr);
+      }
+    }
+    return {};
+  }
+
+  Result<void> FreeBsdNetgraphBackend::processSdpClientEvents(int clientFd) {
+    for (int i = 0; i < 16; ++i) {
+      auto pdu = m_sys.recvSdpPdu(clientFd);
+      if (!pdu.has_value()) {
+        m_sys.closeSdpSocket(clientFd);
+        std::erase(m_sdpClientFds, clientFd);
+        if (pdu.error().code == BluezError::DoesNotExist) {
+          return {};
+        }
+        return std::unexpected(pdu.error());
+      }
+      if (pdu->empty()) {
+        break;
+      }
+      const auto reply = m_sdpServer.handlePdu(*pdu);
+      if (!reply.empty()) {
+        if (auto sr = m_sys.sendSdpPdu(clientFd, reply); !sr.has_value()) {
+          m_sys.closeSdpSocket(clientFd);
+          std::erase(m_sdpClientFds, clientFd);
+          return std::unexpected(sr.error());
+        }
+      }
+    }
+    return {};
+  }
+
   std::vector<int> FreeBsdNetgraphBackend::eventFileDescriptors() const {
     std::vector<int> fds;
-    fds.reserve(m_openAdapters.size());
+    fds.reserve(m_openAdapters.size() + (m_sdpListenFd >= 0 ? 1U : 0U) + m_sdpClientFds.size());
     for (const auto& [id, ad] : m_openAdapters) {
       if (ad.fd >= 0) {
         fds.push_back(ad.fd);
+      }
+    }
+    if (m_sdpListenFd >= 0) {
+      fds.push_back(m_sdpListenFd);
+    }
+    for (const int cfd : m_sdpClientFds) {
+      if (cfd >= 0) {
+        fds.push_back(cfd);
       }
     }
     return fds;
   }
 
   Result<void> FreeBsdNetgraphBackend::processEvents(int fd) {
+    if (fd >= 0 && fd == m_sdpListenFd) {
+      return processSdpListenEvents();
+    }
+    if (std::ranges::find(m_sdpClientFds, fd) != m_sdpClientFds.end()) {
+      return processSdpClientEvents(fd);
+    }
     std::string adapterId;
     for (const auto& [id, ad] : m_openAdapters) {
       if (ad.fd == fd) {

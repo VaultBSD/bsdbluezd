@@ -26,6 +26,7 @@ MEMCHECK_BINS=(
   "${BUILD_DIR}/tests/test_config"
   "${BUILD_DIR}/tests/test_device_store"
   "${BUILD_DIR}/tests/test_agent_registry"
+  "${BUILD_DIR}/tests/test_sdp_server"
   "${BUILD_DIR}/tests/test_manager"
   "${BUILD_DIR}/tests/test_threading"
   "${BUILD_DIR}/tests/test_devd_sandbox"

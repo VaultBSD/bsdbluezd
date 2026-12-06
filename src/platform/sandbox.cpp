@@ -123,7 +123,8 @@ namespace bsdbluezd {
       if (hfd >= 0) {
         cap_rights_t hciRights{};
         cap_rights_init(
-            &hciRights, CAP_READ, CAP_WRITE, CAP_EVENT, CAP_FCNTL, CAP_IOCTL, CAP_GETSOCKOPT, CAP_SETSOCKOPT
+            &hciRights, CAP_READ, CAP_WRITE, CAP_EVENT, CAP_FCNTL, CAP_IOCTL, CAP_GETSOCKOPT, CAP_SETSOCKOPT,
+            CAP_ACCEPT, CAP_GETPEERNAME
         );
         if (::cap_rights_limit(hfd, &hciRights) != 0) {
           const int err = errno != 0 ? errno : EPERM;

@@ -3,6 +3,7 @@
 
 #include "bsdbluezd/interfaces.hpp"
 #include "bsdbluezd/types.hpp"
+#include "core/sdp_server.hpp"
 
 #include <cstdint>
 #include <map>
@@ -29,6 +30,19 @@ namespace bsdbluezd {
       return makeError(BluezError::NotSupported, "L2CAP socket not supported");
     }
     virtual void closeL2capSocket(int /*fd*/) noexcept {}
+    [[nodiscard]] virtual Result<int> openSdpListener() {
+      return makeError(BluezError::NotSupported, "SDP L2CAP listener not supported");
+    }
+    [[nodiscard]] virtual Result<int> acceptSdpClient(int /*listenFd*/) {
+      return makeError(BluezError::NotSupported, "SDP accept not supported");
+    }
+    [[nodiscard]] virtual Result<std::vector<std::uint8_t>> recvSdpPdu(int /*clientFd*/) {
+      return makeError(BluezError::NotSupported, "SDP recv not supported");
+    }
+    [[nodiscard]] virtual Result<void> sendSdpPdu(int /*clientFd*/, std::span<const std::uint8_t> /*pdu*/) {
+      return makeError(BluezError::NotSupported, "SDP send not supported");
+    }
+    virtual void closeSdpSocket(int /*fd*/) noexcept {}
   };
 
   [[nodiscard]] std::unique_ptr<IFreeBsdBtSyscalls> createPlatformBtSyscalls();
@@ -128,12 +142,21 @@ namespace bsdbluezd {
         std::uint8_t op, std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request
     );
 
+    void ensureSdpListener() noexcept;
+    void closeSdpSockets() noexcept;
+    [[nodiscard]] Result<void> processSdpListenEvents();
+    [[nodiscard]] Result<void> processSdpClientEvents(int clientFd);
+
     IFreeBsdBtSyscalls& m_sys;
     std::string m_adapterPrefix;
     bool m_disableHotplug = false;
     bool m_verbose = false;
     int m_helperFd = -1;
     std::int64_t m_helperPid = -1;
+    int m_sdpListenFd = -1;
+    bool m_sdpListenAttempted = false;
+    std::vector<int> m_sdpClientFds;
+    SdpServer m_sdpServer;
     std::string m_a2dpStateFile = std::string(kDefaultA2dpStateFile);
     std::string m_a2dpDaemonBin = "/usr/local/sbin/bta2dpd";
     std::string m_hfpDaemonBin = "/usr/local/sbin/bthfpd";

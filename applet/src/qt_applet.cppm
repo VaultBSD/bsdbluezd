@@ -431,6 +431,9 @@ namespace bsdbluez::applet {
     /// @brief Query whether an interactive Agent1 call is awaiting user input.
     [[nodiscard]] bool hasPendingPrompt() const noexcept { return m_pendingMessage.has_value(); }
 
+    /// @brief Query whether the agent is currently registered with org.bluez.AgentManager1.
+    [[nodiscard]] bool isRegistered() const noexcept { return m_registered; }
+
   public Q_SLOTS:
     /// @brief BlueZ Agent1.Release().
     Q_SCRIPTABLE void Release();
@@ -466,12 +469,20 @@ namespace bsdbluez::applet {
     /// @brief Emitted when an active pairing/authorization flow is canceled or dismissed.
     void pairingPromptCanceled();
 
+  private Q_SLOTS:
+    void onBluezOwnerChanged(const QString& serviceName, const QString& oldOwner, const QString& newOwner);
+
   private:
+    void launchCall(const QDBusPendingCall& call, std::function<void(QDBusPendingCallWatcher*)> onFinished);
     void rejectPendingLocked();
 
     QDBusConnection m_bus;
+    std::unique_ptr<QDBusServiceWatcher> m_watcher;
+    std::vector<std::unique_ptr<QDBusPendingCallWatcher>> m_pendingWatchers;
     bool m_objectExported = false;
     bool m_registered = false;
+    bool m_registering = false;
+    std::uint64_t m_regGeneration = 0U;
     std::optional<QDBusMessage> m_pendingMessage;
     PairingKind m_pendingKind = PairingKind::Confirmation;
   };

@@ -993,6 +993,164 @@ namespace {
     QDBusConnection::disconnectFromBus(QString::fromUtf8("applet-agent-peer"));
     QDBusConnection::disconnectFromBus(QString::fromUtf8("applet-e2e-bus"));
   }
+
+  void testBluezAgentReregistrationOnOwnerChange(const std::string& busAddr) {
+    using namespace bsdbluezd;
+
+    const QString qtAddr = QString::fromStdString(busAddr);
+    QDBusConnection agentBus = QDBusConnection::connectToBus(qtAddr, QString::fromUtf8("applet-rereg-bus"));
+    CHECK(agentBus.isConnected());
+
+    // 1. Registering while org.bluez is absent keeps isRegistered() == false.
+    BluezAgent agent(agentBus);
+    agent.registerWithBluez();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    CHECK(waitUntil([&] {
+      QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+      return !agent.isRegistered();
+    }));
+
+    // Helper to spin up a live DbusService claiming org.bluez on a fresh connection.
+    struct MockDaemonInstance {
+      MockDaemonInstance() = default;
+      MockDaemonInstance(const MockDaemonInstance&) = delete;
+      MockDaemonInstance& operator=(const MockDaemonInstance&) = delete;
+      MockDaemonInstance(MockDaemonInstance&&) = delete;
+      MockDaemonInstance& operator=(MockDaemonInstance&&) = delete;
+      test::MockAdapterBackend backend;
+      MemoryDeviceStore store;
+      AgentRegistry agents;
+      DbusAgentClient agentClient{nullptr};
+      ForwardingNotifier forwarder;
+      BluetoothManager mgr{backend, store, agents, agentClient, forwarder};
+      test::MockAuthPolicy auth;
+      dbus::DbusService svc{mgr, agents, auth};
+      DBusConnection* raw = nullptr;
+      QTimer pump;
+
+      void start(const std::string& addr, bool allowAuth) {
+        auth.setAllow(allowAuth);
+        CHECK(mgr.initialize(0U).has_value());
+        UniqueDbusError err;
+        raw = ::dbus_connection_open_private(addr.c_str(), &err.err);
+        CHECK(raw != nullptr);
+        CHECK(::dbus_bus_register(raw, &err.err) != FALSE);
+        agentClient.setConnection(raw);
+        forwarder.target = &svc;
+        CHECK(svc.attach(raw, "org.bluez").has_value());
+        QObject::connect(&pump, &QTimer::timeout, &pump, [this] {
+          ::dbus_connection_read_write_dispatch(raw, 0);
+          while (::dbus_connection_get_dispatch_status(raw) == DBUS_DISPATCH_DATA_REMAINS) {
+            ::dbus_connection_dispatch(raw);
+          }
+          ::dbus_connection_flush(raw);
+        });
+        pump.start(2);
+      }
+
+      void stop() {
+        pump.stop();
+        svc.detach();
+        if (raw != nullptr) {
+          ::dbus_connection_close(raw);
+          ::dbus_connection_unref(raw);
+          raw = nullptr;
+        }
+      }
+
+      ~MockDaemonInstance() { stop(); }
+    };
+
+    // 2. When org.bluez appears with auth denied, RegisterAgent error keeps isRegistered() == false.
+    {
+      MockDaemonInstance dDenied;
+      dDenied.start(busAddr, false);
+      QElapsedTimer t;
+      t.start();
+      while (t.elapsed() < 150) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+        ::usleep(5000);
+      }
+      CHECK(!agent.isRegistered());
+      CHECK(!dDenied.agents.selectAgent().has_value());
+      dDenied.stop();
+      CHECK(waitUntil([&] {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        return !agent.isRegistered();
+      }));
+    }
+
+    // 3. Start daemon #1 (auth allowed): watcher detects org.bluez appearing and registers automatically.
+    auto d1 = std::make_unique<MockDaemonInstance>();
+    d1->start(busAddr, true);
+    CHECK(waitUntil([&] { return d1->agents.selectAgent().has_value() && agent.isRegistered(); }));
+    CHECK(d1->agents.selectAgent()->objectPath == BluezAgent::kObjectPath);
+
+    // Triggering registerWithBluez() again when already registered is a no-op; calling after Release() handles
+    // AlreadyExists if daemon still holds registration or re-registers cleanly.
+    agent.registerWithBluez();
+    CHECK(agent.isRegistered());
+
+    // 4. Simulate org.bluez restart (daemon #1 stops, daemon #2 starts with fresh empty AgentRegistry).
+    d1->stop();
+    d1.reset();
+    CHECK(waitUntil([&] { return !agent.isRegistered(); }));
+
+    MockDaemonInstance d2;
+    d2.start(busAddr, true);
+    CHECK(waitUntil([&] { return d2.agents.selectAgent().has_value() && agent.isRegistered(); }));
+    CHECK(d2.agents.selectAgent()->objectPath == BluezAgent::kObjectPath);
+
+    // 5. Verify AlreadyExists reply on RegisterAgent still marks m_registered = true.
+    agent.Release();
+    CHECK(!agent.isRegistered());
+    agent.registerWithBluez();
+    CHECK(waitUntil([&] { return agent.isRegistered(); }));
+
+    // 6. Verify RequestDefaultAgent error keeps m_registered = false.
+    // (When daemon rejects agent calls, RequestDefaultAgent fails.)
+    agent.Release();
+    d2.auth.setAllow(false);
+    agent.registerWithBluez();
+    QElapsedTimer tErr;
+    tErr.start();
+    while (tErr.elapsed() < 150) {
+      QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+      ::usleep(5000);
+    }
+    CHECK(!agent.isRegistered());
+
+    // 7. Verify unregisterFromBluez() while registered, and in-flight cancellation/destruction paths.
+    d2.auth.setAllow(true);
+    agent.registerWithBluez();
+    CHECK(waitUntil([&] { return agent.isRegistered(); }));
+    agent.unregisterFromBluez();
+    CHECK(!agent.isRegistered());
+
+    // Duplicate BluezAgent on same QDBusConnection fails registerObject safely.
+    agent.registerWithBluez();
+    CHECK(waitUntil([&] { return agent.isRegistered(); }));
+    {
+      BluezAgent dupAgent(agentBus);
+      dupAgent.registerWithBluez();
+      CHECK(!dupAgent.isRegistered());
+    }
+    agent.unregisterFromBluez();
+
+    // Cancel in-flight registration via unregisterFromBluez() and via ~BluezAgent().
+    agent.registerWithBluez();
+    agent.unregisterFromBluez();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    CHECK(!agent.isRegistered());
+    {
+      BluezAgent ephemeral(agentBus);
+      ephemeral.registerWithBluez();
+    }
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+
+    d2.stop();
+    QDBusConnection::disconnectFromBus(QString::fromUtf8("applet-rereg-bus"));
+  }
 #endif
 
 } // namespace
@@ -1006,6 +1164,7 @@ int main(int argc, char** argv) {
   CHECK(::setenv("DBUS_SESSION_BUS_ADDRESS", daemon.address.c_str(), 1) == 0);
   testSniAndDbusMenuOverDbus(QString::fromStdString(daemon.address));
   testLiveDaemonIntegrationAndAgent(daemon.address);
+  testBluezAgentReregistrationOnOwnerChange(daemon.address);
 #endif
 
   (void)std::printf("test_applet_dbus: ALL PASSED\n");
