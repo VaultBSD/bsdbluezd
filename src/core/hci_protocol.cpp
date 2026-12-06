@@ -626,13 +626,13 @@ namespace bsdbluezd::hci {
       return 0x00U;
     case AgentCapability::Default:
     case AgentCapability::DisplayYesNo:
+    case AgentCapability::KeyboardDisplay:
+      // BR/EDR HCI_IO_Capability_Request_Reply only permits 0x00..0x03 (0x04 is LE SMP only).
       return 0x01U;
     case AgentCapability::KeyboardOnly:
       return 0x02U;
     case AgentCapability::NoInputNoOutput:
       return 0x03U;
-    case AgentCapability::KeyboardDisplay:
-      return 0x04U;
     }
     return 0x01U;
   }

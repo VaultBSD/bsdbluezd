@@ -969,6 +969,88 @@ namespace {
     TEST_CHECK(removedPending);
   }
 
+  void testManagerNonDefaultAgentRouting() {
+    using namespace bsdbluezd;
+    test::MockAdapterBackend backend;
+    MemoryDeviceStore store;
+    AgentRegistry agents;
+    TEST_CHECK(agents.registerAgent(":1.1", "/org/default/Agent", "KeyboardDisplay").has_value());
+    TEST_CHECK(agents.registerAgent(":1.2", "/org/client/Agent", "NoInputNoOutput").has_value());
+    TEST_CHECK(agents.selectAgent()->ownerBusName == ":1.1");
+
+    test::MockAgentClient agentClient;
+    test::MockNotifier notifier;
+    backend.m_adapters.push_back(
+        AdapterInfo{
+            .id = "hci0",
+            .netgraphNode = "ubt0hci",
+            .address = *BdAddr::parse("AA:BB:CC:DD:EE:03"),
+            .name = "ssp-hci0",
+            .powered = true,
+        }
+    );
+    BluetoothManager mgr(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr.initialize(100U).has_value());
+
+    const auto devAddr = *BdAddr::parse("04:68:74:9D:F5:04");
+    const std::string devPath = "/org/bluez/hci0/dev_04_68_74_9D_F5_04";
+    mgr.handleHciEvent("hci0", hci::EvtInquiryResult{.entries = {hci::DiscoveryEntry{.address = devAddr}}});
+
+    // 1. Non-default client ":1.2" calls Pair() after an unowned connect op; all SSP/PIN prompts and IO cap
+    //    must route to ":1.2" (/org/client/Agent), and cancelPairing must cancel on "/org/client/Agent".
+    bool connDone = false;
+    bool pairDone = false;
+    mgr.connectDeviceAsync(devPath, [&](Result<void> r) {
+      TEST_CHECK(!r.has_value());
+      connDone = true;
+    });
+    mgr.pairDeviceAsync(devPath, ":1.2", [&](Result<void> r) {
+      TEST_CHECK(!r.has_value() && r.error().code == BluezError::AuthenticationCanceled);
+      pairDone = true;
+    });
+
+    backend.m_sentCommands.clear();
+    mgr.handleHciEvent("hci0", hci::EvtIoCapabilityRequest{.address = devAddr});
+    TEST_CHECK(!backend.m_sentCommands.empty());
+    TEST_CHECK(backend.m_sentCommands.back().size() == 13U);
+    TEST_CHECK(backend.m_sentCommands.back()[10] == 0x03U); // NoInputNoOutput for ":1.2"
+
+    agentClient.setAutoReply(false, PairingReply{.accepted = true});
+    mgr.handleHciEvent("hci0", hci::EvtUserConfirmationRequest{.address = devAddr, .numericValue = 111222U});
+    TEST_CHECK(agentClient.lastAgent().ownerBusName == ":1.2");
+    TEST_CHECK(agentClient.lastAgent().objectPath == "/org/client/Agent");
+    agentClient.deliverPendingReply(PairingReply{.accepted = true});
+
+    mgr.handleHciEvent("hci0", hci::EvtUserPasskeyRequest{.address = devAddr});
+    TEST_CHECK(agentClient.lastAgent().ownerBusName == ":1.2");
+    agentClient.deliverPendingReply(PairingReply{.accepted = true, .passkey = 654321U});
+
+    mgr.handleHciEvent("hci0", hci::EvtUserPasskeyNotification{.address = devAddr, .passkey = 333444U});
+    TEST_CHECK(agentClient.lastAgent().ownerBusName == ":1.2");
+
+    mgr.handleHciEvent("hci0", hci::EvtPinCodeRequest{.address = devAddr});
+    TEST_CHECK(agentClient.lastAgent().ownerBusName == ":1.2");
+    agentClient.deliverPendingReply(PairingReply{.accepted = true, .pinCode = "1234"});
+
+    TEST_CHECK(mgr.cancelPairing(devPath).has_value());
+    TEST_CHECK(connDone && pairDone);
+    TEST_CHECK(!agentClient.canceledAgents().empty());
+    TEST_CHECK(agentClient.canceledAgents().back() == "/org/client/Agent");
+
+    // 2. Default KeyboardDisplay agent maps to BR/EDR IO Cap 0x01 (DisplayYesNo), never 0x04,
+    //    and unsolicited requests fall back to the default agent.
+    backend.m_sentCommands.clear();
+    mgr.handleHciEvent("hci0", hci::EvtIoCapabilityRequest{.address = devAddr});
+    TEST_CHECK(!backend.m_sentCommands.empty());
+    TEST_CHECK(backend.m_sentCommands.back().size() == 13U);
+    TEST_CHECK(backend.m_sentCommands.back()[10] == 0x01U);
+
+    mgr.handleHciEvent("hci0", hci::EvtUserConfirmationRequest{.address = devAddr, .numericValue = 555666U});
+    TEST_CHECK(agentClient.lastAgent().ownerBusName == ":1.1");
+    TEST_CHECK(agentClient.lastAgent().objectPath == "/org/default/Agent");
+    agentClient.deliverPendingReply(PairingReply{.accepted = true});
+  }
+
   void testBackendSdpListener() {
     class SdpSocketSyscalls final : public IFreeBsdBtSyscalls {
     public:
@@ -2396,5 +2478,6 @@ int main(int argc, char** argv) {
   testManagerPairingAndConnect(mgr, backend, agentClient, sonyAddr);
   testManagerErrorBranches();
   testManagerAdditionalEdgeCases();
+  testManagerNonDefaultAgentRouting();
   return 0;
 }

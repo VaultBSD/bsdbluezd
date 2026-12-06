@@ -126,6 +126,7 @@ namespace bsdbluezd {
     settlePendingOpsLocked(const std::string& devPath, Result<void> result, std::vector<CompletionCallback>& callbacks);
     void settleConnectOpsLocked(const std::string& devPath, std::vector<CompletionCallback>& callbacks);
     [[nodiscard]] bool hasPendingPairLocked(const std::string& devPath) const;
+    [[nodiscard]] std::string pendingOwnerHintLocked(const std::string& devPath) const;
     void dispatchEvents(const std::vector<ManagerEvent>& events);
 
     void

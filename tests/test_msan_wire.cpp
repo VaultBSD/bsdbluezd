@@ -330,11 +330,12 @@ namespace {
     TEST_CHECK(hci::iconForClassOfDevice(0x00020CU) == "phone");
     TEST_CHECK(hci::iconForClassOfDevice(0x00FF00U).empty());
 
+    TEST_CHECK(hci::capabilityToIoCap(AgentCapability::Default) == 0x01U);
     TEST_CHECK(hci::capabilityToIoCap(AgentCapability::DisplayOnly) == 0x00U);
     TEST_CHECK(hci::capabilityToIoCap(AgentCapability::DisplayYesNo) == 0x01U);
     TEST_CHECK(hci::capabilityToIoCap(AgentCapability::KeyboardOnly) == 0x02U);
     TEST_CHECK(hci::capabilityToIoCap(AgentCapability::NoInputNoOutput) == 0x03U);
-    TEST_CHECK(hci::capabilityToIoCap(AgentCapability::KeyboardDisplay) == 0x04U);
+    TEST_CHECK(hci::capabilityToIoCap(AgentCapability::KeyboardDisplay) == 0x01U);
 
     TEST_CHECK(hci::mapHciStatusToBluezError(0x04U) == BluezError::ConnectionAttemptFailed);
     TEST_CHECK(hci::mapHciStatusToBluezError(0x05U) == BluezError::AuthenticationFailed);

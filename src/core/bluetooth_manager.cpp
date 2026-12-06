@@ -1245,6 +1245,7 @@ namespace bsdbluezd {
     std::vector<CompletionCallback> callbacks;
     std::string adapterId;
     BdAddr addr{};
+    std::string ownerHint;
     {
       const std::scoped_lock lock(m_mutex);
       const auto dit = m_devicesByPath.find(std::string(devicePath));
@@ -1257,14 +1258,14 @@ namespace bsdbluezd {
       }
       adapterId = ait->second.state.id;
       addr = dit->second.address;
-      m_pendingSspDevices.erase(std::string(devicePath));
-      settlePendingOpsLocked(
-          std::string(devicePath), makeError(BluezError::AuthenticationCanceled, "pairing canceled"), callbacks
-      );
+      const std::string dpath(devicePath);
+      m_pendingSspDevices.erase(dpath);
+      ownerHint = pendingOwnerHintLocked(dpath);
+      settlePendingOpsLocked(dpath, makeError(BluezError::AuthenticationCanceled, "pairing canceled"), callbacks);
     }
 
     std::ignore = m_backend.cancelPairing(adapterId, addr);
-    if (const auto agent = m_agents.selectAgent()) {
+    if (const auto agent = m_agents.selectAgent(ownerHint)) {
       m_agentClient.cancel(*agent);
     }
     for (auto& cb : callbacks) {
@@ -1711,6 +1712,19 @@ namespace bsdbluezd {
     return std::ranges::any_of(it->second, [](const PendingOp& op) { return op.isPair; });
   }
 
+  std::string BluetoothManager::pendingOwnerHintLocked(const std::string& devPath) const {
+    const auto it = m_pendingOps.find(devPath);
+    if (it == m_pendingOps.end()) {
+      return {};
+    }
+    for (const auto& op : it->second) {
+      if (!op.initiatorSender.empty()) {
+        return op.initiatorSender;
+      }
+    }
+    return {};
+  }
+
   void BluetoothManager::dispatchEvents(const std::vector<ManagerEvent>& events) {
     for (const auto& ev : events) {
       m_notifier.notify(ev);
@@ -1979,19 +1993,15 @@ namespace bsdbluezd {
                 onDisconnectionCompleteLocked(adapter, ev, events, callbacks, stoppedAudioAddr);
               },
               [&](const hci::EvtIoCapabilityRequest& ev) {
-                std::string ownerHint;
                 const std::string dpath = deviceObjectPath(adapter.state.path, ev.address);
-                if (const auto pit = m_pendingOps.find(dpath); pit != m_pendingOps.end() && !pit->second.empty()) {
-                  ownerHint = pit->second.front().initiatorSender;
-                }
-                const auto agent = m_agents.selectAgent(ownerHint);
+                const auto agent = m_agents.selectAgent(pendingOwnerHintLocked(dpath));
                 const std::uint8_t ioCap =
                     agent.has_value() ? hci::capabilityToIoCap(agent->capability) : static_cast<std::uint8_t>(0x03U);
                 immediateHciReply = hci::buildIoCapReplyCmd(ev.address, ioCap, 0x04U);
               },
               [&](const hci::EvtUserConfirmationRequest& ev) {
                 const std::string dpath = deviceObjectPath(adapter.state.path, ev.address);
-                if (const auto agent = m_agents.selectAgent()) {
+                if (const auto agent = m_agents.selectAgent(pendingOwnerHintLocked(dpath))) {
                   m_pendingSspDevices.insert(dpath);
                   pendingAgentDispatch = AgentDispatch{
                       .agent = *agent,
@@ -2008,7 +2018,7 @@ namespace bsdbluezd {
               },
               [&](const hci::EvtUserPasskeyRequest& ev) {
                 const std::string dpath = deviceObjectPath(adapter.state.path, ev.address);
-                if (const auto agent = m_agents.selectAgent()) {
+                if (const auto agent = m_agents.selectAgent(pendingOwnerHintLocked(dpath))) {
                   pendingAgentDispatch = AgentDispatch{
                       .agent = *agent,
                       .req = PairingRequest{.kind = PairingKind::Passkey, .devicePath = dpath},
@@ -2021,7 +2031,7 @@ namespace bsdbluezd {
               },
               [&](const hci::EvtUserPasskeyNotification& ev) {
                 const std::string dpath = deviceObjectPath(adapter.state.path, ev.address);
-                if (const auto agent = m_agents.selectAgent()) {
+                if (const auto agent = m_agents.selectAgent(pendingOwnerHintLocked(dpath))) {
                   pendingAgentDispatch = AgentDispatch{
                       .agent = *agent,
                       .req =
@@ -2038,7 +2048,7 @@ namespace bsdbluezd {
               },
               [&](const hci::EvtPinCodeRequest& ev) {
                 const std::string dpath = deviceObjectPath(adapter.state.path, ev.address);
-                if (const auto agent = m_agents.selectAgent()) {
+                if (const auto agent = m_agents.selectAgent(pendingOwnerHintLocked(dpath))) {
                   pendingAgentDispatch = AgentDispatch{
                       .agent = *agent,
                       .req = PairingRequest{.kind = PairingKind::PinCode, .devicePath = dpath},

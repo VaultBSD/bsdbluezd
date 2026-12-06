@@ -113,6 +113,16 @@ namespace bsdbluezd::test {
       return m_requests.size();
     }
 
+    [[nodiscard]] AgentRegistration lastAgent() const {
+      const std::scoped_lock lock(m_mutex);
+      return m_lastAgent;
+    }
+
+    [[nodiscard]] std::vector<std::string> canceledAgents() const {
+      const std::scoped_lock lock(m_mutex);
+      return m_canceled;
+    }
+
   private:
     mutable std::mutex m_mutex;
     bool m_autoReply = true;
