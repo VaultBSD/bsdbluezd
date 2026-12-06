@@ -109,7 +109,7 @@ namespace {
 
   void testDefaultRecordsAndSearch() {
     SdpServer srv;
-    TEST_CHECK(srv.records().size() == 4U);
+    TEST_CHECK(srv.records().size() == 6U);
 
     // 1. Search for Handsfree Audio Gateway (0x111F) via UUID16, UUID32, and UUID128.
     const std::array<std::uint8_t, 16> hfpAgUuid128 = {
@@ -133,19 +133,21 @@ namespace {
       TEST_CHECK(resp[13] == 0x00U); // ContinuationState = 0
     }
 
-    // 2. Search for PublicBrowseRoot (0x1002) matches all 4 default records; maxRecords=2 caps at 2.
+    // 2. Search for PublicBrowseRoot (0x1002) matches all 6 default records; maxRecords=2 caps at 2.
     {
       const std::array<std::vector<std::uint8_t>, 1> pat = {SdpServer::encodeUuid16(0x1002U)};
       const auto reqAll =
           makeRequestPdu(SdpPduId::ServiceSearchRequest, 0x0102U, makeServiceSearchParams(pat, 10U, {}));
       const auto respAll = srv.handlePdu(reqAll);
       TEST_CHECK(respAll[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchResponse));
-      TEST_CHECK(readBe16(respAll, 5U) == 4U);
-      TEST_CHECK(readBe16(respAll, 7U) == 4U);
+      TEST_CHECK(readBe16(respAll, 5U) == 6U);
+      TEST_CHECK(readBe16(respAll, 7U) == 6U);
       TEST_CHECK(readBe32(respAll, 9U) == 0x00010000U);
       TEST_CHECK(readBe32(respAll, 13U) == 0x00010001U);
       TEST_CHECK(readBe32(respAll, 17U) == 0x00010002U);
       TEST_CHECK(readBe32(respAll, 21U) == 0x00010003U);
+      TEST_CHECK(readBe32(respAll, 25U) == 0x00010004U);
+      TEST_CHECK(readBe32(respAll, 29U) == 0x00010005U);
 
       const auto reqCap = makeRequestPdu(SdpPduId::ServiceSearchRequest, 0x0103U, makeServiceSearchParams(pat, 2U, {}));
       const auto respCap = srv.handlePdu(reqCap);
@@ -182,7 +184,7 @@ namespace {
     const auto chunk1 =
         srv.handlePdu(makeRequestPdu(SdpPduId::ServiceSearchRequest, 0x0106U, makeServiceSearchParams(pat, 10U, {})));
     TEST_CHECK(chunk1[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchResponse));
-    TEST_CHECK(readBe16(chunk1, 5U) == 4U);
+    TEST_CHECK(readBe16(chunk1, 5U) == 6U);
     TEST_CHECK(readBe16(chunk1, 7U) == 2U);
     TEST_CHECK(readBe32(chunk1, 9U) == 0x00010000U);
     TEST_CHECK(readBe32(chunk1, 13U) == 0x00010001U);
@@ -194,11 +196,23 @@ namespace {
         makeRequestPdu(SdpPduId::ServiceSearchRequest, 0x0107U, makeServiceSearchParams(pat, 10U, contSpan))
     );
     TEST_CHECK(chunk2[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchResponse));
-    TEST_CHECK(readBe16(chunk2, 5U) == 4U);
+    TEST_CHECK(readBe16(chunk2, 5U) == 6U);
     TEST_CHECK(readBe16(chunk2, 7U) == 2U);
     TEST_CHECK(readBe32(chunk2, 9U) == 0x00010002U);
     TEST_CHECK(readBe32(chunk2, 13U) == 0x00010003U);
-    TEST_CHECK(chunk2[17] == 0x00U);
+    const std::uint8_t contLen2 = chunk2[17];
+    TEST_CHECK(contLen2 == 8U);
+    const std::span<const std::uint8_t> contSpan2(chunk2.data() + 18U, contLen2);
+
+    const auto chunk3 = srv.handlePdu(
+        makeRequestPdu(SdpPduId::ServiceSearchRequest, 0x0108U, makeServiceSearchParams(pat, 10U, contSpan2))
+    );
+    TEST_CHECK(chunk3[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchResponse));
+    TEST_CHECK(readBe16(chunk3, 5U) == 6U);
+    TEST_CHECK(readBe16(chunk3, 7U) == 2U);
+    TEST_CHECK(readBe32(chunk3, 9U) == 0x00010004U);
+    TEST_CHECK(readBe32(chunk3, 13U) == 0x00010005U);
+    TEST_CHECK(chunk3[17] == 0x00U);
   }
 
   void testServiceAttributeAndContinuation() {
@@ -613,6 +627,111 @@ namespace {
     TEST_CHECK(emptySrv.records().empty());
   }
 
+  void testAvrcpTargetAndControllerRecords() {
+    SdpServer srv;
+
+    const std::vector<std::uint8_t> l2capAvctp = SdpServer::encodeDes({
+        SdpServer::encodeUuid16(0x0100U),
+        SdpServer::encodeUint16(0x0017U),
+    });
+    const std::vector<std::uint8_t> avctpVer = SdpServer::encodeDes({
+        SdpServer::encodeUuid16(0x0017U),
+        SdpServer::encodeUint16(0x0104U),
+    });
+    const std::vector<std::uint8_t> avrcpProfile = SdpServer::encodeDes({
+        SdpServer::encodeUuid16(0x110EU),
+        SdpServer::encodeUint16(0x0105U),
+    });
+    const std::array<std::uint8_t, 6> featuresTarget = {0x09U, 0x03U, 0x11U, 0x09U, 0x00U, 0x01U};
+    const std::array<std::uint8_t, 6> featuresController = {0x09U, 0x03U, 0x11U, 0x09U, 0x00U, 0x02U};
+    const std::array<std::vector<std::uint8_t>, 1> allRange = {SdpServer::encodeUint32(0x0000FFFFU)};
+
+    // 1. Exact wire PDU AirPods Pro 2 sent to query AVRCP Target (0x110C):
+    //    ServiceSearchRequest with pattern DES{ UUID16(0x110C) } = 35 03 19 11 0c
+    const std::array<std::uint8_t, 13> airpodsSearch0x110c = {
+        0x02U, 0x00U, 0x01U, 0x00U, 0x08U, 0x35U, 0x03U, 0x19U, 0x11U, 0x0CU, 0x00U, 0x0AU, 0x00U,
+    };
+    const auto search110cResp = srv.handlePdu(airpodsSearch0x110c);
+    TEST_CHECK(search110cResp.size() == 14U);
+    TEST_CHECK(search110cResp[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchResponse));
+    TEST_CHECK(readBe16(search110cResp, 5U) == 1U);
+    TEST_CHECK(readBe16(search110cResp, 7U) == 1U);
+    TEST_CHECK(readBe32(search110cResp, 9U) == 0x00010004U);
+    TEST_CHECK(search110cResp[13] == 0x00U);
+
+    // 2. Exact wire ServiceSearchAttributeRequest with pattern 35 03 19 11 0c -> record 0x00010004 attributes.
+    const std::array<std::uint8_t, 20> airpodsSearchAttr0x110c = {
+        0x06U, 0x00U, 0x02U, 0x00U, 0x0FU, 0x35U, 0x03U, 0x19U, 0x11U, 0x0CU,
+        0xFFU, 0xFFU, 0x35U, 0x05U, 0x0AU, 0x00U, 0x00U, 0xFFU, 0xFFU, 0x00U,
+    };
+    const auto attr110cResp = srv.handlePdu(airpodsSearchAttr0x110c);
+    TEST_CHECK(attr110cResp[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchAttributeResponse));
+    TEST_CHECK(readBe16(attr110cResp, 1U) == 0x0002U);
+    const std::uint16_t attr110cBytes = readBe16(attr110cResp, 5U);
+    TEST_CHECK(attr110cResp.size() == 7U + attr110cBytes + 1U);
+    TEST_CHECK(attr110cResp.back() == 0x00U);
+    const std::span<const std::uint8_t> attr110cSpan(attr110cResp.data() + 7U, attr110cBytes);
+    const std::array<std::uint8_t, 8> targetHandleAttr = {0x09U, 0x00U, 0x00U, 0x0AU, 0x00U, 0x01U, 0x00U, 0x04U};
+    TEST_CHECK(containsSubseq(attr110cSpan, targetHandleAttr));
+    TEST_CHECK(containsSubseq(attr110cSpan, SdpServer::encodeUuid16(0x110CU)));
+    TEST_CHECK(containsSubseq(attr110cSpan, l2capAvctp));
+    TEST_CHECK(containsSubseq(attr110cSpan, avctpVer));
+    TEST_CHECK(containsSubseq(attr110cSpan, avrcpProfile));
+    TEST_CHECK(containsSubseq(attr110cSpan, SdpServer::encodeText("A/V Remote Control Target")));
+    TEST_CHECK(containsSubseq(attr110cSpan, featuresTarget));
+    TEST_CHECK(!containsSubseq(attr110cSpan, featuresController));
+
+    // 3. Query 0x110E via ServiceSearchRequest -> matches both 0x00010004 (profile 0x110E) and 0x00010005.
+    const std::array<std::vector<std::uint8_t>, 1> pat110e = {SdpServer::encodeUuid16(0x110EU)};
+    const auto search110eResp = srv.handlePdu(
+        makeRequestPdu(SdpPduId::ServiceSearchRequest, 0x0401U, makeServiceSearchParams(pat110e, 10U, {}))
+    );
+    TEST_CHECK(search110eResp[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchResponse));
+    TEST_CHECK(readBe16(search110eResp, 5U) == 2U);
+    TEST_CHECK(readBe16(search110eResp, 7U) == 2U);
+    TEST_CHECK(readBe32(search110eResp, 9U) == 0x00010004U);
+    TEST_CHECK(readBe32(search110eResp, 13U) == 0x00010005U);
+    TEST_CHECK(search110eResp[17] == 0x00U);
+
+    // 4. Query 0x110E via ServiceSearchAttributeRequest -> returns both records with expected attributes.
+    const auto attr110eResp = srv.handlePdu(makeRequestPdu(
+        SdpPduId::ServiceSearchAttributeRequest, 0x0402U, makeServiceSearchAttrParams(pat110e, 0xFFFFU, allRange, {})
+    ));
+    TEST_CHECK(attr110eResp[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchAttributeResponse));
+    const std::span<const std::uint8_t> attr110eSpan(attr110eResp.data() + 7U, readBe16(attr110eResp, 5U));
+    TEST_CHECK(containsSubseq(attr110eSpan, SdpServer::encodeText("A/V Remote Control Target")));
+    TEST_CHECK(containsSubseq(attr110eSpan, SdpServer::encodeText("A/V Remote Control")));
+    TEST_CHECK(containsSubseq(attr110eSpan, featuresTarget));
+    TEST_CHECK(containsSubseq(attr110eSpan, featuresController));
+
+    // 5. Query 0x110F via ServiceSearchRequest and ServiceSearchAttributeRequest -> matches 0x00010005 only.
+    const std::array<std::vector<std::uint8_t>, 1> pat110f = {SdpServer::encodeUuid16(0x110FU)};
+    const auto search110fResp = srv.handlePdu(
+        makeRequestPdu(SdpPduId::ServiceSearchRequest, 0x0403U, makeServiceSearchParams(pat110f, 10U, {}))
+    );
+    TEST_CHECK(search110fResp[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchResponse));
+    TEST_CHECK(readBe16(search110fResp, 5U) == 1U);
+    TEST_CHECK(readBe16(search110fResp, 7U) == 1U);
+    TEST_CHECK(readBe32(search110fResp, 9U) == 0x00010005U);
+    TEST_CHECK(search110fResp[13] == 0x00U);
+
+    const auto attr110fResp = srv.handlePdu(makeRequestPdu(
+        SdpPduId::ServiceSearchAttributeRequest, 0x0404U, makeServiceSearchAttrParams(pat110f, 0xFFFFU, allRange, {})
+    ));
+    TEST_CHECK(attr110fResp[0] == static_cast<std::uint8_t>(SdpPduId::ServiceSearchAttributeResponse));
+    const std::span<const std::uint8_t> attr110fSpan(attr110fResp.data() + 7U, readBe16(attr110fResp, 5U));
+    const std::array<std::uint8_t, 8> ctrlHandleAttr = {0x09U, 0x00U, 0x00U, 0x0AU, 0x00U, 0x01U, 0x00U, 0x05U};
+    TEST_CHECK(containsSubseq(attr110fSpan, ctrlHandleAttr));
+    TEST_CHECK(containsSubseq(attr110fSpan, SdpServer::encodeUuid16(0x110EU)));
+    TEST_CHECK(containsSubseq(attr110fSpan, SdpServer::encodeUuid16(0x110FU)));
+    TEST_CHECK(containsSubseq(attr110fSpan, l2capAvctp));
+    TEST_CHECK(containsSubseq(attr110fSpan, avctpVer));
+    TEST_CHECK(containsSubseq(attr110fSpan, avrcpProfile));
+    TEST_CHECK(containsSubseq(attr110fSpan, SdpServer::encodeText("A/V Remote Control")));
+    TEST_CHECK(containsSubseq(attr110fSpan, featuresController));
+    TEST_CHECK(!containsSubseq(attr110fSpan, featuresTarget));
+  }
+
 } // namespace
 
 int main() {
@@ -620,5 +739,6 @@ int main() {
   testServiceAttributeAndContinuation();
   testBluezServiceSearchAttributeQueryAndChunking();
   testErrorsAndCustomRecords();
+  testAvrcpTargetAndControllerRecords();
   return 0;
 }

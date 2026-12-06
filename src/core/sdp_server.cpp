@@ -650,6 +650,47 @@ namespace bsdbluezd {
             },
         }
     );
+
+    const auto avrcpProto = buildDesFromParts({
+        buildDesFromParts({encodeUuid16(0x0100U), encodeUint16(0x0017U)}),
+        buildDesFromParts({encodeUuid16(0x0017U), encodeUint16(0x0104U)}),
+    });
+    const auto avrcpProfile = buildDesFromParts({buildDesFromParts({encodeUuid16(0x110EU), encodeUint16(0x0105U)})});
+
+    // 0x00010004: A/V Remote Control Target (0x110C)
+    addRecord(
+        SdpServiceRecord{
+            .handle = 0x00010004U,
+            .attributes = {
+                SdpAttribute{.id = 0x0001U, .encodedValue = buildDesFromParts({encodeUuid16(0x110CU)})},
+                SdpAttribute{.id = 0x0004U, .encodedValue = avrcpProto},
+                SdpAttribute{.id = 0x0005U, .encodedValue = publicBrowse},
+                SdpAttribute{.id = 0x0006U, .encodedValue = langBase},
+                SdpAttribute{.id = 0x0009U, .encodedValue = avrcpProfile},
+                SdpAttribute{.id = 0x0100U, .encodedValue = encodeText("A/V Remote Control Target")},
+                SdpAttribute{.id = 0x0311U, .encodedValue = encodeUint16(0x0001U)},
+            },
+        }
+    );
+
+    // 0x00010005: A/V Remote Control Controller (0x110E + 0x110F)
+    addRecord(
+        SdpServiceRecord{
+            .handle = 0x00010005U,
+            .attributes = {
+                SdpAttribute{
+                    .id = 0x0001U,
+                    .encodedValue = buildDesFromParts({encodeUuid16(0x110EU), encodeUuid16(0x110FU)}),
+                },
+                SdpAttribute{.id = 0x0004U, .encodedValue = avrcpProto},
+                SdpAttribute{.id = 0x0005U, .encodedValue = publicBrowse},
+                SdpAttribute{.id = 0x0006U, .encodedValue = langBase},
+                SdpAttribute{.id = 0x0009U, .encodedValue = avrcpProfile},
+                SdpAttribute{.id = 0x0100U, .encodedValue = encodeText("A/V Remote Control")},
+                SdpAttribute{.id = 0x0311U, .encodedValue = encodeUint16(0x0002U)},
+            },
+        }
+    );
   }
 
   std::vector<std::uint8_t> SdpServer::handlePdu(std::span<const std::uint8_t> request) const {
