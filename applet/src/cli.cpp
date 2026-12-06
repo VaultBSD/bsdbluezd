@@ -38,6 +38,10 @@ namespace bsdbluez::applet {
              "Start hidden in system tray (default)"
       )
           ->trigger_on_parse();
+      app.add_flag(
+          "--applet", cfg.appletMode,
+          "Run in persistent tray applet mode (start hidden in tray; Quit button hides to tray instead of exiting)"
+      );
       app.add_flag("-V,--version", cfg.showVersion, "Show version and exit");
       app.add_flag("-h,--help", cfg.showHelp, "Show this help text and exit");
     }
@@ -81,6 +85,10 @@ namespace bsdbluez::applet {
       app.parse(static_cast<int>(cleanArgv.size()), cleanArgv.data());
     } catch (const CLI::ParseError& ex) {
       return std::unexpected(AppletError{ex.what()});
+    }
+
+    if (cfg.appletMode && !cfg.startWindow && !cfg.trayOnly) {
+      cfg.trayOnly = true;
     }
 
     if (busOpt.has_value()) {

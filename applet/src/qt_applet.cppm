@@ -896,6 +896,12 @@ namespace bsdbluez::applet {
     /// @brief Configure whether window close hides to tray (false) or quits (true).
     void setQuitOnClose(bool quitOnClose) noexcept { m_quitOnClose = quitOnClose; }
 
+    /// @brief Configure persistent tray applet mode (Quit button and window close hide to tray instead of exiting).
+    void setAppletMode(bool appletMode) noexcept { m_appletMode = appletMode; }
+
+    /// @brief Return whether persistent tray applet mode is enabled.
+    [[nodiscard]] bool appletMode() const noexcept { return m_appletMode; }
+
     /// @brief Number of device rows currently shown in the Connected Devices section.
     [[nodiscard]] int connectedRowCount() const;
 
@@ -966,6 +972,7 @@ namespace bsdbluez::applet {
     static void clearLayout(QVBoxLayout* layout);
 
     bool m_quitOnClose = false;
+    bool m_appletMode = false;
     bool m_updatingControls = false;
     bool m_isDiscovering = false;
     bool m_bannerIsError = false;

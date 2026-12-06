@@ -60,6 +60,7 @@ int main(int argc, char** argv) noexcept {
     SniService sni(&model, sessionBus);
     DbusMenuService menu(&model, sessionBus);
     MainWindow window(false);
+    window.setAppletMode(cfg->appletMode);
     PulseAudioRouter audioRouter;
     AppletController controller(&model, &client, &agent, &sni, &menu, &window, &audioRouter);
 

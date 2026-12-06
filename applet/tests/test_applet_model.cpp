@@ -28,6 +28,7 @@ namespace {
 
   void testCliParsing() {
     CHECK(appletUsageText().contains("bsdbluez-applet"));
+    CHECK(appletUsageText().contains("--applet"));
 
     {
       const std::array<const char*, 1> args{"bsdbluez-applet"};
@@ -36,6 +37,7 @@ namespace {
       CHECK(cfg->bluezBus == BusMode::System);
       CHECK(!cfg->startWindow);
       CHECK(!cfg->trayOnly);
+      CHECK(!cfg->appletMode);
       CHECK(!cfg->showHelp);
       CHECK(!cfg->showVersion);
     }
@@ -117,6 +119,38 @@ namespace {
       const std::array<const char*, 2> args{"bsdbluez-applet", "--bus=bogus"};
       const auto cfg = parseAppletArgs(args);
       CHECK(!cfg.has_value());
+    }
+    {
+      const std::array<const char*, 2> args{"bsdbluez-applet", "--applet"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->appletMode);
+      CHECK(cfg->trayOnly);
+      CHECK(!cfg->startWindow);
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "--applet", "--window"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->appletMode);
+      CHECK(cfg->startWindow);
+      CHECK(!cfg->trayOnly);
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "--window", "--applet"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->appletMode);
+      CHECK(cfg->startWindow);
+      CHECK(!cfg->trayOnly);
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "--applet", "--tray-only"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->appletMode);
+      CHECK(cfg->trayOnly);
+      CHECK(!cfg->startWindow);
     }
     {
       const std::array<const char*, 2> args{"bsdbluez-applet", "--unknown-flag"};

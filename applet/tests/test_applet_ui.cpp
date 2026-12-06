@@ -453,11 +453,57 @@ namespace {
     QApplication::sendEvent(&window, &closeEv);
     CHECK(!window.isVisible());
     MainWindow quitWin(true);
+    CHECK(!quitWin.appletMode());
     int winQuit = 0;
     QObject::connect(&quitWin, &MainWindow::quitRequested, &quitWin, [&] { ++winQuit; });
     quitWin.show();
     QApplication::sendEvent(&quitWin, &closeEv);
     CHECK(winQuit == 1);
+
+    const auto findQuitButton = [](const MainWindow& w) -> QPushButton* {
+      for (auto* btn : w.findChildren<QPushButton*>()) {
+        if (btn != nullptr && btn->text() == QString::fromUtf8("Quit")) {
+          return btn;
+        }
+      }
+      return nullptr;
+    };
+
+    // MainWindow appletMode UI tests: Quit button & closeEvent hide to tray instead of emitting quitRequested.
+    {
+      MainWindow appletWin(false);
+      int appletWinQuit = 0;
+      QObject::connect(&appletWin, &MainWindow::quitRequested, &appletWin, [&] { ++appletWinQuit; });
+      QPushButton* quitBtn = findQuitButton(appletWin);
+      CHECK(quitBtn != nullptr);
+
+      // Default appletMode == false: clicking Quit emits quitRequested once.
+      appletWin.setAppletMode(false);
+      CHECK(!appletWin.appletMode());
+      appletWin.show();
+      CHECK(appletWin.isVisible());
+      quitBtn->click();
+      CHECK(appletWinQuit == 1);
+
+      // With appletMode == true: clicking Quit hides window and emits quitRequested 0 times.
+      appletWin.setAppletMode(true);
+      CHECK(appletWin.appletMode());
+      appletWin.show();
+      CHECK(appletWin.isVisible());
+      quitBtn->click();
+      CHECK(!appletWin.isVisible());
+      CHECK(appletWinQuit == 1);
+
+      // With appletMode == true and quitOnClose == true: closing window hides it and emits quitRequested 0 times.
+      appletWin.setQuitOnClose(true);
+      appletWin.show();
+      CHECK(appletWin.isVisible());
+      QCloseEvent appletCloseEv;
+      QApplication::sendEvent(&appletWin, &appletCloseEv);
+      CHECK(!appletWin.isVisible());
+      CHECK(!appletCloseEv.isAccepted());
+      CHECK(appletWinQuit == 1);
+    }
     controller.toggleWindow();
     CHECK(window.isVisible());
     controller.toggleWindow();
@@ -516,7 +562,9 @@ namespace {
     p2.start(QString::fromUtf8(BSDBLUEZD_APPLET_BIN), {QString::fromUtf8("--help")});
     CHECK(p2.waitForFinished(5000));
     CHECK(p2.exitCode() == 0);
-    CHECK(p2.readAllStandardOutput().contains("--tray-only"));
+    const QByteArray helpOut = p2.readAllStandardOutput();
+    CHECK(helpOut.contains("--tray-only"));
+    CHECK(helpOut.contains("--applet"));
 
     QProcess p3;
     p3.start(QString::fromUtf8(BSDBLUEZD_APPLET_BIN), {QString::fromUtf8("--unknown-option")});

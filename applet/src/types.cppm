@@ -140,6 +140,7 @@ namespace bsdbluez::applet {
     BusMode bluezBus = BusMode::System; ///< Bus where org.bluez lives.
     bool startWindow = false;           ///< Open manager window immediately on launch.
     bool trayOnly = false;              ///< Start minimized to tray without initial window.
+    bool appletMode = false;            ///< Run in persistent tray applet mode (Quit button hides to tray).
     bool showHelp = false;              ///< Print help text and exit cleanly.
     bool showVersion = false;           ///< Print version string and exit cleanly.
 

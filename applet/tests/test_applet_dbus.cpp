@@ -940,6 +940,39 @@ namespace {
     }
     CHECK(exited);
 
+    // Also verify --applet mode starts cleanly on session bus and exits cleanly via DBusMenu Quit!
+    QProcess appletModeProc;
+    appletModeProc.setProcessEnvironment(procEnv);
+    appletModeProc.start(
+        QString::fromUtf8(BSDBLUEZD_APPLET_BIN), {QString::fromUtf8("--bus=session"), QString::fromUtf8("--applet")}
+    );
+    CHECK(appletModeProc.waitForStarted(3000));
+    QString procAppletSniSvc;
+    CHECK(waitUntil([&] {
+      const auto all = testPeer.interface()->registeredServiceNames().value();
+      for (const QString& s : all) {
+        if (s.startsWith(QString::fromUtf8("org.kde.StatusNotifierItem-")) && s != sni.serviceName()) {
+          procAppletSniSvc = s;
+          return true;
+        }
+      }
+      return false;
+    }));
+    QDBusMessage appletQuitEv = QDBusMessage::createMethodCall(
+        procAppletSniSvc, QString::fromUtf8("/MenuBar"), QString::fromUtf8("com.canonical.dbusmenu"),
+        QString::fromUtf8("Event")
+    );
+    appletQuitEv << qint32{10} << QString::fromUtf8("clicked") << QVariant::fromValue(QDBusVariant(0)) << quint32{0};
+    const QDBusMessage appletQuitRep = callAsync(testPeer, appletQuitEv, 3000);
+    CHECK(appletQuitRep.type() == QDBusMessage::ReplyMessage);
+    const bool appletExited = waitUntil([&] { return appletModeProc.state() == QProcess::NotRunning; });
+    if (!appletExited) {
+      appletModeProc.kill();
+      appletModeProc.waitForFinished(1000);
+    }
+    CHECK(appletExited);
+    CHECK(appletModeProc.exitCode() == 0);
+
     // Test daemon vanishing cleanly triggers daemonAvailabilityChanged(false) -> unregisterFromBluez.
     pumpTimer.stop();
     daemonSvc.detach();

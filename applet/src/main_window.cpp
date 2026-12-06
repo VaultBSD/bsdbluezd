@@ -771,7 +771,13 @@ namespace bsdbluez::applet {
     footer->addWidget(hideBtn);
 
     auto* quitBtn = new QPushButton(QString::fromUtf8("Quit"), central);
-    connect(quitBtn, &QPushButton::clicked, this, &MainWindow::quitRequested);
+    connect(quitBtn, &QPushButton::clicked, this, [this] {
+      if (m_appletMode) {
+        hide();
+      } else {
+        Q_EMIT quitRequested();
+      }
+    });
     footer->addWidget(quitBtn);
     root->addLayout(footer);
 
@@ -1032,7 +1038,7 @@ namespace bsdbluez::applet {
   }
 
   void MainWindow::closeEvent(QCloseEvent* event) {
-    if (m_quitOnClose) {
+    if (!m_appletMode && m_quitOnClose) {
       Q_EMIT quitRequested();
       event->accept();
       return;

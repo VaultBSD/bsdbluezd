@@ -9,6 +9,7 @@
 .Nm
 .Op Fl -bus Ar system Ns | Ns Ar session
 .Op Fl -window | -tray-only
+.Op Fl -applet
 .Op Fl V | -version
 .Op Fl h | -help
 .Sh DESCRIPTION
@@ -40,6 +41,9 @@ is hosted.
 Show the Bluetooth Manager window immediately at startup.
 .It Fl -tray-only
 Start hidden in the system tray (default).
+.It Fl -applet
+Run in persistent tray applet mode (start hidden in tray; Quit button hides to
+tray instead of exiting).
 .It Fl V , Fl -version
 Print version information and exit.
 .It Fl h , Fl -help

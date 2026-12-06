@@ -36,7 +36,7 @@ A modern C++23 FreeBSD Bluetooth daemon (**`bsdbluezd`**) implementing the **`or
 Built with `-Dapplet=true`, `bsdbluez-applet` is structured entirely with C++20 modules across three layers:
 
 - **`bsdbluez.applet.types` (`applet/src/types.cppm`, `applet/src/cli.cpp`)**
-  - Pure C++23 domain snapshots (`AdapterSnapshot`, `DeviceSnapshot`, `PairingPrompt`, `MenuNode`), CLI11 (`CLI::App`) parser (`--bus system|session`, `--window`, `--tray-only`, `-V`/`--version`, `-h`/`--help`) in module implementation unit `applet/src/cli.cpp`, strict D-Bus object path validation (`isValidObjectPath`), and UTF-8/C0/C1/bidi display text sanitizer (`sanitizeDisplayText`).
+  - Pure C++23 domain snapshots (`AdapterSnapshot`, `DeviceSnapshot`, `PairingPrompt`, `MenuNode`), CLI11 (`CLI::App`) parser (`--bus system|session`, `--window`, `--tray-only`, `--applet`, `-V`/`--version`, `-h`/`--help`) in module implementation unit `applet/src/cli.cpp`, strict D-Bus object path validation (`isValidObjectPath`), and UTF-8/C0/C1/bidi display text sanitizer (`sanitizeDisplayText`).
 - **`bsdbluez.applet.model` (`applet/src/model.cppm`)**
   - Pure C++23 `AppletStateModel` managing adapter/device state, visual tray states (`Unavailable`, `Disabled`, `Ready`, `Discovering`, `Connected`), tooltip composition, and stable-ID `com.canonical.dbusmenu` trees.
 - **`bsdbluez.applet.qt` (`applet/src/qt_applet.cppm` + `applet/src/*.cpp`)**
