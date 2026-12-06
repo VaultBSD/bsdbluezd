@@ -45,6 +45,10 @@ namespace bsdbluezd {
     AudioQuality quality = AudioQuality::High;
     /// @brief Requested output sample rate in Hz.
     std::uint32_t sampleRate = 48000U;
+    /// @brief Keep `bta2dpd` running concurrently when the device supports A2DP sink.
+    bool enableA2dp = false;
+    /// @brief Keep `bthfpd` running concurrently when the device supports HFP HF.
+    bool enableHfp = false;
 
     bool operator==(const AudioSessionRequest&) const = default;
   };

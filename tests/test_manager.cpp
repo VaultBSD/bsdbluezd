@@ -21,7 +21,9 @@
 
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
 #include <csignal>
+#include <cstdio>
 #include <fcntl.h>
+#include <fstream>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
@@ -978,10 +980,11 @@ namespace {
       TEST_CHECK(
           a2dpArgs
           == (std::vector<std::string>{
-              "/usr/local/sbin/bta2dpd", "-f", "-k", "-u", "ubt0hci", "-d", "6C:12:70:1E:F8:90", "-c", "aac", "-q",
-              "high", "-r", "48000", "-n", "dsp.bta2dp", "-s", "/var/run/bsdbluezd-a2dp.state", "-v"
+              "/usr/local/sbin/bta2dpd", "-f", "-u", "ubt0hci", "-d", "6C:12:70:1E:F8:90", "-c", "aac", "-q", "high",
+              "-r", "48000", "-n", "dsp.bta2dp", "-s", "/var/run/bsdbluezd-a2dp.state", "-v"
           })
       );
+      TEST_CHECK(std::ranges::find(a2dpArgs, "-k") == a2dpArgs.end());
 
       const auto sbcArgs = FreeBsdNetgraphBackend::buildAudioDaemonArgs(
           "ubt0hci", "ubt0", "6C:12:70:1E:F8:90",
@@ -996,8 +999,8 @@ namespace {
       TEST_CHECK(
           sbcArgs
           == (std::vector<std::string>{
-              "/usr/local/sbin/bta2dpd", "-f", "-k", "-u", "ubt0hci", "-d", "6C:12:70:1E:F8:90", "-c", "sbc", "-q",
-              "medium", "-r", "44100", "-n", "dsp.bta2dp", "-s", "/var/run/bsdbluezd-a2dp.state"
+              "/usr/local/sbin/bta2dpd", "-f", "-u", "ubt0hci", "-d", "6C:12:70:1E:F8:90", "-c", "sbc", "-q", "medium",
+              "-r", "44100", "-n", "dsp.bta2dp", "-s", "/var/run/bsdbluezd-a2dp.state"
           })
       );
 
@@ -1014,10 +1017,11 @@ namespace {
       TEST_CHECK(
           hfpArgs
           == (std::vector<std::string>{
-              "/usr/local/sbin/bthfpd", "-f", "-k", "-u", "ubt0hci", "-b", "ubt0", "-d", "6C:12:70:1E:F8:90", "-p",
-              "auto", "-c", "cvsd", "-n", "dsp.bthfp"
+              "/usr/local/sbin/bthfpd", "-f", "-u", "ubt0hci", "-b", "ubt0", "-d", "6C:12:70:1E:F8:90", "-p", "auto",
+              "-c", "cvsd", "-n", "dsp.bthfp"
           })
       );
+      TEST_CHECK(std::ranges::find(hfpArgs, "-k") == hfpArgs.end());
 
       const auto hfpMsbcVerboseArgs = FreeBsdNetgraphBackend::buildAudioDaemonArgs(
           "ubt0hci", "ubt0", "6C:12:70:1E:F8:90",
@@ -1032,8 +1036,8 @@ namespace {
       TEST_CHECK(
           hfpMsbcVerboseArgs
           == (std::vector<std::string>{
-              "/usr/local/sbin/bthfpd", "-f", "-k", "-u", "ubt0hci", "-b", "ubt0", "-d", "6C:12:70:1E:F8:90", "-p",
-              "auto", "-c", "msbc", "-n", "dsp.bthfp", "-v"
+              "/usr/local/sbin/bthfpd", "-f", "-u", "ubt0hci", "-b", "ubt0", "-d", "6C:12:70:1E:F8:90", "-p", "auto",
+              "-c", "msbc", "-n", "dsp.bthfp", "-v"
           })
       );
       TEST_CHECK(
@@ -1056,6 +1060,31 @@ namespace {
       TEST_CHECK(localBackend.hasL2capHold("hci0", probeAddr));
       TEST_CHECK(!localBackend.querySdpUuids("hci0", probeAddr).empty());
       TEST_CHECK(!localBackend.hasL2capHold("hci0", probeAddr));
+      // Releasing PSM=SDP hold before setAudioSession(active) and switchAudioCodec(active).
+      TEST_CHECK(
+          localBackend.setAudioSession("hci0", probeAddr, AudioSessionRequest{.profile = AudioProfile::Off}).has_value()
+      );
+      TEST_CHECK(localBackend.hasL2capHold("hci0", probeAddr));
+      TEST_CHECK(localBackend
+                     .setAudioSession(
+                         "hci0", probeAddr,
+                         AudioSessionRequest{.profile = AudioProfile::HfpHf, .codec = AudioCodec::Msbc}
+                     )
+                     .has_value());
+      TEST_CHECK(!localBackend.hasL2capHold("hci0", probeAddr));
+
+      TEST_CHECK(
+          localBackend.setAudioSession("hci0", probeAddr, AudioSessionRequest{.profile = AudioProfile::Off}).has_value()
+      );
+      TEST_CHECK(localBackend.hasL2capHold("hci0", probeAddr));
+      TEST_CHECK(localBackend
+                     .switchAudioCodec(
+                         "hci0", probeAddr,
+                         AudioSessionRequest{.profile = AudioProfile::HfpHf, .codec = AudioCodec::Cvsd}
+                     )
+                     .has_value());
+      TEST_CHECK(!localBackend.hasL2capHold("hci0", probeAddr));
+
       const auto swOff =
           localBackend.switchAudioCodec("hci0", probeAddr, AudioSessionRequest{.profile = AudioProfile::Off});
       TEST_CHECK(!swOff.has_value() && swOff.error().code == BluezError::NotSupported);
@@ -1118,6 +1147,8 @@ namespace {
     TEST_CHECK(!backend.m_audioStarts.empty());
     TEST_CHECK(backend.m_audioStarts.back().second.profile == AudioProfile::A2dpSink);
     TEST_CHECK(backend.m_audioStarts.back().second.codec == AudioCodec::Aac);
+    TEST_CHECK(backend.m_audioStarts.back().second.enableA2dp);
+    TEST_CHECK(backend.m_audioStarts.back().second.enableHfp);
 
     // Switch A2DP codec AAC -> SBC (medium)
     TEST_CHECK(mgr.setAudioCodec(hpPath, "sbc", "medium").has_value());
@@ -1140,6 +1171,9 @@ namespace {
     });
     TEST_CHECK(profDone);
     TEST_CHECK(backend.m_disconnectedHandles.empty());
+    TEST_CHECK(backend.m_audioStarts.back().second.profile == AudioProfile::HfpHf);
+    TEST_CHECK(backend.m_audioStarts.back().second.enableA2dp);
+    TEST_CHECK(backend.m_audioStarts.back().second.enableHfp);
     const auto devHfp = mgr.getDevice(hpPath);
     TEST_CHECK(devHfp->audio.activeProfile == AudioProfile::HfpHf);
     TEST_CHECK(devHfp->audio.activeCodec() == AudioCodec::Msbc);
@@ -1158,6 +1192,9 @@ namespace {
     backend.m_l2capHolds[hpAddr.toString()] = true;
     TEST_CHECK(mgr.disconnectProfile(hpPath, "111e").has_value());
     TEST_CHECK(backend.m_disconnectedHandles.empty());
+    TEST_CHECK(backend.m_audioStarts.back().second.profile == AudioProfile::Off);
+    TEST_CHECK(!backend.m_audioStarts.back().second.enableA2dp);
+    TEST_CHECK(!backend.m_audioStarts.back().second.enableHfp);
     TEST_CHECK(mgr.getDevice(hpPath)->connected);
     TEST_CHECK(mgr.getDevice(hpPath)->audio.activeProfile == AudioProfile::Off);
     TEST_CHECK(mgr.getDevice(hpPath)->audio.dspDevice.empty());
@@ -1186,6 +1223,53 @@ namespace {
     TEST_CHECK(reloaded->audio.preferredA2dpCodec == AudioCodec::Sbc);
     TEST_CHECK(reloaded->audio.preferredHfpCodec == AudioCodec::Cvsd);
     TEST_CHECK(reloaded->audio.quality == AudioQuality::Medium);
+
+    // 3. Single-profile devices set only their own enableA2dp / enableHfp flag.
+    {
+      test::MockAdapterBackend spBackend;
+      MemoryDeviceStore spStore;
+      AgentRegistry spAgents;
+      test::MockAgentClient spAgentClient;
+      test::MockNotifier spNotifier;
+      spBackend.m_adapters.push_back(
+          AdapterInfo{.id = "hci0", .netgraphNode = "ubt0hci", .address = adAddr, .name = "flowx13", .powered = true}
+      );
+      BluetoothManager spMgr(spBackend, spStore, spAgents, spAgentClient, spNotifier);
+      TEST_CHECK(spMgr.initialize(100U).has_value());
+
+      const auto a2dpOnlyAddr = *BdAddr::parse("11:22:33:44:55:01");
+      spBackend.m_sdpUuids = {"0000110b-0000-1000-8000-00805f9b34fb"};
+      spMgr.handleHciEvent(
+          "hci0",
+          hci::EvtConnectionComplete{
+              .status = 0U,
+              .handle = 0x0111U,
+              .address = a2dpOnlyAddr,
+              .linkType = hci::kLinkTypeAcl,
+              .encryptionEnabled = 1U
+          }
+      );
+      TEST_CHECK(!spBackend.m_audioStarts.empty());
+      TEST_CHECK(spBackend.m_audioStarts.back().second.profile == AudioProfile::A2dpSink);
+      TEST_CHECK(spBackend.m_audioStarts.back().second.enableA2dp);
+      TEST_CHECK(!spBackend.m_audioStarts.back().second.enableHfp);
+
+      const auto hfpOnlyAddr = *BdAddr::parse("11:22:33:44:55:02");
+      spBackend.m_sdpUuids = {"0000111e-0000-1000-8000-00805f9b34fb"};
+      spMgr.handleHciEvent(
+          "hci0",
+          hci::EvtConnectionComplete{
+              .status = 0U,
+              .handle = 0x0112U,
+              .address = hfpOnlyAddr,
+              .linkType = hci::kLinkTypeAcl,
+              .encryptionEnabled = 1U
+          }
+      );
+      TEST_CHECK(spBackend.m_audioStarts.back().second.profile == AudioProfile::HfpHf);
+      TEST_CHECK(!spBackend.m_audioStarts.back().second.enableA2dp);
+      TEST_CHECK(spBackend.m_audioStarts.back().second.enableHfp);
+    }
   }
 
   void testMultiDeviceExclusiveAudio() {
@@ -1792,6 +1876,161 @@ namespace {
       TEST_CHECK(st.has_value() && !st->running);
     }
 
+    // 8d. Dual-profile concurrent children: A2dpSink <-> HfpHf keeps both PIDs alive,
+    //     switchAudioCodec(A2dpSink) restarts only a2dpChild, switchAudioCodec(HfpHf) signals hfpChild,
+    //     switching device stops old children, and Off stops both.
+    if (!selfExe.empty() && ::access(std::string(selfExe).c_str(), X_OK) == 0) {
+      const std::string pidDir = tmpDir + "/pids";
+      std::filesystem::create_directories(pidDir, ec);
+      ::setenv("BSDBLUEZD_TEST_PID_DIR", pidDir.c_str(), 1);
+
+      FreeBsdNetgraphBackend ngDual(sys, "ubt", false, false);
+      ngDual.setA2dpStateFilePath(stateFile);
+      ngDual.setAudioDaemonPathsForTest(std::string(selfExe), std::string(selfExe));
+      TEST_CHECK(ngDual.prepareForSandbox().has_value());
+      TEST_CHECK(ngDual.enumerateAdapters().has_value());
+      TEST_CHECK(ngDual.openAdapter("hci0").has_value());
+
+      auto readPidFile = [](const std::string& p) -> std::int64_t {
+        std::ifstream ifs(p);
+        std::int64_t pid = -1;
+        if (ifs >> pid) {
+          return pid;
+        }
+        return -1;
+      };
+      auto waitForPid = [&](const std::string& p, std::int64_t prevPid) -> std::int64_t {
+        for (int i = 0; i < 40; ++i) {
+          const std::int64_t pid = readPidFile(p);
+          if (pid > 0 && pid != prevPid && ::kill(static_cast<pid_t>(pid), 0) == 0) {
+            return pid;
+          }
+          ::usleep(25000);
+        }
+        return -1;
+      };
+
+      const std::string a2dpPidFile = pidDir + "/a2dp.pid";
+      const std::string hfpPidFile = pidDir + "/hfp.pid";
+      const std::string hfpSigFile = pidDir + "/hfp.sig";
+
+      TEST_CHECK(ngDual
+                     .setAudioSession(
+                         "hci0", devAddr,
+                         AudioSessionRequest{
+                             .profile = AudioProfile::A2dpSink,
+                             .codec = AudioCodec::Aac,
+                             .quality = AudioQuality::High,
+                             .sampleRate = 48000U,
+                             .enableA2dp = true,
+                             .enableHfp = true,
+                         }
+                     )
+                     .has_value());
+      const std::int64_t a2dpPid1 = waitForPid(a2dpPidFile, -1);
+      const std::int64_t hfpPid1 = waitForPid(hfpPidFile, -1);
+      TEST_CHECK(a2dpPid1 > 0);
+      TEST_CHECK(hfpPid1 > 0);
+      {
+        const auto stA2dp = ngDual.queryAudioStatus("hci0");
+        TEST_CHECK(stA2dp.has_value() && stA2dp->running && stA2dp->profile == AudioProfile::A2dpSink);
+      }
+
+      // Switch A2dpSink -> HfpHf on same device: NEITHER child may be killed!
+      TEST_CHECK(ngDual
+                     .setAudioSession(
+                         "hci0", devAddr,
+                         AudioSessionRequest{
+                             .profile = AudioProfile::HfpHf,
+                             .codec = AudioCodec::Msbc,
+                             .quality = AudioQuality::High,
+                             .sampleRate = 16000U,
+                             .enableA2dp = true,
+                             .enableHfp = true,
+                         }
+                     )
+                     .has_value());
+      TEST_CHECK(::kill(static_cast<pid_t>(a2dpPid1), 0) == 0);
+      TEST_CHECK(::kill(static_cast<pid_t>(hfpPid1), 0) == 0);
+      TEST_CHECK(readPidFile(a2dpPidFile) == a2dpPid1);
+      TEST_CHECK(readPidFile(hfpPidFile) == hfpPid1);
+      {
+        const auto stHfp = ngDual.queryAudioStatus("hci0");
+        TEST_CHECK(stHfp.has_value() && stHfp->running && stHfp->profile == AudioProfile::HfpHf);
+      }
+
+      // switchAudioCodec(A2dpSink) restarts ONLY a2dpChild; hfpChild stays alive!
+      TEST_CHECK(ngDual
+                     .switchAudioCodec(
+                         "hci0", devAddr,
+                         AudioSessionRequest{
+                             .profile = AudioProfile::A2dpSink,
+                             .codec = AudioCodec::Sbc,
+                             .quality = AudioQuality::Medium,
+                             .sampleRate = 44100U,
+                             .enableA2dp = true,
+                             .enableHfp = true,
+                         }
+                     )
+                     .has_value());
+      const std::int64_t a2dpPid2 = waitForPid(a2dpPidFile, a2dpPid1);
+      TEST_CHECK(a2dpPid2 > 0 && a2dpPid2 != a2dpPid1);
+      TEST_CHECK(::kill(static_cast<pid_t>(hfpPid1), 0) == 0);
+
+      // switchAudioCodec(HfpHf, Cvsd) signals hfpChild (SIGUSR2); both children remain alive!
+      TEST_CHECK(ngDual
+                     .switchAudioCodec(
+                         "hci0", devAddr,
+                         AudioSessionRequest{
+                             .profile = AudioProfile::HfpHf,
+                             .codec = AudioCodec::Cvsd,
+                             .quality = AudioQuality::Medium,
+                             .sampleRate = 8000U,
+                             .enableA2dp = true,
+                             .enableHfp = true,
+                         }
+                     )
+                     .has_value());
+      int gotSig = 0;
+      for (int i = 0; i < 40; ++i) {
+        std::ifstream sifs(hfpSigFile);
+        if (sifs >> gotSig && gotSig == SIGUSR2) {
+          break;
+        }
+        ::usleep(25000);
+      }
+      TEST_CHECK(gotSig == SIGUSR2);
+      TEST_CHECK(::kill(static_cast<pid_t>(a2dpPid2), 0) == 0);
+      TEST_CHECK(::kill(static_cast<pid_t>(hfpPid1), 0) == 0);
+
+      // Switching to a different device stops old children and spawns new ones.
+      const auto devAddr2 = *BdAddr::parse("11:22:33:44:55:66");
+      TEST_CHECK(ngDual
+                     .setAudioSession(
+                         "hci0", devAddr2,
+                         AudioSessionRequest{
+                             .profile = AudioProfile::A2dpSink,
+                             .codec = AudioCodec::Aac,
+                             .quality = AudioQuality::High,
+                             .sampleRate = 48000U,
+                             .enableA2dp = true,
+                             .enableHfp = false,
+                         }
+                     )
+                     .has_value());
+      const std::int64_t a2dpPid3 = waitForPid(a2dpPidFile, a2dpPid2);
+      TEST_CHECK(a2dpPid3 > 0 && a2dpPid3 != a2dpPid2);
+      TEST_CHECK(::kill(static_cast<pid_t>(hfpPid1), 0) != 0);
+
+      // Off stops everything cleanly.
+      TEST_CHECK(
+          ngDual.setAudioSession("hci0", devAddr2, AudioSessionRequest{.profile = AudioProfile::Off}).has_value()
+      );
+      const auto offSt = ngDual.queryAudioStatus("hci0");
+      TEST_CHECK(offSt.has_value() && !offSt->running);
+      ::unsetenv("BSDBLUEZD_TEST_PID_DIR");
+    }
+
     std::filesystem::remove_all(tmpDir, ec);
 #endif
   }
@@ -1802,10 +2041,12 @@ int main(int argc, char** argv) {
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
   if (argc > 1 && std::string_view(argv[1]) == "-f") {
     std::string statePath;
-    for (int i = 1; i + 1 < argc; ++i) {
-      if (std::string_view(argv[i]) == "-s") {
+    bool isHfp = false;
+    for (int i = 1; i < argc; ++i) {
+      if (std::string_view(argv[i]) == "-s" && i + 1 < argc) {
         statePath = argv[i + 1];
-        break;
+      } else if (std::string_view(argv[i]) == "-b") {
+        isHfp = true;
       }
     }
     if (!statePath.empty()) {
@@ -1816,8 +2057,33 @@ int main(int argc, char** argv) {
         (void)::close(fd);
       }
     }
+    if (const char* pidDir = std::getenv("BSDBLUEZD_TEST_PID_DIR"); pidDir != nullptr && pidDir[0] != '\0') {
+      const std::string pidFile = std::string(pidDir) + (isHfp ? "/hfp.pid" : "/a2dp.pid");
+      const int pfd = ::open(pidFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (pfd >= 0) {
+        const std::string line = std::to_string(static_cast<long>(::getpid())) + "\n";
+        (void)::write(pfd, line.data(), line.size());
+        (void)::close(pfd);
+      }
+    }
+    sigset_t usrSet;
+    sigemptyset(&usrSet);
+    sigaddset(&usrSet, SIGUSR1);
+    sigaddset(&usrSet, SIGUSR2);
+    (void)::sigprocmask(SIG_BLOCK, &usrSet, nullptr);
     for (;;) {
-      ::pause();
+      int sig = 0;
+      if (::sigwait(&usrSet, &sig) == 0) {
+        if (const char* pidDir = std::getenv("BSDBLUEZD_TEST_PID_DIR"); pidDir != nullptr && pidDir[0] != '\0') {
+          const std::string sigFile = std::string(pidDir) + "/hfp.sig";
+          const int sfd = ::open(sigFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+          if (sfd >= 0) {
+            const std::string line = std::to_string(sig) + "\n";
+            (void)::write(sfd, line.data(), line.size());
+            (void)::close(sfd);
+          }
+        }
+      }
     }
   }
   std::string selfExe = (argc > 0 && argv[0] != nullptr) ? std::string(argv[0]) : std::string{};

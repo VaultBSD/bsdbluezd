@@ -622,6 +622,12 @@ namespace bsdbluezd {
       std::string stateFilePath;
     };
 
+    struct HelperAudioSession {
+      HelperAudioChild a2dpChild;
+      HelperAudioChild hfpChild;
+      AudioProfile activeProfile = AudioProfile::Off;
+    };
+
     void unlinkStateFile(std::string_view path) noexcept {
       if (!path.empty()) {
         const std::string p(path);
@@ -717,6 +723,27 @@ namespace bsdbluezd {
       }
     }
 
+    void reapExitedAudioChildren(HelperAudioSession& session) noexcept {
+      reapExitedAudioChild(session.a2dpChild);
+      reapExitedAudioChild(session.hfpChild);
+    }
+
+    void stopAllAudioChildren(HelperAudioSession& session, std::string_view fallbackStateFile, bool verbose) noexcept {
+      stopChildAudioProcess(session.a2dpChild, verbose);
+      stopChildAudioProcess(session.hfpChild, verbose);
+      unlinkStateFile(fallbackStateFile);
+      session.activeProfile = AudioProfile::Off;
+    }
+
+    [[nodiscard]] bool isChildAliveForTarget(
+        const HelperAudioChild& child, std::string_view adapterId, std::string_view addrStr
+    ) noexcept {
+      return child.pid > 0
+          && ::kill(static_cast<pid_t>(child.pid), 0) == 0
+          && child.adapterId == adapterId
+          && child.addr == addrStr;
+    }
+
     AudioRuntimeStatus buildAudioRuntimeStatus(HelperAudioChild& child, std::string_view adapterId) {
       reapExitedAudioChild(child);
       if (child.pid <= 0 || ::kill(static_cast<pid_t>(child.pid), 0) != 0) {
@@ -755,6 +782,17 @@ namespace bsdbluezd {
         st.channels = 1U;
       }
       return st;
+    }
+
+    AudioRuntimeStatus buildSessionRuntimeStatus(HelperAudioSession& session, std::string_view adapterId) {
+      reapExitedAudioChildren(session);
+      if (session.activeProfile == AudioProfile::A2dpSink) {
+        return buildAudioRuntimeStatus(session.a2dpChild, adapterId);
+      }
+      if (session.activeProfile == AudioProfile::HfpHf) {
+        return buildAudioRuntimeStatus(session.hfpChild, adapterId);
+      }
+      return AudioRuntimeStatus{.running = false};
     }
 
     std::array<std::int32_t, 3> startChildAudioProcess(
@@ -917,11 +955,116 @@ namespace bsdbluezd {
       return startChildAudioProcess(child, adapterId, hciNode, ubtNode, addrStr, req, paths, verbose);
     }
 
+    std::array<std::int32_t, 3> startAudioSessionChildren(
+        HelperAudioSession& session, std::string_view adapterId, std::string_view hciNode, std::string_view ubtNode,
+        std::string_view addrStr, const AudioSessionRequest& req, const HelperAudioPaths& paths, bool verbose
+    ) {
+      reapExitedAudioChildren(session);
+      if (req.profile == AudioProfile::Off) {
+        stopAllAudioChildren(session, paths.stateFilePath, verbose);
+        return {0, 0, 0};
+      }
+
+      if (session.a2dpChild.pid > 0
+          && (session.a2dpChild.adapterId != adapterId || session.a2dpChild.addr != addrStr)) {
+        stopChildAudioProcess(session.a2dpChild, verbose);
+      }
+      if (session.hfpChild.pid > 0 && (session.hfpChild.adapterId != adapterId || session.hfpChild.addr != addrStr)) {
+        stopChildAudioProcess(session.hfpChild, verbose);
+      }
+
+      const bool wantA2dp = req.enableA2dp || req.profile == AudioProfile::A2dpSink;
+      const bool wantHfp = req.enableHfp || req.profile == AudioProfile::HfpHf;
+      if (!wantA2dp) {
+        stopChildAudioProcess(session.a2dpChild, verbose);
+      }
+      if (!wantHfp) {
+        stopChildAudioProcess(session.hfpChild, verbose);
+      }
+
+      session.activeProfile = req.profile;
+
+      if (wantA2dp && !isChildAliveForTarget(session.a2dpChild, adapterId, addrStr)) {
+        AudioSessionRequest a2dpReq{};
+        a2dpReq.profile = AudioProfile::A2dpSink;
+        a2dpReq.codec =
+            (req.profile == AudioProfile::A2dpSink && req.codec != AudioCodec::None) ? req.codec : AudioCodec::Aac;
+        a2dpReq.quality = req.quality;
+        a2dpReq.sampleRate = (req.profile == AudioProfile::A2dpSink && req.sampleRate != 0U) ? req.sampleRate : 48000U;
+        a2dpReq.enableA2dp = true;
+        a2dpReq.enableHfp = wantHfp;
+        const auto r =
+            startChildAudioProcess(session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose);
+        if (r[0] != 0) {
+          if (req.profile == AudioProfile::A2dpSink) {
+            stopAllAudioChildren(session, paths.stateFilePath, verbose);
+            return r;
+          }
+          if (verbose) {
+            (void)std::fprintf(
+                stderr, "bsdbluezd[%.*s]: concurrent bta2dpd start skipped/failed (err=%d)\n",
+                static_cast<int>(adapterId.size()), adapterId.data(), r[2]
+            );
+            (void)std::fflush(stderr);
+          }
+        }
+      }
+
+      if (wantHfp && !isChildAliveForTarget(session.hfpChild, adapterId, addrStr)) {
+        AudioSessionRequest hfpReq{};
+        hfpReq.profile = AudioProfile::HfpHf;
+        hfpReq.codec = (req.profile == AudioProfile::HfpHf) ? req.codec : AudioCodec::None;
+        hfpReq.quality = req.quality;
+        hfpReq.sampleRate = (req.profile == AudioProfile::HfpHf && req.sampleRate != 0U) ? req.sampleRate : 16000U;
+        hfpReq.enableA2dp = wantA2dp;
+        hfpReq.enableHfp = true;
+        const auto r =
+            startChildAudioProcess(session.hfpChild, adapterId, hciNode, ubtNode, addrStr, hfpReq, paths, verbose);
+        if (r[0] != 0) {
+          if (req.profile == AudioProfile::HfpHf) {
+            stopAllAudioChildren(session, paths.stateFilePath, verbose);
+            return r;
+          }
+          if (verbose) {
+            (void)std::fprintf(
+                stderr, "bsdbluezd[%.*s]: concurrent bthfpd start skipped/failed (err=%d)\n",
+                static_cast<int>(adapterId.size()), adapterId.data(), r[2]
+            );
+            (void)std::fflush(stderr);
+          }
+        }
+      }
+
+      return {0, 0, 0};
+    }
+
+    std::array<std::int32_t, 3> switchSessionAudioCodec(
+        HelperAudioSession& session, std::string_view adapterId, std::string_view hciNode, std::string_view ubtNode,
+        std::string_view addrStr, const AudioSessionRequest& req, const HelperAudioPaths& paths, bool verbose
+    ) {
+      reapExitedAudioChildren(session);
+      if (req.profile == AudioProfile::Off) {
+        return {1, static_cast<std::int32_t>(BluezError::NotSupported), EINVAL};
+      }
+      session.activeProfile = req.profile;
+      if (req.profile == AudioProfile::A2dpSink) {
+        AudioSessionRequest a2dpReq = req;
+        a2dpReq.profile = AudioProfile::A2dpSink;
+        return startChildAudioProcess(session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose);
+      }
+      if (req.profile == AudioProfile::HfpHf) {
+        AudioSessionRequest hfpReq = req;
+        hfpReq.profile = AudioProfile::HfpHf;
+        return switchChildAudioCodec(session.hfpChild, adapterId, hciNode, ubtNode, addrStr, hfpReq, paths, verbose);
+      }
+      return {1, static_cast<std::int32_t>(BluezError::NotSupported), EINVAL};
+    }
+
     int
     runNetgraphHelperLoop(int sockFd, IFreeBsdBtSyscalls& sys, const HelperAudioPaths& paths, bool verbose) noexcept {
       std::map<std::int32_t, int> heldFds;
       std::int32_t nextToken = 1;
-      HelperAudioChild audioChild{};
+      HelperAudioSession audioSession{};
 
       std::array<int, 2> sigPipe{-1, -1};
       const bool haveSigPipe = (::pipe2(sigPipe.data(), O_CLOEXEC | O_NONBLOCK) == 0);
@@ -935,7 +1078,7 @@ namespace bsdbluezd {
       }
 
       for (;;) {
-        reapExitedAudioChild(audioChild);
+        reapExitedAudioChildren(audioSession);
         std::array<pollfd, 2> pfds{};
         nfds_t nfds = 1U;
         pfds[0] = pollfd{.fd = sockFd, .events = POLLIN, .revents = 0};
@@ -943,7 +1086,8 @@ namespace bsdbluezd {
           pfds[1] = pollfd{.fd = sigPipe[0], .events = POLLIN, .revents = 0};
           nfds = 2U;
         }
-        const int timeoutMs = (!haveSigPipe && audioChild.pid > 0) ? 200 : -1;
+        const bool anyChildRunning = (audioSession.a2dpChild.pid > 0 || audioSession.hfpChild.pid > 0);
+        const int timeoutMs = (!haveSigPipe && anyChildRunning) ? 200 : -1;
         const int pr = ::poll(pfds.data(), nfds, timeoutMs);
         if (pr < 0) {
           if (errno == EINTR) {
@@ -955,7 +1099,7 @@ namespace bsdbluezd {
           std::array<std::uint8_t, 64> drain{};
           while (::read(sigPipe[0], drain.data(), drain.size()) > 0) {
           }
-          reapExitedAudioChild(audioChild);
+          reapExitedAudioChildren(audioSession);
         }
         if ((static_cast<unsigned>(pfds[0].revents) & static_cast<unsigned>(POLLIN | POLLERR | POLLHUP)) == 0U) {
           continue;
@@ -1025,20 +1169,23 @@ namespace bsdbluezd {
             break;
           }
         } else if (op == kHelperOpStartAudio || op == kHelperOpSwitchCodec) {
-          std::array<std::uint8_t, 20> hdr{};
+          std::array<std::uint8_t, 21> hdr{};
           if (!readExactFd(sockFd, hdr.data(), hdr.size())) {
             break;
           }
           const bool vFlag = hdr[0] != 0U;
+          const std::uint8_t enableFlags = hdr[1];
           AudioSessionRequest req{};
-          req.profile = static_cast<AudioProfile>(hdr[1]);
-          req.codec = static_cast<AudioCodec>(hdr[2]);
-          req.quality = static_cast<AudioQuality>(hdr[3]);
-          std::memcpy(&req.sampleRate, hdr.data() + 4U, sizeof(req.sampleRate));
-          const std::size_t adLen = (static_cast<std::size_t>(hdr[8]) << 8U) | hdr[9];
-          const std::size_t hciLen = (static_cast<std::size_t>(hdr[10]) << 8U) | hdr[11];
-          const std::size_t ubtLen = (static_cast<std::size_t>(hdr[12]) << 8U) | hdr[13];
-          const BdAddr remote = BdAddr::fromLittleEndian(std::span<const std::uint8_t, 6>(hdr.data() + 14U, 6U));
+          req.enableA2dp = (enableFlags & 1U) != 0U;
+          req.enableHfp = (enableFlags & 2U) != 0U;
+          req.profile = static_cast<AudioProfile>(hdr[2]);
+          req.codec = static_cast<AudioCodec>(hdr[3]);
+          req.quality = static_cast<AudioQuality>(hdr[4]);
+          std::memcpy(&req.sampleRate, hdr.data() + 5U, sizeof(req.sampleRate));
+          const std::size_t adLen = (static_cast<std::size_t>(hdr[9]) << 8U) | hdr[10];
+          const std::size_t hciLen = (static_cast<std::size_t>(hdr[11]) << 8U) | hdr[12];
+          const std::size_t ubtLen = (static_cast<std::size_t>(hdr[13]) << 8U) | hdr[14];
+          const BdAddr remote = BdAddr::fromLittleEndian(std::span<const std::uint8_t, 6>(hdr.data() + 15U, 6U));
           std::string adapterStr(adLen, '\0');
           std::string hciStr(hciLen, '\0');
           std::string ubtStr(ubtLen, '\0');
@@ -1048,11 +1195,11 @@ namespace bsdbluezd {
             break;
           }
           const auto reply = (op == kHelperOpSwitchCodec)
-              ? switchChildAudioCodec(
-                    audioChild, adapterStr, hciStr, ubtStr, remote.toString(), req, paths, verbose || vFlag
+              ? switchSessionAudioCodec(
+                    audioSession, adapterStr, hciStr, ubtStr, remote.toString(), req, paths, verbose || vFlag
                 )
-              : startChildAudioProcess(
-                    audioChild, adapterStr, hciStr, ubtStr, remote.toString(), req, paths, verbose || vFlag
+              : startAudioSessionChildren(
+                    audioSession, adapterStr, hciStr, ubtStr, remote.toString(), req, paths, verbose || vFlag
                 );
           if (!writeAllFd(sockFd, reply.data(), sizeof(reply))) {
             break;
@@ -1062,12 +1209,21 @@ namespace bsdbluezd {
           if (!readExactFd(sockFd, rbytes.data(), rbytes.size())) {
             break;
           }
-          reapExitedAudioChild(audioChild);
+          reapExitedAudioChildren(audioSession);
           const BdAddr remote = BdAddr::fromLittleEndian(rbytes);
-          if (audioChild.pid > 0 && (remote.isZero() || audioChild.addr == remote.toString())) {
-            stopChildAudioProcess(audioChild, verbose);
-          } else if (remote.isZero()) {
-            unlinkStateFile(paths.stateFilePath);
+          if (remote.isZero()) {
+            stopAllAudioChildren(audioSession, paths.stateFilePath, verbose);
+          } else {
+            const std::string addrStr = remote.toString();
+            if (audioSession.a2dpChild.pid > 0 && audioSession.a2dpChild.addr == addrStr) {
+              stopChildAudioProcess(audioSession.a2dpChild, verbose);
+            }
+            if (audioSession.hfpChild.pid > 0 && audioSession.hfpChild.addr == addrStr) {
+              stopChildAudioProcess(audioSession.hfpChild, verbose);
+            }
+            if (audioSession.a2dpChild.pid <= 0 && audioSession.hfpChild.pid <= 0) {
+              audioSession.activeProfile = AudioProfile::Off;
+            }
           }
           const std::int32_t ok = 0;
           if (!writeAllFd(sockFd, &ok, sizeof(ok))) {
@@ -1083,7 +1239,7 @@ namespace bsdbluezd {
           if (boundedAdLen > 0U && !readExactFd(sockFd, adapterStr.data(), boundedAdLen)) {
             break;
           }
-          const AudioRuntimeStatus st = buildAudioRuntimeStatus(audioChild, adapterStr);
+          const AudioRuntimeStatus st = buildSessionRuntimeStatus(audioSession, adapterStr);
           std::array<std::uint8_t, 16> hdr{};
           hdr[0] = st.running ? 1U : 0U;
           hdr[1] = static_cast<std::uint8_t>(st.profile);
@@ -1112,7 +1268,7 @@ namespace bsdbluezd {
         (void)::close(sigPipe[1]);
       }
 
-      stopChildAudioProcess(audioChild, verbose);
+      stopAllAudioChildren(audioSession, paths.stateFilePath, verbose);
       for (const auto& [tok, lfd] : heldFds) {
         (void)tok;
         sys.closeL2capSocket(lfd);
@@ -1132,11 +1288,17 @@ namespace bsdbluezd {
 #endif
   }
 
+  struct FreeBsdNetgraphBackend::AudioSessionImpl {
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    HelperAudioSession session;
+#endif
+  };
+
   FreeBsdNetgraphBackend::FreeBsdNetgraphBackend(
       IFreeBsdBtSyscalls& syscalls, std::string adapterPrefix, bool disableHotplugAfterSandbox, bool verbose
   )
       : m_sys(syscalls), m_adapterPrefix(std::move(adapterPrefix)), m_disableHotplug(disableHotplugAfterSandbox),
-        m_verbose(verbose) {}
+        m_verbose(verbose), m_audioSession(std::make_unique<AudioSessionImpl>()) {}
 
   FreeBsdNetgraphBackend::~FreeBsdNetgraphBackend() {
     stopAudioSession("", BdAddr{});
@@ -1552,7 +1714,6 @@ namespace bsdbluezd {
       std::vector<std::string> args{
           std::string(binPath),
           "-f",
-          "-k",
           "-u",
           std::string(hciNode),
           "-d",
@@ -1586,7 +1747,6 @@ namespace bsdbluezd {
       std::vector<std::string> args{
           std::string(binPath),
           "-f",
-          "-k",
           "-u",
           std::string(hciNode),
           "-b",
@@ -1646,21 +1806,27 @@ namespace bsdbluezd {
     return m_sys.querySdpUuids(it->second.localAddr, addr);
   }
 
-  void FreeBsdNetgraphBackend::stopTrackedAudioProcess() noexcept {
+  void FreeBsdNetgraphBackend::stopTrackedAudioProcesses(const BdAddr& addr) noexcept {
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
-    HelperAudioChild tmp{
-        .pid = m_audioChild.pid,
-        .adapterId = m_audioChild.adapterId,
-        .addr = m_audioChild.addr,
-        .profile = m_audioChild.profile,
-        .codec = m_audioChild.codec,
-        .quality = m_audioChild.quality,
-        .sampleRate = m_audioChild.sampleRate,
-        .stateFilePath = m_audioChild.stateFilePath,
-    };
-    stopChildAudioProcess(tmp, m_verbose);
+    auto& session = m_audioSession->session;
+    if (addr.isZero()) {
+      stopAllAudioChildren(session, m_a2dpStateFile, m_verbose);
+    } else {
+      const std::string addrStr = addr.toString();
+      if (session.a2dpChild.pid > 0 && session.a2dpChild.addr == addrStr) {
+        stopChildAudioProcess(session.a2dpChild, m_verbose);
+      }
+      if (session.hfpChild.pid > 0 && session.hfpChild.addr == addrStr) {
+        stopChildAudioProcess(session.hfpChild, m_verbose);
+      }
+      if (session.a2dpChild.pid <= 0 && session.hfpChild.pid <= 0) {
+        session.activeProfile = AudioProfile::Off;
+      }
+    }
+#else
+    (void)addr;
+    (void)m_audioSession;
 #endif
-    m_audioChild = TrackedAudioChild{};
   }
 
   Result<void> FreeBsdNetgraphBackend::dispatchAudioHelperOp(
@@ -1669,9 +1835,7 @@ namespace bsdbluezd {
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
     std::string addrStr = addr.toString();
     std::string hciNode = "ubt0hci";
-    OpenAdapter* openAd = nullptr;
     if (const auto ait = m_openAdapters.find(std::string(adapterId)); ait != m_openAdapters.end()) {
-      openAd = &ait->second;
       if (!ait->second.netgraphNode.empty()) {
         hciNode = ait->second.netgraphNode;
       }
@@ -1686,31 +1850,27 @@ namespace bsdbluezd {
       ubtNode.resize(ubtNode.size() - 3U);
     }
 
-    // Keep ACL alive via L2CAP hold socket across profile/codec transitions or audio stop.
-    if (openAd != nullptr && (request.profile != AudioProfile::HfpHf || op == kHelperOpStartAudio)) {
-      ensureL2capHold(*openAd, addr);
-    }
-
     std::array<std::int32_t, 3> reply{0, 0, 0};
     if (m_helperFd >= 0) {
       const auto remoteLe = addr.toLittleEndian();
       const auto adLen = static_cast<std::uint16_t>(std::min<std::size_t>(adapterId.size(), 64U));
       const auto hciLen = static_cast<std::uint16_t>(std::min<std::size_t>(hciNode.size(), 64U));
       const auto ubtLen = static_cast<std::uint16_t>(std::min<std::size_t>(ubtNode.size(), 64U));
-      std::array<std::uint8_t, 21> hdr{};
+      std::array<std::uint8_t, 22> hdr{};
       hdr[0] = op;
       hdr[1] = m_verbose ? 1U : 0U;
-      hdr[2] = static_cast<std::uint8_t>(request.profile);
-      hdr[3] = static_cast<std::uint8_t>(request.codec);
-      hdr[4] = static_cast<std::uint8_t>(request.quality);
-      std::memcpy(hdr.data() + 5U, &request.sampleRate, sizeof(request.sampleRate));
-      hdr[9] = static_cast<std::uint8_t>((adLen >> 8U) & 0xFFU);
-      hdr[10] = static_cast<std::uint8_t>(adLen & 0xFFU);
-      hdr[11] = static_cast<std::uint8_t>((hciLen >> 8U) & 0xFFU);
-      hdr[12] = static_cast<std::uint8_t>(hciLen & 0xFFU);
-      hdr[13] = static_cast<std::uint8_t>((ubtLen >> 8U) & 0xFFU);
-      hdr[14] = static_cast<std::uint8_t>(ubtLen & 0xFFU);
-      std::memcpy(hdr.data() + 15U, remoteLe.data(), 6U);
+      hdr[2] = static_cast<std::uint8_t>((request.enableA2dp ? 1U : 0U) | (request.enableHfp ? 2U : 0U));
+      hdr[3] = static_cast<std::uint8_t>(request.profile);
+      hdr[4] = static_cast<std::uint8_t>(request.codec);
+      hdr[5] = static_cast<std::uint8_t>(request.quality);
+      std::memcpy(hdr.data() + 6U, &request.sampleRate, sizeof(request.sampleRate));
+      hdr[10] = static_cast<std::uint8_t>((adLen >> 8U) & 0xFFU);
+      hdr[11] = static_cast<std::uint8_t>(adLen & 0xFFU);
+      hdr[12] = static_cast<std::uint8_t>((hciLen >> 8U) & 0xFFU);
+      hdr[13] = static_cast<std::uint8_t>(hciLen & 0xFFU);
+      hdr[14] = static_cast<std::uint8_t>((ubtLen >> 8U) & 0xFFU);
+      hdr[15] = static_cast<std::uint8_t>(ubtLen & 0xFFU);
+      std::memcpy(hdr.data() + 16U, remoteLe.data(), 6U);
       if (!writeAllFd(m_helperFd, hdr.data(), hdr.size())
           || (adLen > 0U && !writeAllFd(m_helperFd, adapterId.data(), adLen))
           || (hciLen > 0U && !writeAllFd(m_helperFd, hciNode.data(), hciLen))
@@ -1719,32 +1879,18 @@ namespace bsdbluezd {
         return makeError(BluezError::Failed, "audio helper IPC failed", EIO);
       }
     } else {
-      HelperAudioChild tmp{
-          .pid = m_audioChild.pid,
-          .adapterId = m_audioChild.adapterId,
-          .addr = m_audioChild.addr,
-          .profile = m_audioChild.profile,
-          .codec = m_audioChild.codec,
-          .quality = m_audioChild.quality,
-          .sampleRate = m_audioChild.sampleRate,
-          .stateFilePath = m_audioChild.stateFilePath,
-      };
       const HelperAudioPaths paths{
           .stateFilePath = m_a2dpStateFile,
           .a2dpBin = m_a2dpDaemonBin,
           .hfpBin = m_hfpDaemonBin,
       };
       reply = (op == kHelperOpSwitchCodec)
-          ? switchChildAudioCodec(tmp, adapterId, hciNode, ubtNode, addrStr, request, paths, m_verbose)
-          : startChildAudioProcess(tmp, adapterId, hciNode, ubtNode, addrStr, request, paths, m_verbose);
-      m_audioChild.pid = tmp.pid;
-      m_audioChild.adapterId = std::move(tmp.adapterId);
-      m_audioChild.addr = std::move(tmp.addr);
-      m_audioChild.profile = tmp.profile;
-      m_audioChild.codec = tmp.codec;
-      m_audioChild.quality = tmp.quality;
-      m_audioChild.sampleRate = tmp.sampleRate;
-      m_audioChild.stateFilePath = std::move(tmp.stateFilePath);
+          ? switchSessionAudioCodec(
+                m_audioSession->session, adapterId, hciNode, ubtNode, addrStr, request, paths, m_verbose
+            )
+          : startAudioSessionChildren(
+                m_audioSession->session, adapterId, hciNode, ubtNode, addrStr, request, paths, m_verbose
+            );
     }
 
     if (reply[0] != 0) {
@@ -1774,6 +1920,9 @@ namespace bsdbluezd {
       stopAudioSession(adapterId, addr);
       return {};
     }
+    if (const auto ait = m_openAdapters.find(std::string(adapterId)); ait != m_openAdapters.end()) {
+      releaseL2capHold(ait->second, addr.toString());
+    }
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
     return dispatchAudioHelperOp(kHelperOpStartAudio, adapterId, addr, request);
 #else
@@ -1788,6 +1937,9 @@ namespace bsdbluezd {
   ) {
     if (request.profile == AudioProfile::Off) {
       return makeError(BluezError::NotSupported, "cannot switch codec when audio profile is off");
+    }
+    if (const auto ait = m_openAdapters.find(std::string(adapterId)); ait != m_openAdapters.end()) {
+      releaseL2capHold(ait->second, addr.toString());
     }
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
     return dispatchAudioHelperOp(kHelperOpSwitchCodec, adapterId, addr, request);
@@ -1811,12 +1963,21 @@ namespace bsdbluezd {
       }
       return;
     }
-#endif
-    if (m_audioChild.pid > 0 && (addr.isZero() || m_audioChild.addr == addr.toString())) {
-      stopTrackedAudioProcess();
+    const std::string addrStr = addr.toString();
+    const auto& session = m_audioSession->session;
+    const bool hasMatchingChild = (session.a2dpChild.pid > 0 && (addr.isZero() || session.a2dpChild.addr == addrStr))
+        || (session.hfpChild.pid > 0 && (addr.isZero() || session.hfpChild.addr == addrStr));
+    if (hasMatchingChild) {
+      stopTrackedAudioProcesses(addr);
     } else if (addr.isZero() && !m_a2dpStateFile.empty()) {
       (void)::unlink(m_a2dpStateFile.c_str());
     }
+#else
+    stopTrackedAudioProcesses(addr);
+    if (addr.isZero() && !m_a2dpStateFile.empty()) {
+      (void)::unlink(m_a2dpStateFile.c_str());
+    }
+#endif
   }
 
   std::optional<AudioRuntimeStatus> FreeBsdNetgraphBackend::queryAudioStatus(std::string_view adapterId) {
@@ -1849,26 +2010,7 @@ namespace bsdbluezd {
       return st;
     }
 
-    HelperAudioChild tmp{
-        .pid = m_audioChild.pid,
-        .adapterId = m_audioChild.adapterId,
-        .addr = m_audioChild.addr,
-        .profile = m_audioChild.profile,
-        .codec = m_audioChild.codec,
-        .quality = m_audioChild.quality,
-        .sampleRate = m_audioChild.sampleRate,
-        .stateFilePath = m_audioChild.stateFilePath,
-    };
-    const AudioRuntimeStatus st = buildAudioRuntimeStatus(tmp, adapterId);
-    m_audioChild.pid = tmp.pid;
-    m_audioChild.adapterId = std::move(tmp.adapterId);
-    m_audioChild.addr = std::move(tmp.addr);
-    m_audioChild.profile = tmp.profile;
-    m_audioChild.codec = tmp.codec;
-    m_audioChild.quality = tmp.quality;
-    m_audioChild.sampleRate = tmp.sampleRate;
-    m_audioChild.stateFilePath = std::move(tmp.stateFilePath);
-    return st;
+    return buildSessionRuntimeStatus(m_audioSession->session, adapterId);
 #else
     (void)adapterId;
     return std::nullopt;

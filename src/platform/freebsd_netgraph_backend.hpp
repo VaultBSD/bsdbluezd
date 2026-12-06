@@ -116,23 +116,14 @@ namespace bsdbluezd {
       std::map<std::uint16_t, std::string> handleToAddr;
     };
 
-    struct TrackedAudioChild {
-      std::int64_t pid = -1;
-      std::string adapterId;
-      std::string addr;
-      AudioProfile profile = AudioProfile::Off;
-      AudioCodec codec = AudioCodec::None;
-      AudioQuality quality = AudioQuality::High;
-      std::uint32_t sampleRate = 48000U;
-      std::string stateFilePath;
-    };
+    struct AudioSessionImpl;
 
     [[nodiscard]] Result<void> updateScanEnable(OpenAdapter& ad);
     [[nodiscard]] Result<int> openHoldHandle(const BdAddr& localAddr, const BdAddr& remoteAddr);
     void closeHoldHandle(int handleOrFd) noexcept;
     void ensureL2capHold(OpenAdapter& ad, const BdAddr& addr) noexcept;
     void releaseL2capHold(OpenAdapter& ad, const std::string& addrKey) noexcept;
-    void stopTrackedAudioProcess() noexcept;
+    void stopTrackedAudioProcesses(const BdAddr& addr) noexcept;
     [[nodiscard]] Result<void> dispatchAudioHelperOp(
         std::uint8_t op, std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request
     );
@@ -146,7 +137,7 @@ namespace bsdbluezd {
     std::string m_a2dpStateFile = std::string(kDefaultA2dpStateFile);
     std::string m_a2dpDaemonBin = "/usr/local/sbin/bta2dpd";
     std::string m_hfpDaemonBin = "/usr/local/sbin/bthfpd";
-    TrackedAudioChild m_audioChild;
+    std::unique_ptr<AudioSessionImpl> m_audioSession;
     std::map<std::string, OpenAdapter> m_openAdapters;
     std::map<std::string, AdapterInfo> m_knownAdapters;
     HciEventCallback m_callback;

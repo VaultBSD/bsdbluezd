@@ -967,7 +967,8 @@ namespace {
   }
 
   void testAudioProfileSwitchingUiAndRouter() {
-    // 1. PulseAudioRouter A2DP <-> HFP <-> Off routing & clean module unloading
+    // 1. PulseAudioRouter A2DP <-> HFP <-> Off routing, move-before-unload ordering, 350ms settle timer, & clean
+    //    module unloading
     std::vector<QStringList> pactlCalls;
     QString probedPath;
     int nextModId = 100;
@@ -978,10 +979,15 @@ namespace {
         },
         [&](const QStringList& args, QString* stdOut, QString* /*stdErr*/) {
           pactlCalls.push_back(args);
-          if (args.contains(QString::fromUtf8("get-default-sink")) && stdOut != nullptr) {
+          const QString joined = args.join(QChar::fromLatin1(' '));
+          if (joined == QString::fromUtf8("get-default-sink") && stdOut != nullptr) {
             *stdOut = QString::fromUtf8("oss_output.dsp0");
-          } else if (args.contains(QString::fromUtf8("get-default-source")) && stdOut != nullptr) {
+          } else if (joined == QString::fromUtf8("get-default-source") && stdOut != nullptr) {
             *stdOut = QString::fromUtf8("oss_input.dsp1");
+          } else if (joined == QString::fromUtf8("list short sink-inputs") && stdOut != nullptr) {
+            *stdOut = QString::fromUtf8("41\t0\t1\tprotocol-native.c\n");
+          } else if (joined == QString::fromUtf8("list short source-outputs") && stdOut != nullptr) {
+            *stdOut = QString::fromUtf8("52\t0\t1\tprotocol-native.c\n");
           } else if (args.contains(QString::fromUtf8("load-module")) && stdOut != nullptr) {
             *stdOut = QString::number(nextModId++);
           }
@@ -1017,7 +1023,8 @@ namespace {
     }
     CHECK(sawA2dpLoad);
 
-    // Switch A2DP -> HFP: unloads module 100 BEFORE loading /dev/dsp.bthfp with rate=16000 channels=1 audio-headset
+    // Switch A2DP -> HFP: moves sink-inputs to fallback BEFORE unloading module 100, waits 350ms settle timer,
+    // THEN loads /dev/dsp.bthfp with rate=16000 channels=1 audio-headset.
     pactlCalls.clear();
     router.syncAudioRoute(
         AudioRouteTarget{
@@ -1028,14 +1035,32 @@ namespace {
             .channels = 1U,
         }
     );
-    CHECK(router.isRouted());
-    CHECK(probedPath == QString::fromUtf8("/dev/dsp.bthfp"));
+    CHECK(!router.isRouted());
+    std::optional<std::size_t> moveFallbackIdx;
     std::optional<std::size_t> unloadIdx;
-    std::optional<std::size_t> loadIdx;
     for (std::size_t i = 0U; i < pactlCalls.size(); ++i) {
+      if (pactlCalls[i]
+          == QStringList{
+              QString::fromUtf8("move-sink-input"), QString::fromUtf8("41"), QString::fromUtf8("oss_output.dsp0")
+          }) {
+        moveFallbackIdx = i;
+      }
       if (pactlCalls[i] == QStringList{QString::fromUtf8("unload-module"), QString::fromUtf8("100")}) {
         unloadIdx = i;
       }
+      CHECK(!pactlCalls[i].contains(QString::fromUtf8("load-module")));
+    }
+    CHECK(moveFallbackIdx.has_value() && unloadIdx.has_value() && *moveFallbackIdx < *unloadIdx);
+
+    QElapsedTimer switchWait;
+    switchWait.start();
+    while (!router.isRouted() && switchWait.elapsed() < 1500) {
+      QApplication::processEvents(QEventLoop::AllEvents, 10);
+    }
+    CHECK(router.isRouted());
+    CHECK(probedPath == QString::fromUtf8("/dev/dsp.bthfp"));
+    std::optional<std::size_t> loadIdx;
+    for (std::size_t i = 0U; i < pactlCalls.size(); ++i) {
       if (pactlCalls[i].contains(QString::fromUtf8("load-module"))) {
         loadIdx = i;
         CHECK(pactlCalls[i].contains(QString::fromUtf8("device=/dev/dsp.bthfp")));
@@ -1045,15 +1070,34 @@ namespace {
         CHECK(pactlCalls[i].join(' ').contains(QString::fromUtf8("audio-headset")));
       }
     }
-    CHECK(unloadIdx.has_value() && loadIdx.has_value() && *loadIdx > *unloadIdx);
+    CHECK(loadIdx.has_value() && *loadIdx > *unloadIdx);
 
-    // Switch HFP -> off: unloads cleanly
+    // Switch HFP -> off: moves streams to fallback BEFORE unloading module 101.
     pactlCalls.clear();
     router.syncAudioRoute(AudioRouteTarget{.deviceName = "AirPods Pro 2", .profile = "off"});
     CHECK(!router.isRouted());
-    CHECK(std::ranges::any_of(pactlCalls, [](const QStringList& c) {
-      return c == QStringList{QString::fromUtf8("unload-module"), QString::fromUtf8("101")};
-    }));
+    std::optional<std::size_t> offMoveSinkIdx;
+    std::optional<std::size_t> offMoveSrcIdx;
+    std::optional<std::size_t> offUnloadIdx;
+    for (std::size_t i = 0U; i < pactlCalls.size(); ++i) {
+      if (pactlCalls[i]
+          == QStringList{
+              QString::fromUtf8("move-sink-input"), QString::fromUtf8("41"), QString::fromUtf8("oss_output.dsp0")
+          }) {
+        offMoveSinkIdx = i;
+      }
+      if (pactlCalls[i]
+          == QStringList{
+              QString::fromUtf8("move-source-output"), QString::fromUtf8("52"), QString::fromUtf8("oss_input.dsp1")
+          }) {
+        offMoveSrcIdx = i;
+      }
+      if (pactlCalls[i] == QStringList{QString::fromUtf8("unload-module"), QString::fromUtf8("101")}) {
+        offUnloadIdx = i;
+      }
+    }
+    CHECK(offMoveSinkIdx.has_value() && offMoveSrcIdx.has_value() && offUnloadIdx.has_value());
+    CHECK(*offMoveSinkIdx < *offUnloadIdx && *offMoveSrcIdx < *offUnloadIdx);
 
     // 2. DeviceRowWidget & MainWindow & AppletController audio profile/codec UI controls
     AppletStateModel model;
@@ -1312,6 +1356,116 @@ namespace {
     CHECK(timedOutErr);
     CHECK(timeoutMsg.contains(QString::fromUtf8("was not ready in time")));
     CHECK(probeCalls == 20);
+
+    // 4. Idempotent reuse of already-loaded A2DP and HFP module-oss (e.g. loaded by noctalia) without unload/reload,
+    //    plus move-streams-before-unload when replacing a mismatched existing module.
+    {
+      std::vector<QStringList> idemCalls;
+      QString mockModules = QString::fromUtf8(
+          "42\tmodule-oss\tdevice=/dev/dsp.bta2dp sink_name=bsdbluez_headset "
+          "sink_properties='device.description=\"AirPods Pro 2\" device.icon_name=audio-headphones' "
+          "rate=48000 channels=2 record=0\n"
+      );
+      PulseAudioRouter idemRouter(
+          [](const QString&) { return true; },
+          [&](const QStringList& args, QString* stdOut, QString* /*stdErr*/) {
+            idemCalls.push_back(args);
+            const QString joined = args.join(QChar::fromLatin1(' '));
+            if (joined == QString::fromUtf8("get-default-sink") && stdOut != nullptr) {
+              *stdOut = QString::fromUtf8("oss_output.dsp0");
+            } else if (joined == QString::fromUtf8("get-default-source") && stdOut != nullptr) {
+              *stdOut = QString::fromUtf8("oss_input.dsp1");
+            } else if (joined == QString::fromUtf8("list short modules") && stdOut != nullptr) {
+              *stdOut = mockModules;
+            } else if (joined == QString::fromUtf8("list short sink-inputs") && stdOut != nullptr) {
+              *stdOut = QString::fromUtf8("71\t0\t1\tprotocol-native.c\n");
+            } else if (joined == QString::fromUtf8("list short source-outputs") && stdOut != nullptr) {
+              *stdOut = QString::fromUtf8("81\t0\t1\tprotocol-native.c\n");
+            } else if (args.startsWith(QString::fromUtf8("load-module")) && stdOut != nullptr) {
+              *stdOut = QString::fromUtf8("99");
+            }
+            return true;
+          },
+          5
+      );
+      idemRouter.syncAudioRoute(
+          AudioRouteTarget{
+              .deviceName = "AirPods Pro 2",
+              .profile = "a2dp_sink",
+              .dspDevice = "/dev/dsp.bta2dp",
+              .sampleRate = 48000U,
+              .channels = 2U,
+          }
+      );
+      CHECK(idemRouter.isRouted());
+      CHECK(std::ranges::none_of(idemCalls, [](const QStringList& c) {
+        return c.contains(QString::fromUtf8("unload-module")) || c.contains(QString::fromUtf8("load-module"));
+      }));
+      CHECK(std::ranges::any_of(idemCalls, [](const QStringList& c) {
+        return c == QStringList{QString::fromUtf8("set-default-sink"), QString::fromUtf8("bsdbluez_headset")};
+      }));
+      CHECK(std::ranges::any_of(idemCalls, [](const QStringList& c) {
+        return c
+            == QStringList{
+                QString::fromUtf8("move-sink-input"), QString::fromUtf8("71"), QString::fromUtf8("bsdbluez_headset")
+            };
+      }));
+      idemRouter.onAudioDeviceDisconnected();
+      CHECK(!idemRouter.isRouted());
+      CHECK(std::ranges::any_of(idemCalls, [](const QStringList& c) {
+        return c == QStringList{QString::fromUtf8("unload-module"), QString::fromUtf8("42")};
+      }));
+
+      // Identical HFP module reuse
+      idemCalls.clear();
+      mockModules = QString::fromUtf8(
+          "43\tmodule-oss\tdevice=/dev/dsp.bthfp sink_name=bsdbluez_headset source_name=bsdbluez_headset_mic "
+          "rate=16000 channels=1\n"
+      );
+      idemRouter.syncAudioRoute(
+          AudioRouteTarget{
+              .deviceName = "AirPods Pro 2",
+              .profile = "hfp_hf",
+              .dspDevice = "/dev/dsp.bthfp",
+              .sampleRate = 16000U,
+              .channels = 1U,
+          }
+      );
+      CHECK(idemRouter.isRouted());
+      CHECK(std::ranges::none_of(idemCalls, [](const QStringList& c) {
+        return c.contains(QString::fromUtf8("unload-module")) || c.contains(QString::fromUtf8("load-module"));
+      }));
+      CHECK(std::ranges::any_of(idemCalls, [](const QStringList& c) {
+        return c
+            == QStringList{
+                QString::fromUtf8("move-source-output"), QString::fromUtf8("81"),
+                QString::fromUtf8("bsdbluez_headset_mic")
+            };
+      }));
+
+      // Cancel active profile switch during 350ms settle timer -> stays unrouted and never loads HFP.
+      idemCalls.clear();
+      idemRouter.syncAudioRoute(
+          AudioRouteTarget{
+              .deviceName = "AirPods Pro 2",
+              .profile = "a2dp_sink",
+              .dspDevice = "/dev/dsp.bta2dp",
+              .sampleRate = 48000U,
+              .channels = 2U,
+          }
+      );
+      CHECK(!idemRouter.isRouted());
+      idemRouter.syncAudioRoute(AudioRouteTarget{.deviceName = "AirPods Pro 2", .profile = "off"});
+      QElapsedTimer cancelWait;
+      cancelWait.start();
+      while (cancelWait.elapsed() < 420) {
+        QApplication::processEvents(QEventLoop::AllEvents, 20);
+      }
+      CHECK(!idemRouter.isRouted());
+      CHECK(std::ranges::none_of(idemCalls, [](const QStringList& c) {
+        return c.contains(QString::fromUtf8("load-module"));
+      }));
+    }
   }
 
 } // namespace

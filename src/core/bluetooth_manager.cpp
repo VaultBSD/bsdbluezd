@@ -1328,6 +1328,12 @@ namespace bsdbluezd {
     } else {
       req.sampleRate = 0U;
     }
+    if (audio.activeProfile != AudioProfile::Off) {
+      const bool hasA2dp = std::ranges::find(audio.availableProfiles, "a2dp_sink") != audio.availableProfiles.end();
+      const bool hasHfp = std::ranges::find(audio.availableProfiles, "hfp_hf") != audio.availableProfiles.end();
+      req.enableA2dp = hasA2dp || audio.activeProfile == AudioProfile::A2dpSink;
+      req.enableHfp = hasHfp || audio.activeProfile == AudioProfile::HfpHf;
+    }
     return req;
   }
 

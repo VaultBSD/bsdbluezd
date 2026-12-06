@@ -24,6 +24,37 @@ namespace bsdbluez::applet {
     constexpr auto kDefaultDspPath = "/dev/dsp.bthfp";
     constexpr auto kSinkName = "bsdbluez_headset";
     constexpr auto kSourceName = "bsdbluez_headset_mic";
+    constexpr int kProfileSwitchSettleMs = 350;
+
+    QStringList splitModuleArgs(const QString& argsStr) {
+      QStringList tokens;
+      QString current;
+      QChar quoteChar;
+      for (const QChar ch : argsStr) {
+        if (!quoteChar.isNull()) {
+          current.append(ch);
+          if (ch == quoteChar) {
+            quoteChar = QChar();
+          }
+          continue;
+        }
+        if (ch == QChar::fromLatin1('\'') || ch == QChar::fromLatin1('"')) {
+          quoteChar = ch;
+          current.append(ch);
+        } else if (ch.isSpace()) {
+          if (!current.isEmpty()) {
+            tokens.append(current);
+            current.clear();
+          }
+        } else {
+          current.append(ch);
+        }
+      }
+      if (!current.isEmpty()) {
+        tokens.append(current);
+      }
+      return tokens;
+    }
 
     bool defaultDevicePathReady(const QString& dspPath) {
       const QByteArray bytes = dspPath.toUtf8();
@@ -82,7 +113,7 @@ namespace bsdbluez::applet {
   PulseAudioRouter::PulseAudioRouter(
       DevicePathReadyFn devicePathReadyFn, PactlRunnerFn pactlRunnerFn, int pollIntervalMs, QObject* parent
   )
-      : QObject(parent), m_waitTimer(this),
+      : QObject(parent), m_waitTimer(this), m_switchSettleTimer(this),
         m_devicePathReadyFn(
             devicePathReadyFn ? std::move(devicePathReadyFn) : DevicePathReadyFn{defaultDevicePathReady}
         ),
@@ -90,30 +121,86 @@ namespace bsdbluez::applet {
     m_waitTimer.setInterval(std::max(1, pollIntervalMs));
     m_waitTimer.setSingleShot(false);
     connect(&m_waitTimer, &QTimer::timeout, this, &PulseAudioRouter::tryAttachDevice);
+
+    m_switchSettleTimer.setInterval(kProfileSwitchSettleMs);
+    m_switchSettleTimer.setSingleShot(true);
+    connect(&m_switchSettleTimer, &QTimer::timeout, this, &PulseAudioRouter::beginAttach);
   }
 
   PulseAudioRouter::~PulseAudioRouter() {
     m_waitTimer.stop();
+    m_switchSettleTimer.stop();
     restoreDefaultRoute();
   }
 
-  void PulseAudioRouter::unloadStaleHeadsetModules() {
+  int PulseAudioRouter::findMatchingOrUnloadStaleModules(const QString& dspPath, bool isA2dp) {
     QString modsOut;
     if (!m_pactlRunnerFn(
             {QString::fromUtf8("list"), QString::fromUtf8("short"), QString::fromUtf8("modules")}, &modsOut, nullptr
         )) {
-      return;
+      return -1;
     }
+    int matchedId = -1;
+    QList<int> staleIds;
+    bool staleHasSource = false;
+    const QString expectedSinkArg = QString::fromUtf8("sink_name=") + QString::fromUtf8(kSinkName);
+    const QString expectedDeviceArg = QString::fromUtf8("device=") + dspPath;
+    const QString expectedSourceArg = QString::fromUtf8("source_name=") + QString::fromUtf8(kSourceName);
+    const QString expectedRecord0Arg = QString::fromUtf8("record=0");
+
     const QStringList lines = modsOut.split(QChar::fromLatin1('\n'), Qt::SkipEmptyParts);
     for (const QString& line : lines) {
       if (!line.contains(QString::fromUtf8(kSinkName))) {
         continue;
       }
       const QStringList cols = line.split(QChar::fromLatin1('\t'), Qt::SkipEmptyParts);
-      if (!cols.isEmpty()) {
-        (void)m_pactlRunnerFn({QString::fromUtf8("unload-module"), cols.first().trimmed()}, nullptr, nullptr);
+      if (cols.isEmpty()) {
+        continue;
+      }
+      bool ok = false;
+      const int modId = cols.first().trimmed().toInt(&ok);
+      if (!ok || modId < 0) {
+        continue;
+      }
+      const bool isModuleOss = (cols.size() >= 2 && cols.at(1).trimmed() == QString::fromUtf8("module-oss"));
+      const QString argsStr = (cols.size() >= 3) ? cols.mid(2).join(QChar::fromLatin1(' ')) : QString();
+      const QStringList tokens = splitModuleArgs(argsStr);
+      const bool hasSink = tokens.contains(expectedSinkArg);
+      const bool hasDevice = tokens.contains(expectedDeviceArg);
+      const bool hasRecord0 = tokens.contains(expectedRecord0Arg);
+      const bool hasMicSource = tokens.contains(expectedSourceArg);
+      const bool modeMatches = isA2dp ? (hasRecord0 && !hasMicSource) : (hasMicSource && !hasRecord0);
+
+      if (matchedId < 0 && isModuleOss && hasSink && hasDevice && modeMatches) {
+        matchedId = modId;
+      } else {
+        staleIds.append(modId);
+        if (hasMicSource || !hasRecord0) {
+          staleHasSource = true;
+        }
       }
     }
+
+    if (!staleIds.isEmpty()) {
+      const QString fallbackSink = !m_prevSink.isEmpty()
+          ? m_prevSink
+          : findFallbackNode(QString::fromUtf8("sinks"), QString::fromUtf8(kSinkName));
+      if (!fallbackSink.isEmpty()) {
+        moveAllStreams(QString::fromUtf8("sink-inputs"), QString::fromUtf8("move-sink-input"), fallbackSink);
+      }
+      if (staleHasSource) {
+        const QString fallbackSource = !m_prevSource.isEmpty()
+            ? m_prevSource
+            : findFallbackNode(QString::fromUtf8("sources"), QString::fromUtf8(kSourceName));
+        if (!fallbackSource.isEmpty()) {
+          moveAllStreams(QString::fromUtf8("source-outputs"), QString::fromUtf8("move-source-output"), fallbackSource);
+        }
+      }
+      for (const int id : staleIds) {
+        (void)m_pactlRunnerFn({QString::fromUtf8("unload-module"), QString::number(id)}, nullptr, nullptr);
+      }
+    }
+    return matchedId;
   }
 
   void PulseAudioRouter::moveAllStreams(const QString& listKind, const QString& moveCmd, const QString& targetName) {
@@ -156,10 +243,14 @@ namespace bsdbluez::applet {
       onAudioDeviceDisconnected();
       return;
     }
-    if (m_activeRequested && m_target == target && (m_moduleId >= 0 || m_waitTimer.isActive())) {
+    if (m_activeRequested
+        && m_target == target
+        && (m_moduleId >= 0 || m_waitTimer.isActive() || m_switchSettleTimer.isActive())) {
       return;
     }
+    const bool switchingActiveProfile = (m_moduleId >= 0 || m_switchSettleTimer.isActive());
     m_waitTimer.stop();
+    m_switchSettleTimer.stop();
     if (m_moduleId >= 0) {
       restoreDefaultRoute();
     }
@@ -167,6 +258,17 @@ namespace bsdbluez::applet {
     m_activeDeviceName = QString::fromStdString(target.deviceName);
     m_activeRequested = true;
     m_attempts = 0;
+    if (switchingActiveProfile) {
+      m_switchSettleTimer.start();
+    } else {
+      beginAttach();
+    }
+  }
+
+  void PulseAudioRouter::beginAttach() {
+    if (!m_activeRequested || m_moduleId >= 0) {
+      return;
+    }
     tryAttachDevice();
     if (m_activeRequested && m_moduleId < 0 && !m_waitTimer.isActive()) {
       m_waitTimer.start();
@@ -188,6 +290,7 @@ namespace bsdbluez::applet {
   void PulseAudioRouter::onAudioDeviceDisconnected() {
     m_activeRequested = false;
     m_waitTimer.stop();
+    m_switchSettleTimer.stop();
     m_attempts = 0;
     m_target = AudioRouteTarget{};
     if (m_moduleId >= 0) {
@@ -233,71 +336,78 @@ namespace bsdbluez::applet {
       m_prevSource.clear();
     }
 
-    unloadStaleHeadsetModules();
+    const int reusedId = findMatchingOrUnloadStaleModules(dspPath, isA2dp);
 
-    QString modOut;
-    QString modErr;
-    const QString safeDesc = sanitizeProplistValue(m_activeDeviceName);
     const std::uint32_t defaultRate = isA2dp ? 48000U : 16000U;
     const std::uint32_t rate = m_target.sampleRate != 0U ? m_target.sampleRate : defaultRate;
     const std::uint8_t defaultChannels = isA2dp ? 2U : 1U;
     const std::uint8_t channels = m_target.channels != 0U ? m_target.channels : defaultChannels;
-    QStringList loadArgs{
-        QString::fromUtf8("load-module"),
-        QString::fromUtf8("module-oss"),
-        QString::fromUtf8("device=%1").arg(dspPath),
-        QString::fromUtf8("sink_name=%1").arg(QString::fromUtf8(kSinkName)),
-    };
-    if (isA2dp) {
-      loadArgs.append(
-          QString::fromUtf8("sink_properties='device.description=\"%1\" device.icon_name=audio-headphones'")
-              .arg(safeDesc)
-      );
-      loadArgs.append(QString::fromUtf8("rate=%1").arg(rate));
-      loadArgs.append(QString::fromUtf8("channels=%1").arg(channels));
-      loadArgs.append(QString::fromUtf8("record=0"));
-    } else {
-      loadArgs.append(QString::fromUtf8("source_name=%1").arg(QString::fromUtf8(kSourceName)));
-      loadArgs.append(
-          QString::fromUtf8("sink_properties='device.description=\"%1\" device.icon_name=audio-headset'").arg(safeDesc)
-      );
-      loadArgs.append(
-          QString::fromUtf8("source_properties='device.description=\"%1\" device.icon_name=audio-headset'")
-              .arg(safeDesc)
-      );
-      loadArgs.append(QString::fromUtf8("rate=%1").arg(rate));
-      loadArgs.append(QString::fromUtf8("channels=%1").arg(channels));
-    }
-    if (!m_pactlRunnerFn(loadArgs, &modOut, &modErr)) {
-      if (std::getenv("BSDBLUEZ_APPLET_DEBUG") != nullptr) {
-        (void)std::fprintf(stderr, "bsdbluez-applet: pactl load-module failed: %s\n", modErr.toUtf8().constData());
-        (void)std::fflush(stderr);
-      }
-      m_prevSink.clear();
-      m_prevSource.clear();
-      Q_EMIT audioRouteChanged(
-          QString::fromUtf8("Failed to switch audio to %1: %2").arg(m_activeDeviceName, modErr), true
-      );
-      return;
-    }
 
-    bool ok = false;
-    const int parsedId = modOut.trimmed().toInt(&ok);
-    if (!ok || parsedId < 0) {
-      if (std::getenv("BSDBLUEZ_APPLET_DEBUG") != nullptr) {
-        (void)std::fprintf(
-            stderr, "bsdbluez-applet: pactl load-module returned invalid module id: '%s'\n", modOut.toUtf8().constData()
+    if (reusedId >= 0) {
+      m_moduleId = reusedId;
+    } else {
+      QString modOut;
+      QString modErr;
+      const QString safeDesc = sanitizeProplistValue(m_activeDeviceName);
+      QStringList loadArgs{
+          QString::fromUtf8("load-module"),
+          QString::fromUtf8("module-oss"),
+          QString::fromUtf8("device=%1").arg(dspPath),
+          QString::fromUtf8("sink_name=%1").arg(QString::fromUtf8(kSinkName)),
+      };
+      if (isA2dp) {
+        loadArgs.append(
+            QString::fromUtf8("sink_properties='device.description=\"%1\" device.icon_name=audio-headphones'")
+                .arg(safeDesc)
         );
-        (void)std::fflush(stderr);
+        loadArgs.append(QString::fromUtf8("rate=%1").arg(rate));
+        loadArgs.append(QString::fromUtf8("channels=%1").arg(channels));
+        loadArgs.append(QString::fromUtf8("record=0"));
+      } else {
+        loadArgs.append(QString::fromUtf8("source_name=%1").arg(QString::fromUtf8(kSourceName)));
+        loadArgs.append(
+            QString::fromUtf8("sink_properties='device.description=\"%1\" device.icon_name=audio-headset'")
+                .arg(safeDesc)
+        );
+        loadArgs.append(
+            QString::fromUtf8("source_properties='device.description=\"%1\" device.icon_name=audio-headset'")
+                .arg(safeDesc)
+        );
+        loadArgs.append(QString::fromUtf8("rate=%1").arg(rate));
+        loadArgs.append(QString::fromUtf8("channels=%1").arg(channels));
       }
-      m_prevSink.clear();
-      m_prevSource.clear();
-      Q_EMIT audioRouteChanged(
-          QString::fromUtf8("Failed to switch audio to %1: invalid pactl module id").arg(m_activeDeviceName), true
-      );
-      return;
+      if (!m_pactlRunnerFn(loadArgs, &modOut, &modErr)) {
+        if (std::getenv("BSDBLUEZ_APPLET_DEBUG") != nullptr) {
+          (void)std::fprintf(stderr, "bsdbluez-applet: pactl load-module failed: %s\n", modErr.toUtf8().constData());
+          (void)std::fflush(stderr);
+        }
+        m_prevSink.clear();
+        m_prevSource.clear();
+        Q_EMIT audioRouteChanged(
+            QString::fromUtf8("Failed to switch audio to %1: %2").arg(m_activeDeviceName, modErr), true
+        );
+        return;
+      }
+
+      bool ok = false;
+      const int parsedId = modOut.trimmed().toInt(&ok);
+      if (!ok || parsedId < 0) {
+        if (std::getenv("BSDBLUEZ_APPLET_DEBUG") != nullptr) {
+          (void)std::fprintf(
+              stderr, "bsdbluez-applet: pactl load-module returned invalid module id: '%s'\n",
+              modOut.toUtf8().constData()
+          );
+          (void)std::fflush(stderr);
+        }
+        m_prevSink.clear();
+        m_prevSource.clear();
+        Q_EMIT audioRouteChanged(
+            QString::fromUtf8("Failed to switch audio to %1: invalid pactl module id").arg(m_activeDeviceName), true
+        );
+        return;
+      }
+      m_moduleId = parsedId;
     }
-    m_moduleId = parsedId;
 
     (void)m_pactlRunnerFn({QString::fromUtf8("set-default-sink"), QString::fromUtf8(kSinkName)}, nullptr, nullptr);
     moveAllStreams(

@@ -1067,13 +1067,15 @@ namespace bsdbluez::applet {
     void audioRouteChanged(QString message, bool isError);
 
   private:
+    void beginAttach();
     void tryAttachDevice();
     void restoreDefaultRoute();
-    void unloadStaleHeadsetModules();
+    [[nodiscard]] int findMatchingOrUnloadStaleModules(const QString& dspPath, bool isA2dp);
     void moveAllStreams(const QString& listKind, const QString& moveCmd, const QString& targetName);
     [[nodiscard]] QString findFallbackNode(const QString& listKind, const QString& excludePrefix);
 
     QTimer m_waitTimer;
+    QTimer m_switchSettleTimer;
     DevicePathReadyFn m_devicePathReadyFn;
     PactlRunnerFn m_pactlRunnerFn;
     AudioRouteTarget m_target;
