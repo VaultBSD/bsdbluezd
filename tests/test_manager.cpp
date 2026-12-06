@@ -1061,29 +1061,39 @@ namespace {
       TEST_CHECK(!localBackend.querySdpUuids("hci0", probeAddr).empty());
       TEST_CHECK(!localBackend.hasL2capHold("hci0", probeAddr));
       // Releasing PSM=SDP hold before setAudioSession(active) and switchAudioCodec(active).
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+      const bool hasBthfpd = (::access("/usr/local/sbin/bthfpd", X_OK) == 0);
+#else
+      constexpr bool hasBthfpd = true;
+#endif
       TEST_CHECK(
           localBackend.setAudioSession("hci0", probeAddr, AudioSessionRequest{.profile = AudioProfile::Off}).has_value()
       );
       TEST_CHECK(localBackend.hasL2capHold("hci0", probeAddr));
-      TEST_CHECK(localBackend
-                     .setAudioSession(
-                         "hci0", probeAddr,
-                         AudioSessionRequest{.profile = AudioProfile::HfpHf, .codec = AudioCodec::Msbc}
-                     )
-                     .has_value());
+      const auto sessHfpRes = localBackend.setAudioSession(
+          "hci0", probeAddr, AudioSessionRequest{.profile = AudioProfile::HfpHf, .codec = AudioCodec::Msbc}
+      );
+      if (hasBthfpd) {
+        TEST_CHECK(sessHfpRes.has_value());
+      } else {
+        TEST_CHECK(!sessHfpRes.has_value() && sessHfpRes.error().code == BluezError::NotAvailable);
+      }
       TEST_CHECK(!localBackend.hasL2capHold("hci0", probeAddr));
 
       TEST_CHECK(
           localBackend.setAudioSession("hci0", probeAddr, AudioSessionRequest{.profile = AudioProfile::Off}).has_value()
       );
       TEST_CHECK(localBackend.hasL2capHold("hci0", probeAddr));
-      TEST_CHECK(localBackend
-                     .switchAudioCodec(
-                         "hci0", probeAddr,
-                         AudioSessionRequest{.profile = AudioProfile::HfpHf, .codec = AudioCodec::Cvsd}
-                     )
-                     .has_value());
+      const auto swHfpRes = localBackend.switchAudioCodec(
+          "hci0", probeAddr, AudioSessionRequest{.profile = AudioProfile::HfpHf, .codec = AudioCodec::Cvsd}
+      );
+      if (hasBthfpd) {
+        TEST_CHECK(swHfpRes.has_value());
+      } else {
+        TEST_CHECK(!swHfpRes.has_value() && swHfpRes.error().code == BluezError::NotAvailable);
+      }
       TEST_CHECK(!localBackend.hasL2capHold("hci0", probeAddr));
+      localBackend.stopAudioSession("hci0", probeAddr);
 
       const auto swOff =
           localBackend.switchAudioCodec("hci0", probeAddr, AudioSessionRequest{.profile = AudioProfile::Off});
@@ -2057,6 +2067,11 @@ int main(int argc, char** argv) {
         (void)::close(fd);
       }
     }
+    sigset_t usrSet;
+    sigemptyset(&usrSet);
+    sigaddset(&usrSet, SIGUSR1);
+    sigaddset(&usrSet, SIGUSR2);
+    (void)::sigprocmask(SIG_BLOCK, &usrSet, nullptr);
     if (const char* pidDir = std::getenv("BSDBLUEZD_TEST_PID_DIR"); pidDir != nullptr && pidDir[0] != '\0') {
       const std::string pidFile = std::string(pidDir) + (isHfp ? "/hfp.pid" : "/a2dp.pid");
       const int pfd = ::open(pidFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -2066,11 +2081,6 @@ int main(int argc, char** argv) {
         (void)::close(pfd);
       }
     }
-    sigset_t usrSet;
-    sigemptyset(&usrSet);
-    sigaddset(&usrSet, SIGUSR1);
-    sigaddset(&usrSet, SIGUSR2);
-    (void)::sigprocmask(SIG_BLOCK, &usrSet, nullptr);
     for (;;) {
       int sig = 0;
       if (::sigwait(&usrSet, &sig) == 0) {
