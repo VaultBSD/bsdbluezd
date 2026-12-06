@@ -117,6 +117,11 @@ namespace {
     TEST_CHECK(hci::buildInquiryCmd(8U, 0U).size() == 9U);
     TEST_CHECK(hci::buildSimpleCmd(hci::kOpInquiryCancel).size() == 4U);
     TEST_CHECK(hci::buildWriteScanEnableCmd(0x03U).back() == 0x03U);
+    const auto pageTimeoutCmd = hci::buildWritePageTimeoutCmd(0x4000U);
+    TEST_CHECK(pageTimeoutCmd == (std::vector<std::uint8_t>{0x01U, 0x18U, 0x0CU, 0x02U, 0x00U, 0x40U}));
+    TEST_CHECK(
+        hci::buildWritePageTimeoutCmd(0x2010U) == (std::vector<std::uint8_t>{0x01U, 0x18U, 0x0CU, 0x02U, 0x10U, 0x20U})
+    );
     TEST_CHECK(hci::buildWriteLocalNameCmd("flowx13").size() == 252U);
     TEST_CHECK(hci::buildWriteUint8Cmd(hci::kOpWriteInquiryMode, 0x02U).size() == 5U);
     TEST_CHECK(hci::buildWriteClassOfDeviceCmd(0x0C010CU).size() == 7U);

@@ -145,6 +145,12 @@ namespace bsdbluezd::hci {
     return buildWriteUint8Cmd(kOpWriteScanEnable, scanEnable);
   }
 
+  std::vector<std::uint8_t> buildWritePageTimeoutCmd(std::uint16_t slots) {
+    auto cmd = makeCmdHeader(kOpWritePageTimeout, 2U);
+    appendU16Le(cmd, slots);
+    return cmd;
+  }
+
   std::vector<std::uint8_t> buildWriteLocalNameCmd(std::string_view name) {
     auto cmd = makeCmdHeader(kOpWriteLocalName, 248U);
     const std::size_t copyLen = std::min<std::size_t>(name.size(), 247U);

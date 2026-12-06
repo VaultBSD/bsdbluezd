@@ -1449,6 +1449,8 @@ namespace bsdbluezd {
 
     // Enable RSSI + EIR inquiry results (mode 0x02) best-effort.
     std::ignore = m_sys.writeHciPacket(ad.fd, hci::buildWriteUint8Cmd(hci::kOpWriteInquiryMode, 0x02U));
+    // Raise BR/EDR Page Timeout to 10.24s (0x4000 * 0.625ms) best-effort.
+    std::ignore = m_sys.writeHciPacket(ad.fd, hci::buildWritePageTimeoutCmd(0x4000U));
     return {};
   }
 
@@ -1488,7 +1490,12 @@ namespace bsdbluezd {
       return makeError(BluezError::DoesNotExist, "adapter not open");
     }
     it->second.powered = powered;
-    return updateScanEnable(it->second);
+    auto res = updateScanEnable(it->second);
+    if (res.has_value() && powered) {
+      // Raise BR/EDR Page Timeout to 10.24s (0x4000 * 0.625ms) best-effort.
+      std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildWritePageTimeoutCmd(0x4000U));
+    }
+    return res;
   }
 
   Result<void> FreeBsdNetgraphBackend::setDiscoverable(std::string_view adapterId, bool discoverable) {

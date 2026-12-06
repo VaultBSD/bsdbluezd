@@ -37,6 +37,7 @@ namespace bsdbluezd::hci {
   inline constexpr std::uint16_t kOpSetEventMask = 0x0C01;
   inline constexpr std::uint16_t kOpWriteLocalName = 0x0C13;
   inline constexpr std::uint16_t kOpReadLocalName = 0x0C14;
+  inline constexpr std::uint16_t kOpWritePageTimeout = 0x0C18;
   inline constexpr std::uint16_t kOpReadScanEnable = 0x0C19;
   inline constexpr std::uint16_t kOpWriteScanEnable = 0x0C1A;
   inline constexpr std::uint16_t kOpReadClassOfDevice = 0x0C23;
@@ -200,6 +201,7 @@ namespace bsdbluezd::hci {
   [[nodiscard]] std::vector<std::uint8_t> buildInquiryCmd(std::uint8_t length128s, std::uint8_t numResponses);
   [[nodiscard]] std::vector<std::uint8_t> buildSimpleCmd(std::uint16_t opcode);
   [[nodiscard]] std::vector<std::uint8_t> buildWriteScanEnableCmd(std::uint8_t scanEnable);
+  [[nodiscard]] std::vector<std::uint8_t> buildWritePageTimeoutCmd(std::uint16_t slots);
   [[nodiscard]] std::vector<std::uint8_t> buildWriteLocalNameCmd(std::string_view name);
   [[nodiscard]] std::vector<std::uint8_t> buildWriteUint8Cmd(std::uint16_t opcode, std::uint8_t value);
   [[nodiscard]] std::vector<std::uint8_t> buildWriteClassOfDeviceCmd(std::uint32_t cod);

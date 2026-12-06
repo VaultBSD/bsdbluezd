@@ -206,6 +206,7 @@ namespace bsdbluezd::test {
         return makeError(BluezError::Failed, "stopDiscovery error");
       }
       ++m_stopDiscoveryCount;
+      m_callSequence.emplace_back("stopDiscovery");
       return {};
     }
 
@@ -215,6 +216,7 @@ namespace bsdbluezd::test {
         return makeError(BluezError::ConnectionAttemptFailed, "connect failed");
       }
       m_connectedAddrs.push_back(addr);
+      m_callSequence.emplace_back("connectDevice");
       return {};
     }
 
@@ -234,6 +236,7 @@ namespace bsdbluezd::test {
         return makeError(BluezError::AuthenticationFailed, "pair failed");
       }
       m_pairedAddrs.push_back(addr);
+      m_callSequence.emplace_back("pairDevice");
       return {};
     }
 

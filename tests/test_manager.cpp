@@ -139,9 +139,12 @@ namespace {
     sys.m_failOpen = false;
 
     TEST_CHECK(ng.openAdapter("hci0").has_value());
+    const auto expectedPageTimeout = hci::buildWritePageTimeoutCmd(0x4000U);
+    TEST_CHECK(std::ranges::count(sys.m_written, expectedPageTimeout) == 1);
     TEST_CHECK(ng.openAdapter("hci0").has_value());
     TEST_CHECK(ng.eventFileDescriptors() == std::vector<int>{42});
     TEST_CHECK(ng.setPowered("hci0", true).has_value());
+    TEST_CHECK(std::ranges::count(sys.m_written, expectedPageTimeout) == 2);
     TEST_CHECK(ng.setDiscoverable("hci0", true).has_value());
     TEST_CHECK(ng.setPairable("hci0", false).has_value());
     TEST_CHECK(ng.setLocalName("hci0", "FlowX13").has_value());
@@ -1049,6 +1052,112 @@ namespace {
     TEST_CHECK(agentClient.lastAgent().ownerBusName == ":1.1");
     TEST_CHECK(agentClient.lastAgent().objectPath == "/org/default/Agent");
     agentClient.deliverPendingReply(PairingReply{.accepted = true});
+  }
+
+  void testManagerConnectCancelsDiscovery() {
+    using namespace bsdbluezd;
+    test::MockAdapterBackend backend;
+    MemoryDeviceStore store;
+    AgentRegistry agents;
+    TEST_CHECK(agents.registerAgent(":1.1", "/org/default/Agent", "KeyboardDisplay").has_value());
+    test::MockAgentClient agentClient;
+    test::MockNotifier notifier;
+    backend.m_adapters.push_back(
+        AdapterInfo{
+            .id = "hci0",
+            .netgraphNode = "ubt0hci",
+            .address = *BdAddr::parse("AA:BB:CC:DD:EE:04"),
+            .name = "disc-hci0",
+            .powered = true,
+        }
+    );
+    BluetoothManager mgr(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr.initialize(100U).has_value());
+
+    const auto devAddr1 = *BdAddr::parse("10:20:30:40:50:01");
+    const auto devAddr2 = *BdAddr::parse("10:20:30:40:50:02");
+    const auto devAddr3 = *BdAddr::parse("10:20:30:40:50:03");
+    const std::string devPath1 = "/org/bluez/hci0/dev_10_20_30_40_50_01";
+    const std::string devPath2 = "/org/bluez/hci0/dev_10_20_30_40_50_02";
+    const std::string devPath3 = "/org/bluez/hci0/dev_10_20_30_40_50_03";
+
+    mgr.handleHciEvent("hci0", hci::EvtInquiryResult{.entries = {hci::DiscoveryEntry{.address = devAddr1}}});
+    mgr.handleHciEvent("hci0", hci::EvtInquiryResult{.entries = {hci::DiscoveryEntry{.address = devAddr3}}});
+
+    const auto hasDiscoveringFalseEvent = [](const std::vector<ManagerEvent>& evs) {
+      return std::ranges::any_of(evs, [](const ManagerEvent& ev) {
+        return ev.kind == ManagerEventKind::AdapterPropertiesChanged
+            && ev.objectPath == "/org/bluez/hci0"
+            && std::ranges::contains(ev.changedProperties, std::string("Discovering"))
+            && ev.adapter.has_value()
+            && !ev.adapter->discovering;
+      });
+    };
+
+    // 1. connectDeviceAsync while Discovering == true cancels discovery before connecting.
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(mgr.getAdapter("/org/bluez/hci0")->discovering);
+    (void)notifier.takeEvents();
+    backend.m_callSequence.clear();
+    const int startsBefore = backend.m_startDiscoveryCount;
+    bool asyncConnDone = false;
+    mgr.connectDeviceAsync(devPath1, [&](Result<void> r) {
+      TEST_CHECK(r.has_value());
+      asyncConnDone = true;
+    });
+    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery", "connectDevice"}));
+    TEST_CHECK(!mgr.getAdapter("/org/bluez/hci0")->discovering);
+    TEST_CHECK(hasDiscoveringFalseEvent(notifier.takeEvents()));
+    // InquiryComplete arriving after connect-triggered cancel must not restart inquiry.
+    mgr.handleHciEvent("hci0", hci::EvtInquiryComplete{.status = 0U});
+    TEST_CHECK(backend.m_startDiscoveryCount == startsBefore);
+    mgr.handleHciEvent("hci0", hci::EvtConnectionComplete{.status = 0U, .handle = 0x0041U, .address = devAddr1});
+    TEST_CHECK(asyncConnDone);
+
+    // 2. connectDevice while Discovering == true cancels discovery before connecting.
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(mgr.getAdapter("/org/bluez/hci0")->discovering);
+    (void)notifier.takeEvents();
+    backend.m_callSequence.clear();
+    const auto connRes = mgr.connectDevice("/org/bluez/hci0", devAddr2, AddressType::Public);
+    TEST_CHECK(connRes.has_value() && *connRes == devPath2);
+    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery", "connectDevice"}));
+    TEST_CHECK(!mgr.getAdapter("/org/bluez/hci0")->discovering);
+    TEST_CHECK(hasDiscoveringFalseEvent(notifier.takeEvents()));
+
+    // 3. pairDeviceAsync (not already connected with handle) while Discovering == true cancels discovery first.
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(mgr.getAdapter("/org/bluez/hci0")->discovering);
+    (void)notifier.takeEvents();
+    backend.m_callSequence.clear();
+    bool pairDone = false;
+    mgr.pairDeviceAsync(devPath3, ":1.1", [&](Result<void> r) {
+      TEST_CHECK(!r.has_value());
+      pairDone = true;
+    });
+    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery", "pairDevice"}));
+    TEST_CHECK(!mgr.getAdapter("/org/bluez/hci0")->discovering);
+    TEST_CHECK(hasDiscoveringFalseEvent(notifier.takeEvents()));
+    mgr.handleHciEvent("hci0", hci::EvtConnectionComplete{.status = 0x04U, .handle = 0U, .address = devAddr3});
+    TEST_CHECK(pairDone);
+
+    // 4. pairDeviceAsync when already connected with ACL handle keeps discovery untouched and sends AuthRequested.
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(mgr.getAdapter("/org/bluez/hci0")->discovering);
+    (void)notifier.takeEvents();
+    backend.m_callSequence.clear();
+    backend.m_sentCommands.clear();
+    bool pairConnectedDone = false;
+    mgr.pairDeviceAsync(devPath1, ":1.1", [&](Result<void> r) {
+      TEST_CHECK(r.has_value());
+      pairConnectedDone = true;
+    });
+    TEST_CHECK(backend.m_callSequence.empty());
+    TEST_CHECK(mgr.getAdapter("/org/bluez/hci0")->discovering);
+    TEST_CHECK(!hasDiscoveringFalseEvent(notifier.takeEvents()));
+    TEST_CHECK(backend.m_sentCommands.size() == 1U);
+    mgr.handleHciEvent("hci0", hci::EvtAuthenticationComplete{.status = 0U, .handle = 0x0041U});
+    TEST_CHECK(pairConnectedDone);
   }
 
   void testBackendSdpListener() {
@@ -2479,5 +2588,6 @@ int main(int argc, char** argv) {
   testManagerErrorBranches();
   testManagerAdditionalEdgeCases();
   testManagerNonDefaultAgentRouting();
+  testManagerConnectCancelsDiscovery();
   return 0;
 }

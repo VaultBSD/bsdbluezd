@@ -120,6 +120,8 @@ namespace bsdbluezd {
     [[nodiscard]] static std::uint32_t parseAdapterIndex(std::string_view adapterId) noexcept;
     [[nodiscard]] static bool matchesFilter(const DeviceState& dev, const DiscoveryFilter& filter);
     [[nodiscard]] static bool passesAnyDiscoveryFilterLocked(const AdapterEntry& adapter, const DeviceState& dev);
+    static void
+    cancelDiscoveryForConnectLocked(AdapterEntry& adapter, std::vector<ManagerEvent>& events, bool& needStopDiscovery);
     DeviceState& ensureDeviceLocked(AdapterEntry& adapter, const BdAddr& addr, bool& created);
     static void clearBatteryLocked(DeviceState& dev, std::vector<ManagerEvent>& events);
     void

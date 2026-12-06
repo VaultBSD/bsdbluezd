@@ -774,6 +774,8 @@ namespace bsdbluezd {
     }
     std::vector<ManagerEvent> events;
     std::string createdPath;
+    std::string adapterId;
+    bool needStopDiscovery = false;
     {
       const std::scoped_lock lock(m_mutex);
       const auto ait = m_adaptersByPath.find(std::string(adapterPath));
@@ -783,6 +785,8 @@ namespace bsdbluezd {
       if (!ait->second.state.powered) {
         return makeError(BluezError::NotReady, "adapter is not powered");
       }
+      adapterId = ait->second.state.id;
+      cancelDiscoveryForConnectLocked(ait->second, events, needStopDiscovery);
       bool created = false;
       auto& dev = ensureDeviceLocked(ait->second, addr, created);
       dev.addressType = addrType;
@@ -796,11 +800,14 @@ namespace bsdbluezd {
             }
         );
       }
-      if (auto r = m_backend.connectDevice(ait->second.state.id, addr); !r.has_value()) {
-        return std::unexpected(r.error());
-      }
+    }
+    if (needStopDiscovery) {
+      std::ignore = m_backend.stopDiscovery(adapterId);
     }
     dispatchEvents(events);
+    if (auto r = m_backend.connectDevice(adapterId, addr); !r.has_value()) {
+      return std::unexpected(r.error());
+    }
     return createdPath;
   }
 
@@ -865,8 +872,10 @@ namespace bsdbluezd {
   }
 
   void BluetoothManager::connectDeviceAsync(std::string_view devicePath, const CompletionCallback& cb) {
+    std::vector<ManagerEvent> events;
     std::string adapterId;
     BdAddr addr{};
+    bool needStopDiscovery = false;
     {
       const std::scoped_lock lock(m_mutex);
       const auto dit = m_devicesByPath.find(std::string(devicePath));
@@ -889,8 +898,14 @@ namespace bsdbluezd {
       }
       adapterId = ait->second.state.id;
       addr = dit->second.address;
+      cancelDiscoveryForConnectLocked(ait->second, events, needStopDiscovery);
       m_pendingOps[std::string(devicePath)].push_back(PendingOp{.cb = cb, .isPair = false});
     }
+
+    if (needStopDiscovery) {
+      std::ignore = m_backend.stopDiscovery(adapterId);
+    }
+    dispatchEvents(events);
 
     if (auto r = m_backend.connectDevice(adapterId, addr); !r.has_value()) {
       std::vector<CompletionCallback> callbacks;
@@ -1191,10 +1206,12 @@ namespace bsdbluezd {
   void BluetoothManager::pairDeviceAsync(
       std::string_view devicePath, std::string_view callerSender, const CompletionCallback& cb
   ) {
+    std::vector<ManagerEvent> events;
     std::string adapterId;
     BdAddr addr{};
     std::uint16_t existingHandle = 0U;
     bool alreadyConnectedWithHandle = false;
+    bool needStopDiscovery = false;
     {
       const std::scoped_lock lock(m_mutex);
       const auto dit = m_devicesByPath.find(std::string(devicePath));
@@ -1219,10 +1236,18 @@ namespace bsdbluezd {
       addr = dit->second.address;
       alreadyConnectedWithHandle = dit->second.connected && dit->second.aclHandle != 0U;
       existingHandle = dit->second.aclHandle;
+      if (!alreadyConnectedWithHandle) {
+        cancelDiscoveryForConnectLocked(ait->second, events, needStopDiscovery);
+      }
       m_pendingOps[std::string(devicePath)].push_back(
           PendingOp{.cb = cb, .isPair = true, .initiatorSender = std::string(callerSender)}
       );
     }
+
+    if (needStopDiscovery) {
+      std::ignore = m_backend.stopDiscovery(adapterId);
+    }
+    dispatchEvents(events);
 
     const Result<void> cmdRes = alreadyConnectedWithHandle
         ? m_backend.sendHciCommand(adapterId, hci::buildAuthenticationRequestedCmd(existingHandle))
@@ -1650,6 +1675,26 @@ namespace bsdbluezd {
     return std::ranges::any_of(adapter.activeDiscoverySenders, [&](const auto& kv) {
       return matchesFilter(dev, kv.second);
     });
+  }
+
+  void BluetoothManager::cancelDiscoveryForConnectLocked(
+      AdapterEntry& adapter, std::vector<ManagerEvent>& events, bool& needStopDiscovery
+  ) {
+    needStopDiscovery = false;
+    if (!adapter.state.discovering && adapter.activeDiscoverySenders.empty()) {
+      return;
+    }
+    adapter.state.discovering = false;
+    adapter.activeDiscoverySenders.clear();
+    events.push_back(
+        ManagerEvent{
+            .kind = ManagerEventKind::AdapterPropertiesChanged,
+            .objectPath = adapter.state.path,
+            .changedProperties = {"Discovering"},
+            .adapter = adapter.state,
+        }
+    );
+    needStopDiscovery = true;
   }
 
   DeviceState& BluetoothManager::ensureDeviceLocked(AdapterEntry& adapter, const BdAddr& addr, bool& created) {
