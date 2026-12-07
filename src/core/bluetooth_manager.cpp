@@ -1999,9 +1999,8 @@ namespace bsdbluezd {
     }
   }
 
-  void BluetoothManager::clearInquiryCancelAndCollectLocked(
-      std::string_view adapterId, std::vector<ReadyConnect>& out
-  ) {
+  void
+  BluetoothManager::clearInquiryCancelAndCollectLocked(std::string_view adapterId, std::vector<ReadyConnect>& out) {
     if (const auto pathIt = m_adapterPathById.find(std::string(adapterId)); pathIt != m_adapterPathById.end()) {
       if (const auto ait = m_adaptersByPath.find(pathIt->second); ait != m_adaptersByPath.end()) {
         ait->second.inquiryCancelPending = false;
@@ -2317,7 +2316,8 @@ namespace bsdbluezd {
                       continue;
                     }
                     const auto dit = m_devicesByPath.find(dpath);
-                    if (dit == m_devicesByPath.end() || dit->second.adapterPath != adapter.state.path
+                    if (dit == m_devicesByPath.end()
+                        || dit->second.adapterPath != adapter.state.path
                         || dit->second.connected) {
                       continue;
                     }
@@ -2337,8 +2337,7 @@ namespace bsdbluezd {
                     const BdAddr devAddr = dit->second.address;
                     cancelConnectTargets.emplace_back(adapter.state.id, devAddr);
                     auto& ops = m_pendingOps.at(dpath);
-                    const bool canRetry =
-                        (ev.status == 0x0CU)
+                    const bool canRetry = (ev.status == 0x0CU)
                         && std::ranges::any_of(ops, [](const PendingOp& op) { return op.retries == 0U; });
                     if (canRetry) {
                       for (auto& op : ops) {

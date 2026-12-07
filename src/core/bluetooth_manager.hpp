@@ -146,9 +146,8 @@ namespace bsdbluezd {
         AdapterEntry& adapter, std::uint64_t nowMs, std::vector<ManagerEvent>& events, bool& needStopDiscovery
     );
     static void enqueueDeferredConnectLocked(AdapterEntry& adapter, DeferredConnect item);
-    static void collectReadyDeferredConnectsLocked(
-        AdapterEntry& adapter, std::uint64_t nowMs, std::vector<ReadyConnect>& out
-    );
+    static void
+    collectReadyDeferredConnectsLocked(AdapterEntry& adapter, std::uint64_t nowMs, std::vector<ReadyConnect>& out);
     void executeReadyConnects(const std::vector<ReadyConnect>& readyConnects);
     void eraseDeferredConnectLocked(std::string_view devPath);
     void clearInquiryCancelAndCollectLocked(std::string_view adapterId, std::vector<ReadyConnect>& out);
