@@ -253,6 +253,17 @@ namespace {
       vsys.m_returnNotSupported = true;
       TEST_CHECK(ngVerbose.connectDevice("hci1", d1).has_value());
       vsys.m_returnNotSupported = false;
+      TEST_CHECK(ngVerbose.connectDevice("hci1", d1).has_value());
+      TEST_CHECK(ngVerbose.hasL2capHold("hci1", d1));
+      ngVerbose.cancelConnect("hci1", d1);
+      TEST_CHECK(!ngVerbose.hasL2capHold("hci1", d1));
+      ngVerbose.cancelConnect("missing-hci", d1);
+      // Powering off adapter releases any open L2CAP hold sockets.
+      TEST_CHECK(ngVerbose.connectDevice("hci1", d1).has_value());
+      TEST_CHECK(ngVerbose.hasL2capHold("hci1", d1));
+      TEST_CHECK(ngVerbose.setPowered("hci1", false).has_value());
+      TEST_CHECK(!ngVerbose.hasL2capHold("hci1", d1));
+      TEST_CHECK(ngVerbose.setPowered("hci1", true).has_value());
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
       const bool hasBta2dpd = (::access("/usr/local/sbin/bta2dpd", X_OK) == 0);
       const bool hasBthfpd = (::access("/usr/local/sbin/bthfpd", X_OK) == 0);
@@ -1094,7 +1105,7 @@ namespace {
       });
     };
 
-    // 1. connectDeviceAsync while Discovering == true cancels discovery before connecting.
+    // 1. connectDeviceAsync while Discovering == true cancels discovery and waits for Inquiry_Cancel completion.
     TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
     TEST_CHECK(mgr.getAdapter("/org/bluez/hci0")->discovering);
     (void)notifier.takeEvents();
@@ -1105,27 +1116,30 @@ namespace {
       TEST_CHECK(r.has_value());
       asyncConnDone = true;
     });
-    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery", "connectDevice"}));
+    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery"}));
     TEST_CHECK(!mgr.getAdapter("/org/bluez/hci0")->discovering);
     TEST_CHECK(hasDiscoveringFalseEvent(notifier.takeEvents()));
-    // InquiryComplete arriving after connect-triggered cancel must not restart inquiry.
+    // InquiryComplete arriving after connect-triggered cancel flushes deferred connect and does not restart inquiry.
     mgr.handleHciEvent("hci0", hci::EvtInquiryComplete{.status = 0U});
     TEST_CHECK(backend.m_startDiscoveryCount == startsBefore);
+    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery", "connectDevice"}));
     mgr.handleHciEvent("hci0", hci::EvtConnectionComplete{.status = 0U, .handle = 0x0041U, .address = devAddr1});
     TEST_CHECK(asyncConnDone);
 
-    // 2. connectDevice while Discovering == true cancels discovery before connecting.
+    // 2. connectDevice while Discovering == true cancels discovery and defers connectDevice until InquiryCancel completes.
     TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
     TEST_CHECK(mgr.getAdapter("/org/bluez/hci0")->discovering);
     (void)notifier.takeEvents();
     backend.m_callSequence.clear();
     const auto connRes = mgr.connectDevice("/org/bluez/hci0", devAddr2, AddressType::Public);
     TEST_CHECK(connRes.has_value() && *connRes == devPath2);
-    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery", "connectDevice"}));
+    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery"}));
     TEST_CHECK(!mgr.getAdapter("/org/bluez/hci0")->discovering);
     TEST_CHECK(hasDiscoveringFalseEvent(notifier.takeEvents()));
+    mgr.handleHciEvent("hci0", hci::EvtCommandComplete{.opcode = hci::kOpInquiryCancel, .status = 0U});
+    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery", "connectDevice"}));
 
-    // 3. pairDeviceAsync (not already connected with handle) while Discovering == true cancels discovery first.
+    // 3. pairDeviceAsync (not already connected with handle) while Discovering == true serializes Inquiry_Cancel first.
     TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
     TEST_CHECK(mgr.getAdapter("/org/bluez/hci0")->discovering);
     (void)notifier.takeEvents();
@@ -1135,9 +1149,11 @@ namespace {
       TEST_CHECK(!r.has_value());
       pairDone = true;
     });
-    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery", "pairDevice"}));
+    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery"}));
     TEST_CHECK(!mgr.getAdapter("/org/bluez/hci0")->discovering);
     TEST_CHECK(hasDiscoveringFalseEvent(notifier.takeEvents()));
+    mgr.handleHciEvent("hci0", hci::EvtCommandComplete{.opcode = hci::kOpInquiryCancel, .status = 0U});
+    TEST_CHECK((backend.m_callSequence == std::vector<std::string>{"stopDiscovery", "pairDevice"}));
     mgr.handleHciEvent("hci0", hci::EvtConnectionComplete{.status = 0x04U, .handle = 0U, .address = devAddr3});
     TEST_CHECK(pairDone);
 
@@ -1158,6 +1174,243 @@ namespace {
     TEST_CHECK(backend.m_sentCommands.size() == 1U);
     mgr.handleHciEvent("hci0", hci::EvtAuthenticationComplete{.status = 0U, .handle = 0x0041U});
     TEST_CHECK(pairConnectedDone);
+  }
+
+  void testManagerConnectionReliability() {
+    using namespace bsdbluezd;
+    test::MockAdapterBackend backend;
+    MemoryDeviceStore store;
+    AgentRegistry agents;
+    TEST_CHECK(agents.registerAgent(":1.1", "/org/default/Agent", "KeyboardDisplay").has_value());
+    test::MockAgentClient agentClient;
+    test::MockNotifier notifier;
+    backend.m_adapters.push_back(
+        AdapterInfo{
+            .id = "hci0",
+            .netgraphNode = "ubt0hci",
+            .address = *BdAddr::parse("AA:BB:CC:DD:EE:10"),
+            .name = "rel-hci0",
+            .powered = true,
+        }
+    );
+    BluetoothManager mgr(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr.initialize(1000U).has_value());
+
+    const auto addrA = *BdAddr::parse("20:11:22:33:44:01");
+    const auto addrB = *BdAddr::parse("20:11:22:33:44:02");
+    const auto addrC = *BdAddr::parse("20:11:22:33:44:03");
+    const auto addrD = *BdAddr::parse("20:11:22:33:44:04");
+    const std::string pathA = "/org/bluez/hci0/dev_20_11_22_33_44_01";
+    const std::string pathB = "/org/bluez/hci0/dev_20_11_22_33_44_02";
+    const std::string pathC = "/org/bluez/hci0/dev_20_11_22_33_44_03";
+    const std::string pathD = "/org/bluez/hci0/dev_20_11_22_33_44_04";
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtInquiryResult{
+            .entries = {
+                hci::DiscoveryEntry{.address = addrA},
+                hci::DiscoveryEntry{.address = addrB},
+                hci::DiscoveryEntry{.address = addrC},
+                hci::DiscoveryEntry{.address = addrD},
+            }
+        }
+    );
+
+    // a) StopDiscovery followed immediately by connectDeviceAsync waits for EvtCommandComplete(kOpInquiryCancel),
+    //    EvtInquiryComplete, or 250ms tick() fallback before calling backend.connectDevice().
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(mgr.stopDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    backend.m_callSequence.clear();
+    backend.m_connectedAddrs.clear();
+    bool connADone = false;
+    mgr.connectDeviceAsync(pathA, [&](Result<void> r) {
+      TEST_CHECK(r.has_value());
+      connADone = true;
+    });
+    TEST_CHECK(backend.m_connectedAddrs.empty());
+    mgr.handleHciEvent("hci0", hci::EvtCommandComplete{.opcode = hci::kOpInquiryCancel, .status = 0U});
+    TEST_CHECK(backend.m_connectedAddrs == std::vector<BdAddr>{addrA});
+    mgr.handleHciEvent("hci0", hci::EvtConnectionComplete{.status = 0U, .handle = 0x0051U, .address = addrA});
+    TEST_CHECK(connADone);
+
+    // 250ms tick() fallback releases deferred connect when neither EvtCommandComplete nor EvtInquiryComplete arrives.
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(mgr.stopDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    backend.m_connectedAddrs.clear();
+    bool connBDone = false;
+    mgr.connectDeviceAsync(pathB, [&](Result<void> r) {
+      TEST_CHECK(r.has_value());
+      connBDone = true;
+    });
+    TEST_CHECK(backend.m_connectedAddrs.empty());
+    mgr.tick(1100U); // < 250ms fallback
+    TEST_CHECK(backend.m_connectedAddrs.empty());
+    mgr.tick(1250U); // >= 1000 + 250ms fallback
+    TEST_CHECK(backend.m_connectedAddrs == std::vector<BdAddr>{addrB});
+    mgr.handleHciEvent("hci0", hci::EvtConnectionComplete{.status = 0U, .handle = 0x0052U, .address = addrB});
+    TEST_CHECK(connBDone);
+
+    // b) EvtCommandStatus(kOpCreateConnection, 0x0C) retries once after 150ms, and repeated 0x0C or non-retryable
+    //    error settles pending ops immediately without hanging.
+    backend.m_connectedAddrs.clear();
+    backend.m_canceledConnects.clear();
+    bool retryErrSettled = false;
+    Result<void> retryRes{};
+    mgr.connectDeviceAsync(pathC, [&](Result<void> r) {
+      retryRes = r;
+      retryErrSettled = true;
+    });
+    TEST_CHECK(backend.m_connectedAddrs.size() == 1U);
+    // Success CommandStatus (0x00) does nothing.
+    mgr.handleHciEvent("hci0", hci::EvtCommandStatus{.status = 0x00U, .numCmdPackets = 1U, .opcode = hci::kOpCreateConnection});
+    TEST_CHECK(!retryErrSettled);
+    // First 0x0C (Command Disallowed) closes hold socket and schedules 150ms retry.
+    mgr.handleHciEvent("hci0", hci::EvtCommandStatus{.status = 0x0CU, .numCmdPackets = 1U, .opcode = hci::kOpCreateConnection});
+    TEST_CHECK(!retryErrSettled);
+    TEST_CHECK(backend.m_canceledConnects == std::vector<BdAddr>{addrC});
+    mgr.tick(1350U); // +100ms (< 150ms)
+    TEST_CHECK(backend.m_connectedAddrs.size() == 1U);
+    mgr.tick(1400U); // 1250 + 150ms
+    TEST_CHECK(backend.m_connectedAddrs.size() == 2U);
+    // Second 0x0C settles immediately with error and invokes cancelConnect.
+    mgr.handleHciEvent("hci0", hci::EvtCommandStatus{.status = 0x0CU, .numCmdPackets = 1U, .opcode = hci::kOpCreateConnection});
+    TEST_CHECK(retryErrSettled);
+    TEST_CHECK(!retryRes.has_value() && retryRes.error().code == BluezError::NotReady);
+    TEST_CHECK(backend.m_canceledConnects.size() == 2U);
+
+    // Non-retryable CommandStatus error (e.g. 0x07 Memory Capacity Exceeded) settles immediately on first error.
+    backend.m_connectedAddrs.clear();
+    backend.m_canceledConnects.clear();
+    bool nonRetrySettled = false;
+    Result<void> nonRetryRes{};
+    mgr.connectDeviceAsync(pathC, [&](Result<void> r) {
+      nonRetryRes = r;
+      nonRetrySettled = true;
+    });
+    TEST_CHECK(backend.m_connectedAddrs.size() == 1U);
+    mgr.handleHciEvent("hci0", hci::EvtCommandStatus{.status = 0x07U, .numCmdPackets = 1U, .opcode = hci::kOpCreateConnection});
+    TEST_CHECK(nonRetrySettled);
+    TEST_CHECK(!nonRetryRes.has_value());
+    TEST_CHECK(backend.m_canceledConnects == std::vector<BdAddr>{addrC});
+
+    // c) Concurrent connectDeviceAsync calls for the same device coalesce into one backend.connectDevice() call
+    //    and both callbacks settle when EvtConnectionComplete arrives.
+    backend.m_connectedAddrs.clear();
+    bool coal1 = false;
+    bool coal2 = false;
+    mgr.connectDeviceAsync(pathC, [&](Result<void> r) {
+      TEST_CHECK(r.has_value());
+      coal1 = true;
+    });
+    mgr.connectDeviceAsync(pathC, [&](Result<void> r) {
+      TEST_CHECK(r.has_value());
+      coal2 = true;
+    });
+    TEST_CHECK(backend.m_connectedAddrs.size() == 1U);
+    mgr.handleHciEvent("hci0", hci::EvtConnectionComplete{.status = 0U, .handle = 0x0053U, .address = addrC});
+    TEST_CHECK(coal1 && coal2);
+
+    // d) tick() expires stalled m_pendingOps after 18s (connect) and invokes cancelConnect.
+    backend.m_connectedAddrs.clear();
+    backend.m_canceledConnects.clear();
+    bool timedOut = false;
+    Result<void> timeoutRes{};
+    mgr.connectDeviceAsync(pathD, [&](Result<void> r) {
+      timeoutRes = r;
+      timedOut = true;
+    });
+    TEST_CHECK(backend.m_connectedAddrs.size() == 1U);
+    mgr.tick(1400U + 17999U);
+    TEST_CHECK(!timedOut);
+    TEST_CHECK(backend.m_canceledConnects.empty());
+    mgr.tick(1400U + 18000U);
+    TEST_CHECK(timedOut);
+    TEST_CHECK(!timeoutRes.has_value() && timeoutRes.error().code == BluezError::ConnectionAttemptFailed);
+    TEST_CHECK(backend.m_canceledConnects == std::vector<BdAddr>{addrD});
+
+    // Stalled pair op stays alive past 18s and expires at 45s.
+    backend.m_canceledConnects.clear();
+    bool pairTimedOut = false;
+    Result<void> pairTimeoutRes{};
+    mgr.pairDeviceAsync(pathD, ":1.1", [&](Result<void> r) {
+      pairTimeoutRes = r;
+      pairTimedOut = true;
+    });
+    mgr.tick(19400U + 18000U);
+    TEST_CHECK(!pairTimedOut);
+    mgr.tick(19400U + 45000U);
+    TEST_CHECK(pairTimedOut);
+    TEST_CHECK(!pairTimeoutRes.has_value() && pairTimeoutRes.error().code == BluezError::ConnectionAttemptFailed);
+    TEST_CHECK(backend.m_canceledConnects == std::vector<BdAddr>{addrD});
+
+    // e) setNowMs() / nextDeadlineMs() tracking across InquiryCancel, 0x0C retry, and PendingOp expiry,
+    //    plus cancelPairing and Powered=false hold-socket cleanup.
+    TEST_CHECK(!mgr.nextDeadlineMs().has_value());
+    mgr.setNowMs(70000U);
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(mgr.stopDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(mgr.nextDeadlineMs() == std::optional<std::uint64_t>{70250U});
+    // Restarting discovery clears stale inquiryCancelPending when deferredConnects is empty.
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(!mgr.nextDeadlineMs().has_value());
+    TEST_CHECK(mgr.stopDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    mgr.handleHciEvent("hci0", hci::EvtCommandComplete{.opcode = hci::kOpInquiryCancel, .status = 0U});
+    TEST_CHECK(!mgr.nextDeadlineMs().has_value());
+
+    // When inquiryCancelPending is true while a 0x0C retry has an earlier notBeforeMs, nextDeadlineMs()
+    // reports inquiryCancelDeadlineMs (avoiding a busy-spin before inquiry cancel finishes).
+    mgr.setNowMs(70500U);
+    bool spinGuardSettled = false;
+    mgr.connectDeviceAsync(pathD, [&](Result<void> r) {
+      TEST_CHECK(!r.has_value());
+      spinGuardSettled = true;
+    });
+    mgr.setNowMs(70510U);
+    mgr.handleHciEvent("hci0", hci::EvtCommandStatus{.status = 0x0CU, .numCmdPackets = 1U, .opcode = hci::kOpCreateConnection});
+    TEST_CHECK(mgr.nextDeadlineMs() == std::optional<std::uint64_t>{70510U + 150U});
+    mgr.setNowMs(70520U);
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(mgr.stopDiscovery("/org/bluez/hci0", ":1.1").has_value());
+    TEST_CHECK(mgr.nextDeadlineMs() == std::optional<std::uint64_t>{70520U + 250U});
+    mgr.handleHciEvent("hci0", hci::EvtCommandComplete{.opcode = hci::kOpInquiryCancel, .status = 0U});
+    TEST_CHECK(mgr.nextDeadlineMs() == std::optional<std::uint64_t>{70510U + 150U});
+    mgr.tick(70510U + 150U);
+    mgr.handleHciEvent("hci0", hci::EvtCommandStatus{.status = 0x0CU, .numCmdPackets = 1U, .opcode = hci::kOpCreateConnection});
+    TEST_CHECK(spinGuardSettled);
+    TEST_CHECK(!mgr.nextDeadlineMs().has_value());
+
+    // cancelPairing while unconnected invokes cancelConnect.
+    backend.m_canceledConnects.clear();
+    bool canceledPairCb = false;
+    mgr.setNowMs(71000U);
+    mgr.pairDeviceAsync(pathD, ":1.1", [&](Result<void> r) {
+      TEST_CHECK(!r.has_value() && r.error().code == BluezError::AuthenticationCanceled);
+      canceledPairCb = true;
+    });
+    TEST_CHECK(mgr.nextDeadlineMs() == std::optional<std::uint64_t>{71000U + 45000U});
+    mgr.setNowMs(71010U);
+    mgr.handleHciEvent("hci0", hci::EvtCommandStatus{.status = 0x0CU, .numCmdPackets = 1U, .opcode = hci::kOpCreateConnection});
+    TEST_CHECK(mgr.nextDeadlineMs() == std::optional<std::uint64_t>{71010U + 150U});
+    TEST_CHECK(backend.m_canceledConnects == std::vector<BdAddr>{addrD});
+    backend.m_canceledConnects.clear();
+    TEST_CHECK(mgr.cancelPairing(pathD).has_value());
+    TEST_CHECK(canceledPairCb);
+    TEST_CHECK(backend.m_canceledConnects == std::vector<BdAddr>{addrD});
+    TEST_CHECK(!mgr.nextDeadlineMs().has_value());
+
+    // Powered=false while connect is pending invokes cancelConnect and clears deadlines.
+    backend.m_canceledConnects.clear();
+    bool offPendingCb = false;
+    mgr.setNowMs(72000U);
+    mgr.connectDeviceAsync(pathD, [&](Result<void> r) {
+      TEST_CHECK(!r.has_value() && r.error().code == BluezError::NotReady);
+      offPendingCb = true;
+    });
+    TEST_CHECK(mgr.nextDeadlineMs() == std::optional<std::uint64_t>{72000U + 18000U});
+    TEST_CHECK(mgr.setAdapterProperty("/org/bluez/hci0", "Powered", PropertyValue::fromBool(false), 72050U).has_value());
+    TEST_CHECK(offPendingCb);
+    TEST_CHECK(backend.m_canceledConnects == std::vector<BdAddr>{addrD});
+    TEST_CHECK(!mgr.nextDeadlineMs().has_value());
   }
 
   void testBackendSdpListener() {
@@ -2589,5 +2842,6 @@ int main(int argc, char** argv) {
   testManagerAdditionalEdgeCases();
   testManagerNonDefaultAgentRouting();
   testManagerConnectCancelsDiscovery();
+  testManagerConnectionReliability();
   return 0;
 }

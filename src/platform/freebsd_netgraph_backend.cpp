@@ -1491,9 +1491,16 @@ namespace bsdbluezd {
     }
     it->second.powered = powered;
     auto res = updateScanEnable(it->second);
-    if (res.has_value() && powered) {
-      // Raise BR/EDR Page Timeout to 10.24s (0x4000 * 0.625ms) best-effort.
-      std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildWritePageTimeoutCmd(0x4000U));
+    if (res.has_value()) {
+      if (powered) {
+        // Raise BR/EDR Page Timeout to 10.24s (0x4000 * 0.625ms) best-effort.
+        std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildWritePageTimeoutCmd(0x4000U));
+      } else {
+        for (const auto& [addrKey, lfd] : it->second.l2capHoldFds) {
+          closeHoldHandle(lfd);
+        }
+        it->second.l2capHoldFds.clear();
+      }
     }
     return res;
   }
@@ -1573,6 +1580,14 @@ namespace bsdbluezd {
       return std::unexpected(l2.error());
     }
     return m_sys.writeHciPacket(ad.fd, hci::buildCreateConnectionCmd(addr, 0x01U));
+  }
+
+  void FreeBsdNetgraphBackend::cancelConnect(std::string_view adapterId, const BdAddr& addr) {
+    const auto it = m_openAdapters.find(std::string(adapterId));
+    if (it == m_openAdapters.end()) {
+      return;
+    }
+    releaseL2capHold(it->second, addr.toString());
   }
 
   Result<void> FreeBsdNetgraphBackend::disconnectDevice(std::string_view adapterId, std::uint16_t handle) {

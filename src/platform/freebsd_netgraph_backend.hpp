@@ -73,6 +73,7 @@ namespace bsdbluezd {
     [[nodiscard]] Result<void> stopDiscovery(std::string_view adapterId) override;
 
     [[nodiscard]] Result<void> connectDevice(std::string_view adapterId, const BdAddr& addr) override;
+    void cancelConnect(std::string_view adapterId, const BdAddr& addr) override;
     [[nodiscard]] Result<void> disconnectDevice(std::string_view adapterId, std::uint16_t handle) override;
     [[nodiscard]] Result<void> pairDevice(std::string_view adapterId, const BdAddr& addr) override;
     [[nodiscard]] Result<void> cancelPairing(std::string_view adapterId, const BdAddr& addr) override;

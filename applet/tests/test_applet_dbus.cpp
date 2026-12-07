@@ -563,6 +563,7 @@ namespace {
     forwarder.target = &daemonSvc;
     CHECK(daemonSvc.attach(rawSrv, "org.bluez").has_value());
 
+    int handledStops = 0;
     std::size_t handledPairs = 0U;
     std::size_t handledConns = 0U;
     std::size_t handledDiscs = 0U;
@@ -573,6 +574,10 @@ namespace {
         ::dbus_connection_dispatch(rawSrv);
       }
       ::dbus_connection_flush(rawSrv);
+      while (handledStops < backend.m_stopDiscoveryCount) {
+        ++handledStops;
+        mgr.handleHciEvent("hci0", hci::EvtCommandComplete{.opcode = hci::kOpInquiryCancel, .status = 0U});
+      }
       while (handledPairs < backend.m_pairedAddrs.size()) {
         const BdAddr addr = backend.m_pairedAddrs[handledPairs++];
         mgr.handleHciEvent("hci0", hci::EvtUserConfirmationRequest{.address = addr, .numericValue = 654321U});

@@ -49,6 +49,11 @@ namespace bsdbluezd {
       return h.contains(n);
     }
 
+    inline constexpr std::uint64_t kInquiryCancelFallbackMs = 250ULL;
+    inline constexpr std::uint64_t kCommandDisallowedRetryMs = 150ULL;
+    inline constexpr std::uint64_t kConnectTimeoutMs = 18000ULL;
+    inline constexpr std::uint64_t kPairTimeoutMs = 45000ULL;
+
     bool mergeUuids(std::vector<std::string>& target, const std::vector<std::string>& incoming) {
       const std::size_t before = target.size();
       for (const auto& u : incoming) {
@@ -338,12 +343,88 @@ namespace bsdbluezd {
     }
   }
 
+  void BluetoothManager::setNowMs(std::uint64_t nowMs) {
+    const std::scoped_lock lock(m_mutex);
+    m_lastNowMs = nowMs;
+  }
+
+  std::optional<std::uint64_t> BluetoothManager::nextDeadlineMs() const {
+    const std::scoped_lock lock(m_mutex);
+    std::optional<std::uint64_t> earliest;
+    const auto updateMin = [&](std::uint64_t candidate) {
+      if (!earliest.has_value() || candidate < *earliest) {
+        earliest = candidate;
+      }
+    };
+    for (const auto& [path, entry] : m_adaptersByPath) {
+      if (entry.inquiryCancelPending) {
+        if (entry.inquiryCancelDeadlineMs > 0U) {
+          updateMin(entry.inquiryCancelDeadlineMs);
+        }
+      } else if (entry.state.powered) {
+        for (const auto& dc : entry.deferredConnects) {
+          if (dc.notBeforeMs > 0U) {
+            updateMin(dc.notBeforeMs);
+          }
+        }
+      }
+      if (entry.state.discoverable && entry.state.discoverableDeadlineMs > 0U) {
+        updateMin(entry.state.discoverableDeadlineMs);
+      }
+      if (entry.state.pairable && entry.state.pairableDeadlineMs > 0U) {
+        updateMin(entry.state.pairableDeadlineMs);
+      }
+    }
+    for (const auto& [dpath, ops] : m_pendingOps) {
+      for (const auto& op : ops) {
+        updateMin(op.startedMs + (op.isPair ? kPairTimeoutMs : kConnectTimeoutMs));
+      }
+    }
+    return earliest;
+  }
+
   void BluetoothManager::tick(std::uint64_t nowMs) {
     std::vector<ManagerEvent> events;
     std::vector<std::string> activeAudioAdapterIds;
+    std::vector<ReadyConnect> readyConnects;
+    std::vector<std::pair<std::string, BdAddr>> cancelConnectTargets;
+    std::vector<CompletionCallback> expiredCallbacks;
+    const auto timeoutErr = makeError(BluezError::ConnectionAttemptFailed, "HCI connection timed out");
     {
       const std::scoped_lock lock(m_mutex);
       m_lastNowMs = nowMs;
+
+      // Expire timed-out pending connect/pair operations before flushing deferred connects.
+      std::vector<std::string> emptiedPaths;
+      for (auto& [dpath, ops] : m_pendingOps) {
+        std::vector<PendingOp> remaining;
+        for (auto& op : ops) {
+          const std::uint64_t limitMs = op.isPair ? kPairTimeoutMs : kConnectTimeoutMs;
+          if (nowMs >= op.startedMs && (nowMs - op.startedMs) >= limitMs) {
+            if (op.cb) {
+              expiredCallbacks.push_back(std::move(op.cb));
+            }
+          } else {
+            remaining.push_back(std::move(op));
+          }
+        }
+        if (remaining.empty()) {
+          emptiedPaths.push_back(dpath);
+        } else {
+          ops = std::move(remaining);
+        }
+      }
+      for (const auto& dpath : emptiedPaths) {
+        m_pendingOps.erase(dpath);
+        m_pendingSspDevices.erase(dpath);
+        eraseDeferredConnectLocked(dpath);
+        if (const auto dit = m_devicesByPath.find(dpath); dit != m_devicesByPath.end()) {
+          if (const auto ait = m_adaptersByPath.find(dit->second.adapterPath); ait != m_adaptersByPath.end()) {
+            cancelConnectTargets.emplace_back(ait->second.state.id, dit->second.address);
+          }
+        }
+      }
+
       for (auto& [path, entry] : m_adaptersByPath) {
         if (entry.state.discoverable
             && entry.state.discoverableDeadlineMs > 0U
@@ -375,9 +456,19 @@ namespace bsdbluezd {
             );
           }
         }
+        collectReadyDeferredConnectsLocked(entry, nowMs, readyConnects);
       }
       activeAudioAdapterIds = collectActiveAudioAdapterIdsLocked();
     }
+    for (const auto& [cid, caddr] : cancelConnectTargets) {
+      m_backend.cancelConnect(cid, caddr);
+    }
+    for (auto& cb : expiredCallbacks) {
+      if (cb) {
+        cb(timeoutErr);
+      }
+    }
+    executeReadyConnects(readyConnects);
     reconcileAudioRuntimeStatus(activeAudioAdapterIds, events);
     dispatchEvents(events);
   }
@@ -396,7 +487,10 @@ namespace bsdbluezd {
         if (entry.activeDiscoverySenders.erase(std::string(sender)) > 0U
             && entry.activeDiscoverySenders.empty()
             && entry.state.discovering) {
-          std::ignore = m_backend.stopDiscovery(entry.state.id);
+          if (m_backend.stopDiscovery(entry.state.id).has_value()) {
+            entry.inquiryCancelPending = true;
+            entry.inquiryCancelDeadlineMs = m_lastNowMs + kInquiryCancelFallbackMs;
+          }
           entry.state.discovering = false;
           events.push_back(
               ManagerEvent{
@@ -450,8 +544,10 @@ namespace bsdbluezd {
     std::vector<ManagerEvent> events;
     std::vector<CompletionCallback> callbacks;
     std::string stopAudioAdapterId;
+    std::vector<std::pair<std::string, BdAddr>> cancelConnectTargets;
     {
       const std::scoped_lock lock(m_mutex);
+      m_lastNowMs = nowMs;
       auto it = m_adaptersByPath.find(std::string(adapterPath));
       if (it == m_adaptersByPath.end()) {
         return makeError(BluezError::DoesNotExist, "adapter not found");
@@ -479,6 +575,9 @@ namespace bsdbluezd {
             entry.activeDiscoverySenders.clear();
             changed.emplace_back("Discovering");
           }
+          entry.inquiryCancelPending = false;
+          entry.inquiryCancelDeadlineMs = 0U;
+          entry.deferredConnects.clear();
           if (st.discoverable) {
             st.discoverable = false;
             st.discoverableDeadlineMs = 0U;
@@ -501,6 +600,9 @@ namespace bsdbluezd {
                         .device = dev,
                     }
                 );
+              }
+              if (!dev.connected && m_pendingOps.contains(dpath)) {
+                cancelConnectTargets.emplace_back(st.id, dev.address);
               }
               settlePendingOpsLocked(dpath, makeError(BluezError::NotReady, "adapter powered off"), callbacks);
             }
@@ -615,6 +717,9 @@ namespace bsdbluezd {
     if (!stopAudioAdapterId.empty()) {
       m_backend.stopAudioSession(stopAudioAdapterId, BdAddr{});
     }
+    for (const auto& [cid, caddr] : cancelConnectTargets) {
+      m_backend.cancelConnect(cid, caddr);
+    }
     dispatchEvents(events);
     for (auto& cb : callbacks) {
       if (cb) {
@@ -652,6 +757,10 @@ namespace bsdbluezd {
           return r;
         }
         entry.state.discovering = true;
+        if (entry.deferredConnects.empty()) {
+          entry.inquiryCancelPending = false;
+          entry.inquiryCancelDeadlineMs = 0U;
+        }
         events.push_back(
             ManagerEvent{
                 .kind = ManagerEventKind::AdapterPropertiesChanged,
@@ -684,6 +793,8 @@ namespace bsdbluezd {
           return r;
         }
         entry.state.discovering = false;
+        entry.inquiryCancelPending = true;
+        entry.inquiryCancelDeadlineMs = m_lastNowMs + kInquiryCancelFallbackMs;
         events.push_back(
             ManagerEvent{
                 .kind = ManagerEventKind::AdapterPropertiesChanged,
@@ -757,6 +868,7 @@ namespace bsdbluezd {
       );
       m_devicesByPath.erase(dit);
     }
+    m_backend.cancelConnect(stopAdapterId, stopAddr);
     m_backend.stopAudioSession(stopAdapterId, stopAddr);
     dispatchEvents(events);
     for (auto& cb : callbacks) {
@@ -776,6 +888,7 @@ namespace bsdbluezd {
     std::string createdPath;
     std::string adapterId;
     bool needStopDiscovery = false;
+    bool deferConnect = false;
     {
       const std::scoped_lock lock(m_mutex);
       const auto ait = m_adaptersByPath.find(std::string(adapterPath));
@@ -786,7 +899,7 @@ namespace bsdbluezd {
         return makeError(BluezError::NotReady, "adapter is not powered");
       }
       adapterId = ait->second.state.id;
-      cancelDiscoveryForConnectLocked(ait->second, events, needStopDiscovery);
+      cancelDiscoveryForConnectLocked(ait->second, m_lastNowMs, events, needStopDiscovery);
       bool created = false;
       auto& dev = ensureDeviceLocked(ait->second, addr, created);
       dev.addressType = addrType;
@@ -800,13 +913,37 @@ namespace bsdbluezd {
             }
         );
       }
+      if (ait->second.inquiryCancelPending) {
+        deferConnect = true;
+        enqueueDeferredConnectLocked(
+            ait->second,
+            DeferredConnect{
+                .devicePath = dev.path,
+                .addr = addr,
+                .isPair = false,
+                .retryCount = 0U,
+                .notBeforeMs = 0U,
+            }
+        );
+      }
     }
     if (needStopDiscovery) {
-      std::ignore = m_backend.stopDiscovery(adapterId);
+      if (!m_backend.stopDiscovery(adapterId).has_value()) {
+        std::vector<ReadyConnect> ready;
+        {
+          const std::scoped_lock lock(m_mutex);
+          clearInquiryCancelAndCollectLocked(adapterId, ready);
+          std::erase_if(ready, [&](const ReadyConnect& rc) { return rc.devicePath == createdPath; });
+        }
+        executeReadyConnects(ready);
+        deferConnect = false;
+      }
     }
     dispatchEvents(events);
-    if (auto r = m_backend.connectDevice(adapterId, addr); !r.has_value()) {
-      return std::unexpected(r.error());
+    if (!deferConnect) {
+      if (auto r = m_backend.connectDevice(adapterId, addr); !r.has_value()) {
+        return std::unexpected(r.error());
+      }
     }
     return createdPath;
   }
@@ -876,6 +1013,8 @@ namespace bsdbluezd {
     std::string adapterId;
     BdAddr addr{};
     bool needStopDiscovery = false;
+    bool deferConnect = false;
+    bool coalesced = false;
     {
       const std::scoped_lock lock(m_mutex);
       const auto dit = m_devicesByPath.find(std::string(devicePath));
@@ -896,16 +1035,52 @@ namespace bsdbluezd {
         cb(makeError(BluezError::NotReady, "adapter is not powered"));
         return;
       }
-      adapterId = ait->second.state.id;
-      addr = dit->second.address;
-      cancelDiscoveryForConnectLocked(ait->second, events, needStopDiscovery);
-      m_pendingOps[std::string(devicePath)].push_back(PendingOp{.cb = cb, .isPair = false});
+      auto& ops = m_pendingOps[std::string(devicePath)];
+      if (!ops.empty()) {
+        ops.push_back(PendingOp{.cb = cb, .isPair = false, .startedMs = m_lastNowMs});
+        coalesced = true;
+      } else {
+        adapterId = ait->second.state.id;
+        addr = dit->second.address;
+        cancelDiscoveryForConnectLocked(ait->second, m_lastNowMs, events, needStopDiscovery);
+        ops.push_back(PendingOp{.cb = cb, .isPair = false, .startedMs = m_lastNowMs});
+        if (ait->second.inquiryCancelPending) {
+          deferConnect = true;
+          enqueueDeferredConnectLocked(
+              ait->second,
+              DeferredConnect{
+                  .devicePath = std::string(devicePath),
+                  .addr = addr,
+                  .isPair = false,
+                  .retryCount = 0U,
+                  .notBeforeMs = 0U,
+              }
+          );
+        }
+      }
+    }
+
+    if (coalesced) {
+      return;
     }
 
     if (needStopDiscovery) {
-      std::ignore = m_backend.stopDiscovery(adapterId);
+      if (!m_backend.stopDiscovery(adapterId).has_value()) {
+        std::vector<ReadyConnect> ready;
+        {
+          const std::scoped_lock lock(m_mutex);
+          clearInquiryCancelAndCollectLocked(adapterId, ready);
+        }
+        dispatchEvents(events);
+        executeReadyConnects(ready);
+        return;
+      }
     }
     dispatchEvents(events);
+
+    if (deferConnect) {
+      return;
+    }
 
     if (auto r = m_backend.connectDevice(adapterId, addr); !r.has_value()) {
       std::vector<CompletionCallback> callbacks;
@@ -1212,6 +1387,8 @@ namespace bsdbluezd {
     std::uint16_t existingHandle = 0U;
     bool alreadyConnectedWithHandle = false;
     bool needStopDiscovery = false;
+    bool deferConnect = false;
+    bool coalesced = false;
     {
       const std::scoped_lock lock(m_mutex);
       const auto dit = m_devicesByPath.find(std::string(devicePath));
@@ -1236,18 +1413,66 @@ namespace bsdbluezd {
       addr = dit->second.address;
       alreadyConnectedWithHandle = dit->second.connected && dit->second.aclHandle != 0U;
       existingHandle = dit->second.aclHandle;
-      if (!alreadyConnectedWithHandle) {
-        cancelDiscoveryForConnectLocked(ait->second, events, needStopDiscovery);
+      auto& ops = m_pendingOps[std::string(devicePath)];
+      if (!alreadyConnectedWithHandle && !ops.empty()) {
+        ops.push_back(
+            PendingOp{
+                .cb = cb,
+                .isPair = true,
+                .initiatorSender = std::string(callerSender),
+                .startedMs = m_lastNowMs,
+            }
+        );
+        coalesced = true;
+      } else {
+        if (!alreadyConnectedWithHandle) {
+          cancelDiscoveryForConnectLocked(ait->second, m_lastNowMs, events, needStopDiscovery);
+        }
+        ops.push_back(
+            PendingOp{
+                .cb = cb,
+                .isPair = true,
+                .initiatorSender = std::string(callerSender),
+                .startedMs = m_lastNowMs,
+            }
+        );
+        if (!alreadyConnectedWithHandle && ait->second.inquiryCancelPending) {
+          deferConnect = true;
+          enqueueDeferredConnectLocked(
+              ait->second,
+              DeferredConnect{
+                  .devicePath = std::string(devicePath),
+                  .addr = addr,
+                  .isPair = true,
+                  .retryCount = 0U,
+                  .notBeforeMs = 0U,
+              }
+          );
+        }
       }
-      m_pendingOps[std::string(devicePath)].push_back(
-          PendingOp{.cb = cb, .isPair = true, .initiatorSender = std::string(callerSender)}
-      );
+    }
+
+    if (coalesced) {
+      return;
     }
 
     if (needStopDiscovery) {
-      std::ignore = m_backend.stopDiscovery(adapterId);
+      if (!m_backend.stopDiscovery(adapterId).has_value()) {
+        std::vector<ReadyConnect> ready;
+        {
+          const std::scoped_lock lock(m_mutex);
+          clearInquiryCancelAndCollectLocked(adapterId, ready);
+        }
+        dispatchEvents(events);
+        executeReadyConnects(ready);
+        return;
+      }
     }
     dispatchEvents(events);
+
+    if (deferConnect) {
+      return;
+    }
 
     const Result<void> cmdRes = alreadyConnectedWithHandle
         ? m_backend.sendHciCommand(adapterId, hci::buildAuthenticationRequestedCmd(existingHandle))
@@ -1271,6 +1496,7 @@ namespace bsdbluezd {
     std::string adapterId;
     BdAddr addr{};
     std::string ownerHint;
+    bool shouldCancelConnect = false;
     {
       const std::scoped_lock lock(m_mutex);
       const auto dit = m_devicesByPath.find(std::string(devicePath));
@@ -1283,12 +1509,16 @@ namespace bsdbluezd {
       }
       adapterId = ait->second.state.id;
       addr = dit->second.address;
+      shouldCancelConnect = !dit->second.connected;
       const std::string dpath(devicePath);
       m_pendingSspDevices.erase(dpath);
       ownerHint = pendingOwnerHintLocked(dpath);
       settlePendingOpsLocked(dpath, makeError(BluezError::AuthenticationCanceled, "pairing canceled"), callbacks);
     }
 
+    if (shouldCancelConnect) {
+      m_backend.cancelConnect(adapterId, addr);
+    }
     std::ignore = m_backend.cancelPairing(adapterId, addr);
     if (const auto agent = m_agents.selectAgent(ownerHint)) {
       m_agentClient.cancel(*agent);
@@ -1678,7 +1908,7 @@ namespace bsdbluezd {
   }
 
   void BluetoothManager::cancelDiscoveryForConnectLocked(
-      AdapterEntry& adapter, std::vector<ManagerEvent>& events, bool& needStopDiscovery
+      AdapterEntry& adapter, std::uint64_t nowMs, std::vector<ManagerEvent>& events, bool& needStopDiscovery
   ) {
     needStopDiscovery = false;
     if (!adapter.state.discovering && adapter.activeDiscoverySenders.empty()) {
@@ -1686,6 +1916,8 @@ namespace bsdbluezd {
     }
     adapter.state.discovering = false;
     adapter.activeDiscoverySenders.clear();
+    adapter.inquiryCancelPending = true;
+    adapter.inquiryCancelDeadlineMs = nowMs + kInquiryCancelFallbackMs;
     events.push_back(
         ManagerEvent{
             .kind = ManagerEventKind::AdapterPropertiesChanged,
@@ -1695,6 +1927,88 @@ namespace bsdbluezd {
         }
     );
     needStopDiscovery = true;
+  }
+
+  void BluetoothManager::enqueueDeferredConnectLocked(AdapterEntry& adapter, DeferredConnect item) {
+    const auto it = std::ranges::find_if(adapter.deferredConnects, [&](const DeferredConnect& existing) {
+      return existing.devicePath == item.devicePath;
+    });
+    if (it != adapter.deferredConnects.end()) {
+      it->isPair = it->isPair && item.isPair;
+      it->retryCount = std::max(it->retryCount, item.retryCount);
+      it->notBeforeMs = std::max(it->notBeforeMs, item.notBeforeMs);
+      return;
+    }
+    adapter.deferredConnects.push_back(std::move(item));
+  }
+
+  void BluetoothManager::collectReadyDeferredConnectsLocked(
+      AdapterEntry& adapter, std::uint64_t nowMs, std::vector<ReadyConnect>& out
+  ) {
+    if (adapter.inquiryCancelPending) {
+      if (adapter.inquiryCancelDeadlineMs > 0U && nowMs >= adapter.inquiryCancelDeadlineMs) {
+        adapter.inquiryCancelPending = false;
+        adapter.inquiryCancelDeadlineMs = 0U;
+      } else {
+        return;
+      }
+    }
+    if (adapter.deferredConnects.empty() || !adapter.state.powered) {
+      return;
+    }
+    std::vector<DeferredConnect> remaining;
+    for (auto& item : adapter.deferredConnects) {
+      if (item.notBeforeMs == 0U || nowMs >= item.notBeforeMs) {
+        out.push_back(
+            ReadyConnect{
+                .adapterId = adapter.state.id,
+                .devicePath = item.devicePath,
+                .addr = item.addr,
+                .isPair = item.isPair,
+            }
+        );
+      } else {
+        remaining.push_back(std::move(item));
+      }
+    }
+    adapter.deferredConnects = std::move(remaining);
+  }
+
+  void BluetoothManager::executeReadyConnects(const std::vector<ReadyConnect>& readyConnects) {
+    for (const auto& rc : readyConnects) {
+      const Result<void> res =
+          rc.isPair ? m_backend.pairDevice(rc.adapterId, rc.addr) : m_backend.connectDevice(rc.adapterId, rc.addr);
+      if (!res.has_value()) {
+        std::vector<CompletionCallback> callbacks;
+        {
+          const std::scoped_lock lock(m_mutex);
+          settlePendingOpsLocked(rc.devicePath, res, callbacks);
+        }
+        for (auto& fn : callbacks) {
+          if (fn) {
+            fn(res);
+          }
+        }
+      }
+    }
+  }
+
+  void BluetoothManager::eraseDeferredConnectLocked(std::string_view devPath) {
+    for (auto& [path, entry] : m_adaptersByPath) {
+      std::erase_if(entry.deferredConnects, [&](const DeferredConnect& dc) { return dc.devicePath == devPath; });
+    }
+  }
+
+  void BluetoothManager::clearInquiryCancelAndCollectLocked(
+      std::string_view adapterId, std::vector<ReadyConnect>& out
+  ) {
+    if (const auto pathIt = m_adapterPathById.find(std::string(adapterId)); pathIt != m_adapterPathById.end()) {
+      if (const auto ait = m_adaptersByPath.find(pathIt->second); ait != m_adaptersByPath.end()) {
+        ait->second.inquiryCancelPending = false;
+        ait->second.inquiryCancelDeadlineMs = 0U;
+        collectReadyDeferredConnectsLocked(ait->second, m_lastNowMs, out);
+      }
+    }
   }
 
   DeviceState& BluetoothManager::ensureDeviceLocked(AdapterEntry& adapter, const BdAddr& addr, bool& created) {
@@ -1716,6 +2030,7 @@ namespace bsdbluezd {
   void BluetoothManager::settlePendingOpsLocked(
       const std::string& devPath, Result<void> /*result*/, std::vector<CompletionCallback>& callbacks
   ) {
+    eraseDeferredConnectLocked(devPath);
     const auto it = m_pendingOps.find(devPath);
     if (it == m_pendingOps.end()) {
       return;
@@ -1730,6 +2045,7 @@ namespace bsdbluezd {
 
   void
   BluetoothManager::settleConnectOpsLocked(const std::string& devPath, std::vector<CompletionCallback>& callbacks) {
+    eraseDeferredConnectLocked(devPath);
     const auto it = m_pendingOps.find(devPath);
     if (it == m_pendingOps.end()) {
       return;
@@ -1956,6 +2272,8 @@ namespace bsdbluezd {
     std::vector<std::uint8_t> immediateHciReply;
     std::optional<AudioSessionStart> pendingAudioStart;
     std::optional<BdAddr> stoppedAudioAddr;
+    std::vector<ReadyConnect> readyConnects;
+    std::vector<std::pair<std::string, BdAddr>> cancelConnectTargets;
 
     {
       const std::scoped_lock lock(m_mutex);
@@ -1972,9 +2290,76 @@ namespace bsdbluezd {
       std::visit(
           Overloaded{
               [&](const hci::EvtInquiryComplete&) {
+                if (adapter.inquiryCancelPending) {
+                  adapter.inquiryCancelPending = false;
+                  adapter.inquiryCancelDeadlineMs = 0U;
+                  collectReadyDeferredConnectsLocked(adapter, m_lastNowMs, readyConnects);
+                }
                 if (!adapter.activeDiscoverySenders.empty() && adapter.state.powered && adapter.state.discovering) {
                   // BlueZ keeps inquiry scanning continuous until all discovery clients call StopDiscovery.
                   std::ignore = m_backend.startDiscovery(adapter.state.id);
+                }
+              },
+              [&](const hci::EvtCommandComplete& ev) {
+                if (ev.opcode == hci::kOpInquiryCancel && adapter.inquiryCancelPending) {
+                  adapter.inquiryCancelPending = false;
+                  adapter.inquiryCancelDeadlineMs = 0U;
+                  collectReadyDeferredConnectsLocked(adapter, m_lastNowMs, readyConnects);
+                }
+              },
+              [&](const hci::EvtCommandStatus& ev) {
+                if (ev.opcode == hci::kOpCreateConnection && ev.status != 0U) {
+                  const auto err =
+                      makeError(hci::mapHciStatusToBluezError(ev.status), "HCI connection command rejected");
+                  std::vector<std::string> candidatePaths;
+                  for (const auto& [dpath, ops] : m_pendingOps) {
+                    if (ops.empty()) {
+                      continue;
+                    }
+                    const auto dit = m_devicesByPath.find(dpath);
+                    if (dit == m_devicesByPath.end() || dit->second.adapterPath != adapter.state.path
+                        || dit->second.connected) {
+                      continue;
+                    }
+                    const bool isDeferred =
+                        std::ranges::any_of(adapter.deferredConnects, [&](const DeferredConnect& dc) {
+                          return dc.devicePath == dpath;
+                        });
+                    if (!isDeferred) {
+                      candidatePaths.push_back(dpath);
+                    }
+                  }
+                  for (const auto& dpath : candidatePaths) {
+                    const auto dit = m_devicesByPath.find(dpath);
+                    if (dit == m_devicesByPath.end()) {
+                      continue;
+                    }
+                    const BdAddr devAddr = dit->second.address;
+                    cancelConnectTargets.emplace_back(adapter.state.id, devAddr);
+                    auto& ops = m_pendingOps.at(dpath);
+                    const bool canRetry =
+                        (ev.status == 0x0CU)
+                        && std::ranges::any_of(ops, [](const PendingOp& op) { return op.retries == 0U; });
+                    if (canRetry) {
+                      for (auto& op : ops) {
+                        ++op.retries;
+                      }
+                      const bool allPair = std::ranges::all_of(ops, [](const PendingOp& op) { return op.isPair; });
+                      enqueueDeferredConnectLocked(
+                          adapter,
+                          DeferredConnect{
+                              .devicePath = dpath,
+                              .addr = devAddr,
+                              .isPair = allPair,
+                              .retryCount = 1U,
+                              .notBeforeMs = m_lastNowMs + kCommandDisallowedRetryMs,
+                          }
+                      );
+                    } else {
+                      opResult = err;
+                      settlePendingOpsLocked(dpath, err, callbacks);
+                    }
+                  }
                 }
               },
               [&](const hci::EvtInquiryResult& ev) {
@@ -2011,6 +2396,7 @@ namespace bsdbluezd {
                 }
                 if (ev.status != 0U) {
                   opResult = makeError(hci::mapHciStatusToBluezError(ev.status), "HCI connection failed");
+                  cancelConnectTargets.emplace_back(adapter.state.id, ev.address);
                 }
                 onConnectionCompleteLocked(adapter, ev, events, callbacks);
                 if (ev.status == 0U) {
@@ -2262,6 +2648,10 @@ namespace bsdbluezd {
       });
     }
 
+    for (const auto& [cid, caddr] : cancelConnectTargets) {
+      m_backend.cancelConnect(cid, caddr);
+    }
+    executeReadyConnects(readyConnects);
     dispatchEvents(events);
     for (auto& fn : callbacks) {
       if (fn) {

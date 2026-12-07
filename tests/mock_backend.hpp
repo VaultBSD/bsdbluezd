@@ -211,6 +211,7 @@ namespace bsdbluezd::test {
     }
 
     Result<void> connectDevice(std::string_view /*adapterId*/, const BdAddr& addr) override {
+      const std::scoped_lock lock(m_mutex);
       if (m_failNextOp) {
         m_failNextOp = false;
         return makeError(BluezError::ConnectionAttemptFailed, "connect failed");
@@ -218,6 +219,12 @@ namespace bsdbluezd::test {
       m_connectedAddrs.push_back(addr);
       m_callSequence.emplace_back("connectDevice");
       return {};
+    }
+
+    void cancelConnect(std::string_view /*adapterId*/, const BdAddr& addr) override {
+      const std::scoped_lock lock(m_mutex);
+      m_canceledConnects.push_back(addr);
+      m_l2capHolds.erase(addr.toString());
     }
 
     Result<void> disconnectDevice(std::string_view /*adapterId*/, std::uint16_t handle) override {
@@ -317,6 +324,7 @@ namespace bsdbluezd::test {
     int m_startDiscoveryCount = 0;
     int m_stopDiscoveryCount = 0;
     std::vector<BdAddr> m_connectedAddrs;
+    std::vector<BdAddr> m_canceledConnects;
     std::vector<std::uint16_t> m_disconnectedHandles;
     std::vector<BdAddr> m_pairedAddrs;
     std::vector<BdAddr> m_canceledPairing;

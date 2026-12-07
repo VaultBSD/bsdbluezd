@@ -90,6 +90,8 @@ namespace bsdbluezd {
     [[nodiscard]] virtual Result<void> stopDiscovery(std::string_view adapterId) = 0;
 
     [[nodiscard]] virtual Result<void> connectDevice(std::string_view adapterId, const BdAddr& addr) = 0;
+    /// @brief Cancel an in-progress connection attempt and close any lingering L2CAP hold socket.
+    virtual void cancelConnect(std::string_view /*adapterId*/, const BdAddr& /*addr*/) {}
     [[nodiscard]] virtual Result<void> disconnectDevice(std::string_view adapterId, std::uint16_t handle) = 0;
     [[nodiscard]] virtual Result<void> pairDevice(std::string_view adapterId, const BdAddr& addr) = 0;
     [[nodiscard]] virtual Result<void> cancelPairing(std::string_view adapterId, const BdAddr& addr) = 0;

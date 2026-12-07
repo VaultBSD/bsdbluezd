@@ -14,6 +14,7 @@
 #include "platform/freebsd_netgraph_backend.hpp"
 #include "platform/sandbox.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -157,6 +158,10 @@ namespace bsdbluezd {
 #endif
 
     while (!m_stopRequested.load(std::memory_order_relaxed) && g_stopFlag == 0) {
+      const std::uint64_t loopNow = steadyNowMs();
+      service.setNowMsProvider(loopNow);
+      manager.setNowMs(loopNow);
+
       while (::dbus_connection_dispatch(conn.get()) == DBUS_DISPATCH_DATA_REMAINS) {
       }
 
@@ -176,7 +181,8 @@ namespace bsdbluezd {
       }
 
       const std::uint64_t now = steadyNowMs();
-      const int timeoutMs = (now >= nextSweepMs) ? 0 : static_cast<int>(nextSweepMs - now);
+      const std::uint64_t nextWakeMs = std::min(nextSweepMs, manager.nextDeadlineMs().value_or(nextSweepMs));
+      const int timeoutMs = (now >= nextWakeMs) ? 0 : static_cast<int>(nextWakeMs - now);
 
 #ifdef __FreeBSD__
       if (kq >= 0) {
@@ -205,6 +211,9 @@ namespace bsdbluezd {
                 manager.onAdapterHotplug(steadyNowMs());
               }
             } else {
+              const std::uint64_t evNow = steadyNowMs();
+              service.setNowMsProvider(evNow);
+              manager.setNowMs(evNow);
               (void)backend.processEvents(readyFd);
             }
           }
@@ -225,6 +234,9 @@ namespace bsdbluezd {
                 manager.onAdapterHotplug(steadyNowMs());
               }
             } else {
+              const std::uint64_t evNow = steadyNowMs();
+              service.setNowMsProvider(evNow);
+              manager.setNowMs(evNow);
               std::ignore = backend.processEvents(p.fd);
             }
           }
@@ -236,10 +248,14 @@ namespace bsdbluezd {
       }
 
       const std::uint64_t after = steadyNowMs();
-      if (after >= nextSweepMs) {
+      const auto nextDeadline = manager.nextDeadlineMs();
+      if (after >= nextSweepMs || (nextDeadline.has_value() && after >= *nextDeadline)) {
+        const bool sweepDue = (after >= nextSweepMs);
         service.setNowMsProvider(after);
         manager.tick(after);
-        nextSweepMs = after + m_config.pollIntervalMs;
+        if (sweepDue) {
+          nextSweepMs = after + m_config.pollIntervalMs;
+        }
       }
     }
 

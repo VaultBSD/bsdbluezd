@@ -43,6 +43,8 @@ namespace bsdbluezd {
 
     [[nodiscard]] Result<void> initialize(std::uint64_t nowMs);
     [[nodiscard]] Result<void> syncAdapters(std::uint64_t nowMs);
+    void setNowMs(std::uint64_t nowMs);
+    [[nodiscard]] std::optional<std::uint64_t> nextDeadlineMs() const;
     void tick(std::uint64_t nowMs);
     void onAdapterHotplug(std::uint64_t nowMs);
     void onBusOwnerVanished(std::string_view sender);
@@ -90,12 +92,32 @@ namespace bsdbluezd {
       CompletionCallback cb;
       bool isPair = false;
       std::string initiatorSender;
+      std::uint64_t startedMs = 0;
+      std::uint8_t retries = 0;
+    };
+
+    struct DeferredConnect {
+      std::string devicePath;
+      BdAddr addr{};
+      bool isPair = false;
+      std::uint8_t retryCount = 0;
+      std::uint64_t notBeforeMs = 0;
+    };
+
+    struct ReadyConnect {
+      std::string adapterId;
+      std::string devicePath;
+      BdAddr addr{};
+      bool isPair = false;
     };
 
     struct AdapterEntry {
       AdapterState state;
       std::map<std::string, DiscoveryFilter> activeDiscoverySenders;
       std::map<std::string, DiscoveryFilter> senderFilters;
+      bool inquiryCancelPending = false;
+      std::uint64_t inquiryCancelDeadlineMs = 0;
+      std::vector<DeferredConnect> deferredConnects;
     };
 
     struct AudioSessionStart {
@@ -120,8 +142,16 @@ namespace bsdbluezd {
     [[nodiscard]] static std::uint32_t parseAdapterIndex(std::string_view adapterId) noexcept;
     [[nodiscard]] static bool matchesFilter(const DeviceState& dev, const DiscoveryFilter& filter);
     [[nodiscard]] static bool passesAnyDiscoveryFilterLocked(const AdapterEntry& adapter, const DeviceState& dev);
-    static void
-    cancelDiscoveryForConnectLocked(AdapterEntry& adapter, std::vector<ManagerEvent>& events, bool& needStopDiscovery);
+    static void cancelDiscoveryForConnectLocked(
+        AdapterEntry& adapter, std::uint64_t nowMs, std::vector<ManagerEvent>& events, bool& needStopDiscovery
+    );
+    static void enqueueDeferredConnectLocked(AdapterEntry& adapter, DeferredConnect item);
+    static void collectReadyDeferredConnectsLocked(
+        AdapterEntry& adapter, std::uint64_t nowMs, std::vector<ReadyConnect>& out
+    );
+    void executeReadyConnects(const std::vector<ReadyConnect>& readyConnects);
+    void eraseDeferredConnectLocked(std::string_view devPath);
+    void clearInquiryCancelAndCollectLocked(std::string_view adapterId, std::vector<ReadyConnect>& out);
     DeviceState& ensureDeviceLocked(AdapterEntry& adapter, const BdAddr& addr, bool& created);
     static void clearBatteryLocked(DeviceState& dev, std::vector<ManagerEvent>& events);
     void
