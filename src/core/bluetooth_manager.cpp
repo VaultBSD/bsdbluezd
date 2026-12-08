@@ -714,13 +714,13 @@ namespace bsdbluezd {
       }
     }
 
+    dispatchEvents(events);
     if (!stopAudioAdapterId.empty()) {
       m_backend.stopAudioSession(stopAudioAdapterId, BdAddr{});
     }
     for (const auto& [cid, caddr] : cancelConnectTargets) {
       m_backend.cancelConnect(cid, caddr);
     }
-    dispatchEvents(events);
     for (auto& cb : callbacks) {
       if (cb) {
         cb(makeError(BluezError::NotReady, "adapter powered off"));
@@ -868,9 +868,9 @@ namespace bsdbluezd {
       );
       m_devicesByPath.erase(dit);
     }
+    dispatchEvents(events);
     m_backend.cancelConnect(stopAdapterId, stopAddr);
     m_backend.stopAudioSession(stopAdapterId, stopAddr);
-    dispatchEvents(events);
     for (auto& cb : callbacks) {
       if (cb) {
         cb(makeError(BluezError::DoesNotExist, "device removed"));
@@ -1119,31 +1119,38 @@ namespace bsdbluezd {
       aclHandle = dit->second.aclHandle;
     }
 
+    // Update immediately only for handle=0 stubs; real HCI adapters emit DisconnectionComplete.
+    if (aclHandle == 0U) {
+      if (auto r = m_backend.disconnectDevice(stopAdapterId, aclHandle); !r.has_value()) {
+        return r;
+      }
+      {
+        const std::scoped_lock lock(m_mutex);
+        if (auto dit = m_devicesByPath.find(std::string(devicePath));
+            dit != m_devicesByPath.end() && dit->second.connected && dit->second.aclHandle == 0U) {
+          dit->second.connected = false;
+          clearBatteryLocked(dit->second, events);
+          reconcileAudioStateLocked(dit->second, events, true);
+          events.push_back(
+              ManagerEvent{
+                  .kind = ManagerEventKind::DevicePropertiesChanged,
+                  .objectPath = dit->second.path,
+                  .changedProperties = {"Connected"},
+                  .device = dit->second,
+              }
+          );
+        }
+      }
+      dispatchEvents(events);
+      m_backend.stopAudioSession(stopAdapterId, stopAddr);
+      return {};
+    }
+
     // Stop HFP/SCO child sessions before issuing ACL HCI_Disconnect so eSCO/RFCOMM tear down cleanly first.
     m_backend.stopAudioSession(stopAdapterId, stopAddr);
     if (auto r = m_backend.disconnectDevice(stopAdapterId, aclHandle); !r.has_value()) {
       return r;
     }
-
-    // Update immediately only for handle=0 stubs; real HCI adapters emit DisconnectionComplete.
-    if (aclHandle == 0U) {
-      const std::scoped_lock lock(m_mutex);
-      if (auto dit = m_devicesByPath.find(std::string(devicePath));
-          dit != m_devicesByPath.end() && dit->second.connected && dit->second.aclHandle == 0U) {
-        dit->second.connected = false;
-        clearBatteryLocked(dit->second, events);
-        reconcileAudioStateLocked(dit->second, events, true);
-        events.push_back(
-            ManagerEvent{
-                .kind = ManagerEventKind::DevicePropertiesChanged,
-                .objectPath = dit->second.path,
-                .changedProperties = {"Connected"},
-                .device = dit->second,
-            }
-        );
-      }
-    }
-    dispatchEvents(events);
     return {};
   }
 
@@ -2593,6 +2600,8 @@ namespace bsdbluezd {
     }
 
     if (stoppedAudioAddr.has_value()) {
+      dispatchEvents(events);
+      events.clear();
       m_backend.stopAudioSession(adapterId, *stoppedAudioAddr);
     }
     if (pendingAudioStart.has_value()) {

@@ -52,3 +52,8 @@ option('fuzz',
   type: 'boolean',
   value: false,
   description: 'Build libFuzzer fuzzing harnesses with Clang')
+
+option('audiod',
+  type: 'boolean',
+  value: false,
+  description: 'Build the libpulse Bluetooth audio session router (bsdbluez-audiod)')

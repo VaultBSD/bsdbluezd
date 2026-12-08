@@ -11,6 +11,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <fcntl.h>
@@ -28,10 +29,13 @@
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
 #define L2CAP_SOCKET_CHECKED
 #include <bluetooth.h>
+#include <chrono>
 #include <csignal>
+#include <ctime>
 #include <map>
 #include <poll.h>
 #include <sdp.h>
+#include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -691,6 +695,9 @@ namespace bsdbluezd {
 
     struct HelperAudioChild {
       std::int64_t pid = -1;
+      int ctrlFd = -1;
+      bool ctrlReady = false;
+      std::string ctrlBuf;
       std::string adapterId;
       std::string addr;
       AudioProfile profile = AudioProfile::Off;
@@ -699,6 +706,15 @@ namespace bsdbluezd {
       std::uint32_t sampleRate = 48000U;
       std::string stateFilePath;
     };
+
+    void closeChildCtrlFd(HelperAudioChild& child) noexcept {
+      if (child.ctrlFd >= 0) {
+        (void)::close(child.ctrlFd);
+        child.ctrlFd = -1;
+      }
+      child.ctrlReady = false;
+      child.ctrlBuf.clear();
+    }
 
     struct HelperAudioSession {
       HelperAudioChild a2dpChild;
@@ -751,40 +767,125 @@ namespace bsdbluezd {
       return true;
     }
 
-    void stopChildAudioProcess(HelperAudioChild& child, bool verbose) noexcept {
-      if (child.pid > 0) {
-        const pid_t pid = static_cast<pid_t>(child.pid);
+    void stopChildAudioProcesses(std::span<HelperAudioChild* const> children, bool verbose) noexcept {
+      struct PendingStop {
+        HelperAudioChild* child = nullptr;
+        pid_t pid = -1;
+        bool exited = false;
+      };
+      std::vector<PendingStop> pending;
+      pending.reserve(children.size());
+
+      for (HelperAudioChild* child : children) {
+        if (child == nullptr || child->pid <= 0) {
+          continue;
+        }
+        const pid_t pid = static_cast<pid_t>(child->pid);
         if (::kill(pid, SIGTERM) == 0) {
           int st = 0;
-          for (int i = 0; i < 20; ++i) {
-            const pid_t wr = ::waitpid(pid, &st, WNOHANG);
-            if (wr == pid || wr < 0) {
-              break;
-            }
-            ::usleep(50000);
-          }
           if (::waitpid(pid, &st, WNOHANG) == 0) {
-            (void)::kill(pid, SIGKILL);
-            while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {
-            }
+            pending.push_back(PendingStop{.child = child, .pid = pid, .exited = false});
           }
         } else {
           int st = 0;
           (void)::waitpid(pid, &st, WNOHANG);
         }
-        if (verbose) {
+      }
+
+      if (!pending.empty()) {
+        const int kq = ::kqueue();
+        if (kq >= 0) {
+          std::size_t remaining = 0U;
+          for (auto& item : pending) {
+            struct kevent kev{};
+            EV_SET(
+                &kev, static_cast<uintptr_t>(item.pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr
+            );
+            if (::kevent(kq, &kev, 1, nullptr, 0, nullptr) == 0) {
+              ++remaining;
+            } else {
+              int st = 0;
+              if (::waitpid(item.pid, &st, WNOHANG) != 0) {
+                item.exited = true;
+              }
+            }
+          }
+
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+          std::vector<struct kevent> out(pending.size());
+          while (remaining > 0U) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+              break;
+            }
+            const auto remNs = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+            const struct timespec timeout{
+                .tv_sec = static_cast<time_t>(remNs.count() / 1'000'000'000LL),
+                .tv_nsec = static_cast<long>(remNs.count() % 1'000'000'000LL),
+            };
+            const int kr = ::kevent(kq, nullptr, 0, out.data(), static_cast<int>(out.size()), &timeout);
+            if (kr < 0) {
+              if (errno == EINTR) {
+                continue;
+              }
+              break;
+            }
+            if (kr == 0) {
+              break;
+            }
+            for (int i = 0; i < kr; ++i) {
+              const pid_t exitedPid = static_cast<pid_t>(out[static_cast<std::size_t>(i)].ident);
+              for (auto& item : pending) {
+                if (!item.exited && item.pid == exitedPid) {
+                  int st = 0;
+                  (void)::waitpid(item.pid, &st, WNOHANG);
+                  item.exited = true;
+                  --remaining;
+                  break;
+                }
+              }
+            }
+          }
+          (void)::close(kq);
+        }
+
+        for (auto& item : pending) {
+          if (item.exited) {
+            continue;
+          }
+          int st = 0;
+          if (::waitpid(item.pid, &st, WNOHANG) == 0) {
+            (void)::kill(item.pid, SIGKILL);
+            while (::waitpid(item.pid, &st, 0) < 0 && errno == EINTR) {
+            }
+          }
+        }
+      }
+
+      for (HelperAudioChild* child : children) {
+        if (child == nullptr) {
+          continue;
+        }
+        if (child->pid > 0 && verbose) {
+          const pid_t pid = static_cast<pid_t>(child->pid);
           (void)std::fprintf(
               stderr, "bsdbluezd: stopped %s pid=%ld for %s\n",
-              (child.profile == AudioProfile::A2dpSink) ? "bta2dpd" : "bthfpd", static_cast<long>(pid),
-              child.addr.c_str()
+              (child->profile == AudioProfile::A2dpSink) ? "bta2dpd" : "bthfpd", static_cast<long>(pid),
+              child->addr.c_str()
           );
           (void)std::fflush(stderr);
         }
+        if (child->profile == AudioProfile::A2dpSink) {
+          unlinkStateFile(child->stateFilePath);
+        }
+        closeChildCtrlFd(*child);
+        *child = HelperAudioChild{};
       }
-      if (child.profile == AudioProfile::A2dpSink) {
-        unlinkStateFile(child.stateFilePath);
-      }
-      child = HelperAudioChild{};
+    }
+
+    void stopChildAudioProcess(HelperAudioChild& child, bool verbose) noexcept {
+      const std::array<HelperAudioChild*, 1> targets{&child};
+      stopChildAudioProcesses(targets, verbose);
     }
 
     void reapExitedAudioChild(HelperAudioChild& child) noexcept {
@@ -796,6 +897,7 @@ namespace bsdbluezd {
           if (child.profile == AudioProfile::A2dpSink) {
             unlinkStateFile(child.stateFilePath);
           }
+          closeChildCtrlFd(child);
           child = HelperAudioChild{};
         }
       }
@@ -807,10 +909,27 @@ namespace bsdbluezd {
     }
 
     void stopAllAudioChildren(HelperAudioSession& session, std::string_view fallbackStateFile, bool verbose) noexcept {
-      stopChildAudioProcess(session.a2dpChild, verbose);
-      stopChildAudioProcess(session.hfpChild, verbose);
+      const std::array<HelperAudioChild*, 2> targets{&session.a2dpChild, &session.hfpChild};
+      stopChildAudioProcesses(targets, verbose);
       unlinkStateFile(fallbackStateFile);
       session.activeProfile = AudioProfile::Off;
+    }
+
+    void stopMatchingAudioChildren(HelperAudioSession& session, std::string_view addrStr, bool verbose) noexcept {
+      std::array<HelperAudioChild*, 2> targets{};
+      std::size_t count = 0U;
+      if (session.a2dpChild.pid > 0 && session.a2dpChild.addr == addrStr) {
+        targets[count++] = &session.a2dpChild;
+      }
+      if (session.hfpChild.pid > 0 && session.hfpChild.addr == addrStr) {
+        targets[count++] = &session.hfpChild;
+      }
+      if (count > 0U) {
+        stopChildAudioProcesses(std::span<HelperAudioChild* const>(targets.data(), count), verbose);
+      }
+      if (session.a2dpChild.pid <= 0 && session.hfpChild.pid <= 0) {
+        session.activeProfile = AudioProfile::Off;
+      }
     }
 
     [[nodiscard]] bool isChildAliveForTarget(
@@ -829,6 +948,7 @@ namespace bsdbluezd {
           if (child.profile == AudioProfile::A2dpSink) {
             unlinkStateFile(child.stateFilePath);
           }
+          closeChildCtrlFd(child);
           child = HelperAudioChild{};
         }
         return AudioRuntimeStatus{.running = false};
@@ -872,6 +992,8 @@ namespace bsdbluezd {
       }
       return AudioRuntimeStatus{.running = false};
     }
+
+    [[nodiscard]] bool ensureChildCtrlReady(HelperAudioChild& child, int timeoutMs);
 
     std::array<std::int32_t, 3> startChildAudioProcess(
         HelperAudioChild& child, std::string_view adapterId, std::string_view hciNode, std::string_view ubtNode,
@@ -928,15 +1050,39 @@ namespace bsdbluezd {
         return {1, static_cast<std::int32_t>(BluezError::Failed), err};
       }
 
+      std::array<int, 2> ctrlPair{-1, -1};
+      if (req.profile == AudioProfile::A2dpSink || req.profile == AudioProfile::HfpHf) {
+        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ctrlPair.data()) < 0) {
+          ctrlPair = {-1, -1};
+        }
+      }
+
       const pid_t pid = ::fork();
       if (pid < 0) {
         const int err = errno;
         (void)::close(execPipe[0]);
         (void)::close(execPipe[1]);
+        if (ctrlPair[0] >= 0) {
+          (void)::close(ctrlPair[0]);
+        }
+        if (ctrlPair[1] >= 0) {
+          (void)::close(ctrlPair[1]);
+        }
         return {1, static_cast<std::int32_t>(BluezError::Failed), err};
       }
       if (pid == 0) {
         (void)::close(execPipe[0]);
+        if (ctrlPair[0] >= 0) {
+          (void)::close(ctrlPair[0]);
+        }
+        if (ctrlPair[1] == 3) {
+          const int moved = ::fcntl(ctrlPair[1], F_DUPFD, 5);
+          if (moved < 0) {
+            ::_exit(127);
+          }
+          (void)::close(ctrlPair[1]);
+          ctrlPair[1] = moved;
+        }
         if (execPipe[1] != 3) {
           if (::dup2(execPipe[1], 3) < 0) {
             ::_exit(127);
@@ -944,7 +1090,30 @@ namespace bsdbluezd {
           (void)::close(execPipe[1]);
         }
         (void)::fcntl(3, F_SETFD, FD_CLOEXEC);
-        ::closefrom(4);
+        if (ctrlPair[1] >= 0) {
+          if (ctrlPair[1] != 4) {
+            if (::dup2(ctrlPair[1], 4) < 0) {
+              ::_exit(127);
+            }
+            (void)::close(ctrlPair[1]);
+          }
+          const int fdFlags = ::fcntl(4, F_GETFD, 0);
+          if (fdFlags >= 0) {
+            (void)::fcntl(4, F_SETFD, static_cast<int>(static_cast<unsigned>(fdFlags) & ~static_cast<unsigned>(FD_CLOEXEC)));
+          }
+          if (req.profile == AudioProfile::HfpHf) {
+            (void)::unsetenv("BTA2DPD_CTRL_FD");
+            (void)::setenv("BTHFPD_CTRL_FD", "4", 1);
+          } else {
+            (void)::unsetenv("BTHFPD_CTRL_FD");
+            (void)::setenv("BTA2DPD_CTRL_FD", "4", 1);
+          }
+          ::closefrom(5);
+        } else {
+          (void)::unsetenv("BTA2DPD_CTRL_FD");
+          (void)::unsetenv("BTHFPD_CTRL_FD");
+          ::closefrom(4);
+        }
         ::execv(args[0].c_str(), argvVec.data());
         const int err = errno != 0 ? errno : ENOEXEC;
         (void)writeAllFd(3, &err, sizeof(err));
@@ -952,6 +1121,9 @@ namespace bsdbluezd {
       }
 
       (void)::close(execPipe[1]);
+      if (ctrlPair[1] >= 0) {
+        (void)::close(ctrlPair[1]);
+      }
       std::array<std::uint8_t, sizeof(int)> errBuf{};
       std::size_t got = 0U;
       while (got < errBuf.size()) {
@@ -970,6 +1142,9 @@ namespace bsdbluezd {
       (void)::close(execPipe[0]);
 
       if (got > 0U) {
+        if (ctrlPair[0] >= 0) {
+          (void)::close(ctrlPair[0]);
+        }
         int st = 0;
         while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {
         }
@@ -986,7 +1161,16 @@ namespace bsdbluezd {
         return {1, static_cast<std::int32_t>(BluezError::Failed), execErr};
       }
 
+      if (ctrlPair[0] >= 0) {
+        const int fl = ::fcntl(ctrlPair[0], F_GETFL, 0);
+        if (fl >= 0) {
+          (void)::fcntl(ctrlPair[0], F_SETFL, static_cast<int>(static_cast<unsigned>(fl) | static_cast<unsigned>(O_NONBLOCK)));
+        }
+      }
       child.pid = static_cast<std::int64_t>(pid);
+      child.ctrlFd = ctrlPair[0];
+      child.ctrlReady = false;
+      child.ctrlBuf.clear();
       child.adapterId = std::string(adapterId);
       child.addr = std::string(addrStr);
       child.profile = req.profile;
@@ -994,6 +1178,9 @@ namespace bsdbluezd {
       child.quality = req.quality;
       child.sampleRate = req.sampleRate;
       child.stateFilePath = (req.profile == AudioProfile::A2dpSink) ? paths.stateFilePath : std::string{};
+      if (child.ctrlFd >= 0) {
+        (void)ensureChildCtrlReady(child, 2000);
+      }
       if (verbose) {
         (void)std::fprintf(
             stderr, "bsdbluezd[%.*s]: started %s pid=%ld for %.*s (codec=%s quality=%s)\n",
@@ -1006,6 +1193,166 @@ namespace bsdbluezd {
       return {0, 0, 0};
     }
 
+    [[nodiscard]] bool readCtrlLine(HelperAudioChild& child, std::string& lineOut, int timeoutMs) {
+      lineOut.clear();
+      if (child.ctrlFd < 0) {
+        return false;
+      }
+      struct timespec startTs{};
+      (void)::clock_gettime(CLOCK_MONOTONIC, &startTs);
+      for (;;) {
+        if (const auto nlPos = child.ctrlBuf.find('\n'); nlPos != std::string::npos) {
+          lineOut = child.ctrlBuf.substr(0U, nlPos);
+          if (!lineOut.empty() && lineOut.back() == '\r') {
+            lineOut.pop_back();
+          }
+          child.ctrlBuf.erase(0U, nlPos + 1U);
+          return true;
+        }
+        if (child.ctrlBuf.size() >= 1024U) {
+          closeChildCtrlFd(child);
+          return false;
+        }
+
+        struct timespec nowTs{};
+        (void)::clock_gettime(CLOCK_MONOTONIC, &nowTs);
+        const long elapsedMs =
+            ((nowTs.tv_sec - startTs.tv_sec) * 1000L) + ((nowTs.tv_nsec - startTs.tv_nsec) / 1000000L);
+        const int remMs = timeoutMs - static_cast<int>(elapsedMs);
+        if (remMs <= 0) {
+          return false;
+        }
+
+        pollfd pfd{.fd = child.ctrlFd, .events = POLLIN, .revents = 0};
+        const int pr = ::poll(&pfd, 1U, remMs);
+        if (pr < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          closeChildCtrlFd(child);
+          return false;
+        }
+        if (pr == 0) {
+          return false;
+        }
+        if ((static_cast<unsigned>(pfd.revents) & static_cast<unsigned>(POLLERR | POLLHUP | POLLNVAL)) != 0U
+            && (static_cast<unsigned>(pfd.revents) & static_cast<unsigned>(POLLIN)) == 0U) {
+          closeChildCtrlFd(child);
+          return false;
+        }
+
+        std::array<char, 256> buf{};
+        const ssize_t n = ::read(child.ctrlFd, buf.data(), buf.size());
+        if (n < 0) {
+          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+          }
+          closeChildCtrlFd(child);
+          return false;
+        }
+        if (n == 0) {
+          closeChildCtrlFd(child);
+          return false;
+        }
+        child.ctrlBuf.append(buf.data(), static_cast<std::size_t>(n));
+      }
+    }
+
+    [[nodiscard]] bool ensureChildCtrlReady(HelperAudioChild& child, int timeoutMs) {
+      if (child.ctrlFd < 0) {
+        return false;
+      }
+      if (child.ctrlReady) {
+        return true;
+      }
+      std::string line;
+      if (!readCtrlLine(child, line, timeoutMs) || line != "READY") {
+        closeChildCtrlFd(child);
+        return false;
+      }
+      child.ctrlReady = true;
+      return true;
+    }
+
+    [[nodiscard]] bool
+    sendChildCtrlCommand(HelperAudioChild& child, std::string_view cmd, std::string& replyOut, int timeoutMs) {
+      replyOut.clear();
+      if (!ensureChildCtrlReady(child, 250)) {
+        return false;
+      }
+      std::size_t done = 0U;
+      while (done < cmd.size()) {
+        const ssize_t w = ::send(child.ctrlFd, cmd.data() + done, cmd.size() - done, MSG_NOSIGNAL);
+        if (w < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            pollfd pfd{.fd = child.ctrlFd, .events = POLLOUT, .revents = 0};
+            if (::poll(&pfd, 1U, 200) <= 0) {
+              closeChildCtrlFd(child);
+              return false;
+            }
+            continue;
+          }
+          closeChildCtrlFd(child);
+          return false;
+        }
+        if (w == 0) {
+          closeChildCtrlFd(child);
+          return false;
+        }
+        done += static_cast<std::size_t>(w);
+      }
+      if (!readCtrlLine(child, replyOut, timeoutMs)) {
+        closeChildCtrlFd(child);
+        return false;
+      }
+      return replyOut.starts_with("OK");
+    }
+
+    std::array<std::int32_t, 3> switchA2dpChildAudioCodec(
+        HelperAudioChild& child, std::string_view adapterId, std::string_view hciNode, std::string_view ubtNode,
+        std::string_view addrStr, const AudioSessionRequest& req, const HelperAudioPaths& paths, bool verbose
+    ) {
+      reapExitedAudioChild(child);
+      if (isChildAliveForTarget(child, adapterId, addrStr)
+          && child.profile == AudioProfile::A2dpSink
+          && child.ctrlFd >= 0) {
+        const std::string codecStr = (req.codec == AudioCodec::Sbc) ? "sbc" : "aac";
+        const std::string qualStr = audioQualityToString(req.quality);
+        const std::uint32_t rate =
+            (req.sampleRate == 44100U || req.sampleRate == 48000U) ? req.sampleRate : 48000U;
+        const std::string cmd = "CODEC " + codecStr + " " + qualStr + " " + std::to_string(rate) + "\n";
+        std::string reply;
+        if (sendChildCtrlCommand(child, cmd, reply, 3000)) {
+          child.codec = req.codec;
+          child.quality = req.quality;
+          child.sampleRate = rate;
+          if (reply.find("codec=sbc") != std::string::npos) {
+            child.codec = AudioCodec::Sbc;
+          } else if (reply.find("codec=aac") != std::string::npos) {
+            child.codec = AudioCodec::Aac;
+          }
+          if (reply.find("rate=44100") != std::string::npos) {
+            child.sampleRate = 44100U;
+          } else if (reply.find("rate=48000") != std::string::npos) {
+            child.sampleRate = 48000U;
+          }
+          if (verbose) {
+            (void)std::fprintf(
+                stderr, "bsdbluezd[%.*s]: live-switched bta2dpd pid=%ld -> %s (%s)\n",
+                static_cast<int>(adapterId.size()), adapterId.data(), static_cast<long>(child.pid),
+                audioCodecToString(child.codec), reply.c_str()
+            );
+            (void)std::fflush(stderr);
+          }
+          return {0, 0, 0};
+        }
+      }
+      return startChildAudioProcess(child, adapterId, hciNode, ubtNode, addrStr, req, paths, verbose);
+    }
+
     std::array<std::int32_t, 3> switchChildAudioCodec(
         HelperAudioChild& child, std::string_view adapterId, std::string_view hciNode, std::string_view ubtNode,
         std::string_view addrStr, const AudioSessionRequest& req, const HelperAudioPaths& paths, bool verbose
@@ -1015,14 +1362,23 @@ namespace bsdbluezd {
           && child.pid > 0
           && child.addr == addrStr
           && child.profile == AudioProfile::HfpHf) {
-        const int sig = (req.codec == AudioCodec::Cvsd) ? SIGUSR2 : SIGUSR1;
-        if (::kill(static_cast<pid_t>(child.pid), sig) == 0) {
+        bool switched = false;
+        if (child.ctrlFd >= 0) {
+          const std::string cmd = std::string("CODEC ") + audioCodecToString(req.codec) + "\n";
+          std::string reply;
+          switched = sendChildCtrlCommand(child, cmd, reply, 2000);
+        }
+        if (!switched) {
+          const int sig = (req.codec == AudioCodec::Cvsd) ? SIGUSR2 : SIGUSR1;
+          switched = (::kill(static_cast<pid_t>(child.pid), sig) == 0);
+        }
+        if (switched) {
           child.codec = req.codec;
           child.quality = req.quality;
           child.sampleRate = (req.codec == AudioCodec::Cvsd) ? 8000U : 16000U;
           if (verbose) {
             (void)std::fprintf(
-                stderr, "bsdbluezd[%.*s]: signaled bthfpd pid=%ld -> %s\n", static_cast<int>(adapterId.size()),
+                stderr, "bsdbluezd[%.*s]: switched bthfpd pid=%ld -> %s\n", static_cast<int>(adapterId.size()),
                 adapterId.data(), static_cast<long>(child.pid), audioCodecToString(req.codec)
             );
             (void)std::fflush(stderr);
@@ -1062,23 +1418,21 @@ namespace bsdbluezd {
 
       session.activeProfile = req.profile;
 
-      if (wantA2dp && !isChildAliveForTarget(session.a2dpChild, adapterId, addrStr)) {
-        AudioSessionRequest a2dpReq{};
-        a2dpReq.profile = AudioProfile::A2dpSink;
-        a2dpReq.codec =
-            (req.profile == AudioProfile::A2dpSink && req.codec != AudioCodec::None) ? req.codec : AudioCodec::Aac;
-        a2dpReq.quality = req.quality;
-        a2dpReq.sampleRate = (req.profile == AudioProfile::A2dpSink && req.sampleRate != 0U) ? req.sampleRate : 48000U;
-        a2dpReq.enableA2dp = true;
-        a2dpReq.enableHfp = wantHfp;
-        const auto r =
-            startChildAudioProcess(session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose);
-        if (r[0] != 0) {
-          if (req.profile == AudioProfile::A2dpSink) {
-            stopAllAudioChildren(session, paths.stateFilePath, verbose);
-            return r;
-          }
-          if (verbose) {
+      auto ensureA2dpStandbyOrSuspend = [&]() {
+        if (!wantA2dp || req.profile != AudioProfile::HfpHf) {
+          return;
+        }
+        if (!isChildAliveForTarget(session.a2dpChild, adapterId, addrStr)) {
+          AudioSessionRequest a2dpReq{};
+          a2dpReq.profile = AudioProfile::A2dpSink;
+          a2dpReq.codec = AudioCodec::Aac;
+          a2dpReq.quality = req.quality;
+          a2dpReq.sampleRate = 48000U;
+          a2dpReq.enableA2dp = true;
+          a2dpReq.enableHfp = wantHfp;
+          const auto r =
+              startChildAudioProcess(session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose);
+          if (r[0] != 0 && verbose) {
             (void)std::fprintf(
                 stderr, "bsdbluezd[%.*s]: concurrent bta2dpd start skipped/failed (err=%d)\n",
                 static_cast<int>(adapterId.size()), adapterId.data(), r[2]
@@ -1086,29 +1440,141 @@ namespace bsdbluezd {
             (void)std::fflush(stderr);
           }
         }
-      }
+        if (isChildAliveForTarget(session.a2dpChild, adapterId, addrStr) && session.a2dpChild.ctrlFd >= 0) {
+          std::string reply;
+          (void)sendChildCtrlCommand(session.a2dpChild, "SUSPEND\n", reply, 2000);
+        }
+      };
 
-      if (wantHfp && !isChildAliveForTarget(session.hfpChild, adapterId, addrStr)) {
-        AudioSessionRequest hfpReq{};
-        hfpReq.profile = AudioProfile::HfpHf;
-        hfpReq.codec = (req.profile == AudioProfile::HfpHf) ? req.codec : AudioCodec::None;
-        hfpReq.quality = req.quality;
-        hfpReq.sampleRate = (req.profile == AudioProfile::HfpHf && req.sampleRate != 0U) ? req.sampleRate : 16000U;
-        hfpReq.enableA2dp = wantA2dp;
-        hfpReq.enableHfp = true;
-        const auto r =
-            startChildAudioProcess(session.hfpChild, adapterId, hciNode, ubtNode, addrStr, hfpReq, paths, verbose);
-        if (r[0] != 0) {
-          if (req.profile == AudioProfile::HfpHf) {
-            stopAllAudioChildren(session, paths.stateFilePath, verbose);
-            return r;
-          }
-          if (verbose) {
+      auto ensureHfpStandbyOrSuspend = [&]() {
+        if (!wantHfp || req.profile != AudioProfile::A2dpSink) {
+          return;
+        }
+        if (!isChildAliveForTarget(session.hfpChild, adapterId, addrStr)) {
+          AudioSessionRequest hfpReq{};
+          hfpReq.profile = AudioProfile::HfpHf;
+          hfpReq.codec = AudioCodec::None;
+          hfpReq.quality = req.quality;
+          hfpReq.sampleRate = 16000U;
+          hfpReq.enableA2dp = wantA2dp;
+          hfpReq.enableHfp = true;
+          const auto r =
+              startChildAudioProcess(session.hfpChild, adapterId, hciNode, ubtNode, addrStr, hfpReq, paths, verbose);
+          if (r[0] != 0 && verbose) {
             (void)std::fprintf(
                 stderr, "bsdbluezd[%.*s]: concurrent bthfpd start skipped/failed (err=%d)\n",
                 static_cast<int>(adapterId.size()), adapterId.data(), r[2]
             );
             (void)std::fflush(stderr);
+          }
+        }
+        if (isChildAliveForTarget(session.hfpChild, adapterId, addrStr) && session.hfpChild.ctrlFd >= 0) {
+          std::string reply;
+          (void)sendChildCtrlCommand(session.hfpChild, "SUSPEND\n", reply, 3500);
+        }
+      };
+
+      // Suspend the outgoing profile helper first so radio / USB ISOC resources are
+      // cleanly quiesced before resuming or starting the target profile helper.
+      if (req.profile == AudioProfile::A2dpSink) {
+        ensureHfpStandbyOrSuspend();
+      } else if (req.profile == AudioProfile::HfpHf) {
+        ensureA2dpStandbyOrSuspend();
+      }
+
+      if (wantA2dp && req.profile == AudioProfile::A2dpSink) {
+        if (!isChildAliveForTarget(session.a2dpChild, adapterId, addrStr)) {
+          AudioSessionRequest a2dpReq{};
+          a2dpReq.profile = AudioProfile::A2dpSink;
+          a2dpReq.codec = (req.codec != AudioCodec::None) ? req.codec : AudioCodec::Aac;
+          a2dpReq.quality = req.quality;
+          a2dpReq.sampleRate = (req.sampleRate != 0U) ? req.sampleRate : 48000U;
+          a2dpReq.enableA2dp = true;
+          a2dpReq.enableHfp = wantHfp;
+          const auto r =
+              startChildAudioProcess(session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose);
+          if (r[0] != 0) {
+            stopAllAudioChildren(session, paths.stateFilePath, verbose);
+            return r;
+          }
+        } else {
+          bool resumed = true;
+          if (session.a2dpChild.ctrlFd >= 0) {
+            std::string reply;
+            resumed = sendChildCtrlCommand(session.a2dpChild, "RESUME\n", reply, 1500);
+          }
+          if (!resumed) {
+            AudioSessionRequest a2dpReq = req;
+            a2dpReq.profile = AudioProfile::A2dpSink;
+            a2dpReq.codec = (req.codec != AudioCodec::None) ? req.codec : AudioCodec::Aac;
+            a2dpReq.sampleRate = (req.sampleRate != 0U) ? req.sampleRate : 48000U;
+            a2dpReq.enableA2dp = true;
+            a2dpReq.enableHfp = wantHfp;
+            const auto r =
+                startChildAudioProcess(session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose);
+            if (r[0] != 0) {
+              return r;
+            }
+          } else {
+            const bool needCodecUpdate =
+                (req.codec != AudioCodec::None && req.codec != session.a2dpChild.codec)
+                || req.quality != session.a2dpChild.quality
+                || (req.sampleRate != 0U && req.sampleRate != session.a2dpChild.sampleRate);
+            if (needCodecUpdate) {
+              AudioSessionRequest a2dpReq = req;
+              a2dpReq.profile = AudioProfile::A2dpSink;
+              const auto r = switchA2dpChildAudioCodec(
+                  session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose
+              );
+              if (r[0] != 0) {
+                return r;
+              }
+            }
+          }
+        }
+      }
+
+      if (wantHfp && req.profile == AudioProfile::HfpHf) {
+        if (!isChildAliveForTarget(session.hfpChild, adapterId, addrStr)) {
+          AudioSessionRequest hfpReq{};
+          hfpReq.profile = AudioProfile::HfpHf;
+          hfpReq.codec = req.codec;
+          hfpReq.quality = req.quality;
+          hfpReq.sampleRate = (req.sampleRate != 0U) ? req.sampleRate : 16000U;
+          hfpReq.enableA2dp = wantA2dp;
+          hfpReq.enableHfp = true;
+          const auto r =
+              startChildAudioProcess(session.hfpChild, adapterId, hciNode, ubtNode, addrStr, hfpReq, paths, verbose);
+          if (r[0] != 0) {
+            stopAllAudioChildren(session, paths.stateFilePath, verbose);
+            return r;
+          }
+        } else {
+          bool resumed = true;
+          if (session.hfpChild.ctrlFd >= 0) {
+            std::string reply;
+            resumed = sendChildCtrlCommand(session.hfpChild, "RESUME\n", reply, 1500);
+          }
+          if (!resumed) {
+            AudioSessionRequest hfpReq = req;
+            hfpReq.profile = AudioProfile::HfpHf;
+            hfpReq.sampleRate = (req.sampleRate != 0U) ? req.sampleRate : 16000U;
+            hfpReq.enableA2dp = wantA2dp;
+            hfpReq.enableHfp = true;
+            const auto r =
+                startChildAudioProcess(session.hfpChild, adapterId, hciNode, ubtNode, addrStr, hfpReq, paths, verbose);
+            if (r[0] != 0) {
+              return r;
+            }
+          } else if (req.codec != AudioCodec::None && req.codec != session.hfpChild.codec) {
+            AudioSessionRequest hfpReq = req;
+            hfpReq.profile = AudioProfile::HfpHf;
+            const auto r = switchChildAudioCodec(
+                session.hfpChild, adapterId, hciNode, ubtNode, addrStr, hfpReq, paths, verbose
+            );
+            if (r[0] != 0) {
+              return r;
+            }
           }
         }
       }
@@ -1128,7 +1594,9 @@ namespace bsdbluezd {
       if (req.profile == AudioProfile::A2dpSink) {
         AudioSessionRequest a2dpReq = req;
         a2dpReq.profile = AudioProfile::A2dpSink;
-        return startChildAudioProcess(session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose);
+        return switchA2dpChildAudioCodec(
+            session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose
+        );
       }
       if (req.profile == AudioProfile::HfpHf) {
         AudioSessionRequest hfpReq = req;
@@ -1292,16 +1760,7 @@ namespace bsdbluezd {
           if (remote.isZero()) {
             stopAllAudioChildren(audioSession, paths.stateFilePath, verbose);
           } else {
-            const std::string addrStr = remote.toString();
-            if (audioSession.a2dpChild.pid > 0 && audioSession.a2dpChild.addr == addrStr) {
-              stopChildAudioProcess(audioSession.a2dpChild, verbose);
-            }
-            if (audioSession.hfpChild.pid > 0 && audioSession.hfpChild.addr == addrStr) {
-              stopChildAudioProcess(audioSession.hfpChild, verbose);
-            }
-            if (audioSession.a2dpChild.pid <= 0 && audioSession.hfpChild.pid <= 0) {
-              audioSession.activeProfile = AudioProfile::Off;
-            }
+            stopMatchingAudioChildren(audioSession, remote.toString(), verbose);
           }
           const std::int32_t ok = 0;
           if (!writeAllFd(sockFd, &ok, sizeof(ok))) {
@@ -1917,16 +2376,7 @@ namespace bsdbluezd {
     if (addr.isZero()) {
       stopAllAudioChildren(session, m_a2dpStateFile, m_verbose);
     } else {
-      const std::string addrStr = addr.toString();
-      if (session.a2dpChild.pid > 0 && session.a2dpChild.addr == addrStr) {
-        stopChildAudioProcess(session.a2dpChild, m_verbose);
-      }
-      if (session.hfpChild.pid > 0 && session.hfpChild.addr == addrStr) {
-        stopChildAudioProcess(session.hfpChild, m_verbose);
-      }
-      if (session.a2dpChild.pid <= 0 && session.hfpChild.pid <= 0) {
-        session.activeProfile = AudioProfile::Off;
-      }
+      stopMatchingAudioChildren(session, addr.toString(), m_verbose);
     }
 #else
     (void)addr;

@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.vaultbsd.BsdBluez.AudioRouter
+Exec=@LIBEXECDIR@/bsdbluez-audiod

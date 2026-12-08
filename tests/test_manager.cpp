@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <fstream>
+#include <sstream>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
@@ -1540,6 +1541,208 @@ namespace {
     TEST_CHECK(backend.m_connectedAddrs == std::vector<BdAddr>{addrE});
   }
 
+  void testManagerTeardownDispatchesEventsBeforeStopAudio() {
+    using namespace bsdbluezd;
+
+    std::vector<std::string> trace;
+
+    class OrderingNotifier final : public IEventNotifier {
+    public:
+      explicit OrderingNotifier(std::vector<std::string>& log) : m_log(log) {}
+
+      void notify(const ManagerEvent& ev) override {
+        if (ev.kind == ManagerEventKind::AudioPropertiesChanged && ev.device.has_value()
+            && ev.device->audio.dspDevice.empty()
+            && std::ranges::find(ev.changedProperties, "DspDevice") != ev.changedProperties.end()) {
+          m_log.emplace_back("event:AudioDspCleared");
+        }
+        if (ev.kind == ManagerEventKind::DevicePropertiesChanged && ev.device.has_value() && !ev.device->connected
+            && std::ranges::find(ev.changedProperties, "Connected") != ev.changedProperties.end()) {
+          m_log.emplace_back("event:Connected=false");
+        }
+        if (ev.kind == ManagerEventKind::AdapterPropertiesChanged && ev.adapter.has_value() && !ev.adapter->powered
+            && std::ranges::find(ev.changedProperties, "Powered") != ev.changedProperties.end()) {
+          m_log.emplace_back("event:Powered=false");
+        }
+        if (ev.kind == ManagerEventKind::DeviceRemoved) {
+          m_log.emplace_back("event:DeviceRemoved");
+        }
+      }
+
+    private:
+      std::vector<std::string>& m_log;
+    };
+
+    class OrderingBackend final : public IAdapterBackend {
+    public:
+      OrderingBackend(test::MockAdapterBackend& inner, std::vector<std::string>& log)
+          : m_inner(inner), m_log(log) {}
+
+      Result<std::vector<AdapterInfo>> enumerateAdapters() override { return m_inner.enumerateAdapters(); }
+      Result<void> openAdapter(std::string_view adapterId) override { return m_inner.openAdapter(adapterId); }
+      void closeAdapter(std::string_view adapterId) override { m_inner.closeAdapter(adapterId); }
+      Result<void> setPowered(std::string_view adapterId, bool powered) override {
+        return m_inner.setPowered(adapterId, powered);
+      }
+      Result<void> setDiscoverable(std::string_view adapterId, bool discoverable) override {
+        return m_inner.setDiscoverable(adapterId, discoverable);
+      }
+      Result<void> setPairable(std::string_view adapterId, bool pairable) override {
+        return m_inner.setPairable(adapterId, pairable);
+      }
+      Result<void> setLocalName(std::string_view adapterId, std::string_view alias) override {
+        return m_inner.setLocalName(adapterId, alias);
+      }
+      Result<void> startDiscovery(std::string_view adapterId) override { return m_inner.startDiscovery(adapterId); }
+      Result<void> stopDiscovery(std::string_view adapterId) override { return m_inner.stopDiscovery(adapterId); }
+      Result<void> connectDevice(std::string_view adapterId, const BdAddr& addr) override {
+        return m_inner.connectDevice(adapterId, addr);
+      }
+      void cancelConnect(std::string_view adapterId, const BdAddr& addr) override {
+        m_inner.cancelConnect(adapterId, addr);
+      }
+      Result<void> disconnectDevice(std::string_view adapterId, std::uint16_t handle) override {
+        return m_inner.disconnectDevice(adapterId, handle);
+      }
+      Result<void> pairDevice(std::string_view adapterId, const BdAddr& addr) override {
+        return m_inner.pairDevice(adapterId, addr);
+      }
+      Result<void> cancelPairing(std::string_view adapterId, const BdAddr& addr) override {
+        return m_inner.cancelPairing(adapterId, addr);
+      }
+      Result<void> sendHciCommand(std::string_view adapterId, std::span<const std::uint8_t> pkt) override {
+        return m_inner.sendHciCommand(adapterId, pkt);
+      }
+      std::vector<std::string> querySdpUuids(std::string_view adapterId, const BdAddr& addr) override {
+        return m_inner.querySdpUuids(adapterId, addr);
+      }
+      Result<void>
+      setAudioSession(std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request) override {
+        return m_inner.setAudioSession(adapterId, addr, request);
+      }
+      Result<void>
+      switchAudioCodec(std::string_view adapterId, const BdAddr& addr, const AudioSessionRequest& request) override {
+        return m_inner.switchAudioCodec(adapterId, addr, request);
+      }
+      void stopAudioSession(std::string_view adapterId, const BdAddr& addr) override {
+        m_log.emplace_back("stopAudioSession");
+        m_inner.stopAudioSession(adapterId, addr);
+      }
+      std::optional<AudioRuntimeStatus> queryAudioStatus(std::string_view adapterId) override {
+        return m_inner.queryAudioStatus(adapterId);
+      }
+      bool hasL2capHold(std::string_view adapterId, const BdAddr& addr) const noexcept override {
+        return m_inner.hasL2capHold(adapterId, addr);
+      }
+      std::vector<int> eventFileDescriptors() const override { return m_inner.eventFileDescriptors(); }
+      Result<void> processEvents(int fd) override { return m_inner.processEvents(fd); }
+      void setEventCallback(HciEventCallback callback) override { m_inner.setEventCallback(std::move(callback)); }
+
+    private:
+      test::MockAdapterBackend& m_inner;
+      std::vector<std::string>& m_log;
+    };
+
+    test::MockAdapterBackend rawBackend;
+    rawBackend.m_adapters.push_back(
+        AdapterInfo{
+            .id = "hci0",
+            .netgraphNode = "ubt0hci",
+            .address = *BdAddr::parse("B0:60:88:AE:1B:C1"),
+            .name = "flowx13",
+            .powered = true,
+        }
+    );
+    rawBackend.m_sdpUuids = {
+        "0000110b-0000-1000-8000-00805f9b34fb",
+        "0000111e-0000-1000-8000-00805f9b34fb",
+    };
+
+    OrderingBackend backend(rawBackend, trace);
+    OrderingNotifier notifier(trace);
+    MemoryDeviceStore store;
+    AgentRegistry agents;
+    test::MockAgentClient agentClient;
+    BluetoothManager mgr(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr.initialize(100U).has_value());
+
+    const auto devAddr = *BdAddr::parse("6C:12:70:1E:F8:90");
+    const std::string devPath = "/org/bluez/hci0/dev_6C_12_70_1E_F8_90";
+
+    auto connectAudioDevice = [&](std::uint16_t handle) {
+      mgr.handleHciEvent(
+          "hci0",
+          hci::EvtConnectionComplete{
+              .status = 0U,
+              .handle = handle,
+              .address = devAddr,
+              .linkType = hci::kLinkTypeAcl,
+              .encryptionEnabled = 1U,
+          }
+      );
+      const auto dev = mgr.getDevice(devPath);
+      TEST_CHECK(dev.has_value() && dev->connected && dev->audio.activeProfile == AudioProfile::A2dpSink);
+    };
+
+    auto indexOf = [&](std::string_view token) -> std::optional<std::size_t> {
+      const auto it = std::ranges::find(trace, token);
+      if (it == trace.end()) {
+        return std::nullopt;
+      }
+      return static_cast<std::size_t>(std::distance(trace.begin(), it));
+    };
+
+    // 1. EvtDisconnectionComplete emits AudioDspCleared & Connected=false before stopAudioSession.
+    connectAudioDevice(0x0300U);
+    trace.clear();
+    mgr.handleHciEvent("hci0", hci::EvtDisconnectionComplete{.status = 0U, .handle = 0x0300U, .reason = 0x13U});
+    {
+      const auto offIdx = indexOf("event:AudioDspCleared");
+      const auto connIdx = indexOf("event:Connected=false");
+      const auto stopIdx = indexOf("stopAudioSession");
+      TEST_CHECK(offIdx.has_value() && connIdx.has_value() && stopIdx.has_value());
+      TEST_CHECK(*offIdx < *stopIdx && *connIdx < *stopIdx);
+    }
+
+    // 2. setAdapterProperty("Powered", false) emits AudioDspCleared, Connected=false, & Powered=false before
+    //    stopAudioSession.
+    connectAudioDevice(0x0301U);
+    trace.clear();
+    TEST_CHECK(mgr.setAdapterProperty("/org/bluez/hci0", "Powered", PropertyValue::fromBool(false), 200U).has_value());
+    {
+      const auto offIdx = indexOf("event:AudioDspCleared");
+      const auto connIdx = indexOf("event:Connected=false");
+      const auto pwrIdx = indexOf("event:Powered=false");
+      const auto stopIdx = indexOf("stopAudioSession");
+      TEST_CHECK(offIdx.has_value() && connIdx.has_value() && pwrIdx.has_value() && stopIdx.has_value());
+      TEST_CHECK(*offIdx < *stopIdx && *connIdx < *stopIdx && *pwrIdx < *stopIdx);
+    }
+
+    // 3. removeDevice() emits DeviceRemoved before stopAudioSession.
+    TEST_CHECK(mgr.setAdapterProperty("/org/bluez/hci0", "Powered", PropertyValue::fromBool(true), 300U).has_value());
+    connectAudioDevice(0x0302U);
+    trace.clear();
+    TEST_CHECK(mgr.removeDevice("/org/bluez/hci0", devPath).has_value());
+    {
+      const auto remIdx = indexOf("event:DeviceRemoved");
+      const auto stopIdx = indexOf("stopAudioSession");
+      TEST_CHECK(remIdx.has_value() && stopIdx.has_value());
+      TEST_CHECK(*remIdx < *stopIdx);
+    }
+
+    // 4. disconnectDevice() on handle=0 stub emits AudioDspCleared & Connected=false before stopAudioSession.
+    connectAudioDevice(0U);
+    trace.clear();
+    TEST_CHECK(mgr.disconnectDevice(devPath).has_value());
+    {
+      const auto offIdx = indexOf("event:AudioDspCleared");
+      const auto connIdx = indexOf("event:Connected=false");
+      const auto stopIdx = indexOf("stopAudioSession");
+      TEST_CHECK(offIdx.has_value() && connIdx.has_value() && stopIdx.has_value());
+      TEST_CHECK(*offIdx < *stopIdx && *connIdx < *stopIdx);
+    }
+  }
+
   void testBackendSdpListener() {
     class SdpSocketSyscalls final : public IFreeBsdBtSyscalls {
     public:
@@ -2704,8 +2907,20 @@ namespace {
       };
 
       const std::string a2dpPidFile = pidDir + "/a2dp.pid";
+      const std::string a2dpCtrlFile = pidDir + "/a2dp.ctrl";
       const std::string hfpPidFile = pidDir + "/hfp.pid";
       const std::string hfpSigFile = pidDir + "/hfp.sig";
+      auto waitForCtrlLine = [&](const std::string& needle) -> bool {
+        for (int i = 0; i < 40; ++i) {
+          std::ifstream cifs(a2dpCtrlFile);
+          std::string content((std::istreambuf_iterator<char>(cifs)), std::istreambuf_iterator<char>());
+          if (content.find(needle) != std::string::npos) {
+            return true;
+          }
+          ::usleep(25000);
+        }
+        return false;
+      };
 
       TEST_CHECK(ngDual
                      .setAudioSession(
@@ -2729,7 +2944,7 @@ namespace {
         TEST_CHECK(stA2dp.has_value() && stA2dp->running && stA2dp->profile == AudioProfile::A2dpSink);
       }
 
-      // Switch A2dpSink -> HfpHf on same device: NEITHER child may be killed!
+      // Switch A2dpSink -> HfpHf on same device: NEITHER child may be killed, and a2dpChild receives SUSPEND!
       TEST_CHECK(ngDual
                      .setAudioSession(
                          "hci0", devAddr,
@@ -2747,12 +2962,13 @@ namespace {
       TEST_CHECK(::kill(static_cast<pid_t>(hfpPid1), 0) == 0);
       TEST_CHECK(readPidFile(a2dpPidFile) == a2dpPid1);
       TEST_CHECK(readPidFile(hfpPidFile) == hfpPid1);
+      TEST_CHECK(waitForCtrlLine("SUSPEND"));
       {
         const auto stHfp = ngDual.queryAudioStatus("hci0");
         TEST_CHECK(stHfp.has_value() && stHfp->running && stHfp->profile == AudioProfile::HfpHf);
       }
 
-      // switchAudioCodec(A2dpSink) restarts ONLY a2dpChild; hfpChild stays alive!
+      // switchAudioCodec(A2dpSink) live-switches a2dpChild via BTA2DPD_CTRL_FD without respawning it!
       TEST_CHECK(ngDual
                      .switchAudioCodec(
                          "hci0", devAddr,
@@ -2766,9 +2982,47 @@ namespace {
                          }
                      )
                      .has_value());
-      const std::int64_t a2dpPid2 = waitForPid(a2dpPidFile, a2dpPid1);
-      TEST_CHECK(a2dpPid2 > 0 && a2dpPid2 != a2dpPid1);
+      TEST_CHECK(::kill(static_cast<pid_t>(a2dpPid1), 0) == 0);
+      TEST_CHECK(readPidFile(a2dpPidFile) == a2dpPid1);
       TEST_CHECK(::kill(static_cast<pid_t>(hfpPid1), 0) == 0);
+      TEST_CHECK(waitForCtrlLine("CODEC sbc medium 44100"));
+      {
+        const auto stSwitched = ngDual.queryAudioStatus("hci0");
+        TEST_CHECK(
+            stSwitched.has_value() && stSwitched->codec == AudioCodec::Sbc && stSwitched->sampleRate == 44100U
+        );
+      }
+
+      // HfpHf -> A2dpSink sends RESUME without restarting either child.
+      TEST_CHECK(ngDual
+                     .setAudioSession(
+                         "hci0", devAddr,
+                         AudioSessionRequest{
+                             .profile = AudioProfile::HfpHf,
+                             .codec = AudioCodec::Msbc,
+                             .quality = AudioQuality::High,
+                             .sampleRate = 16000U,
+                             .enableA2dp = true,
+                             .enableHfp = true,
+                         }
+                     )
+                     .has_value());
+      TEST_CHECK(ngDual
+                     .setAudioSession(
+                         "hci0", devAddr,
+                         AudioSessionRequest{
+                             .profile = AudioProfile::A2dpSink,
+                             .codec = AudioCodec::Sbc,
+                             .quality = AudioQuality::Medium,
+                             .sampleRate = 44100U,
+                             .enableA2dp = true,
+                             .enableHfp = true,
+                         }
+                     )
+                     .has_value());
+      TEST_CHECK(waitForCtrlLine("RESUME"));
+      TEST_CHECK(readPidFile(a2dpPidFile) == a2dpPid1);
+      TEST_CHECK(readPidFile(hfpPidFile) == hfpPid1);
 
       // switchAudioCodec(HfpHf, Cvsd) signals hfpChild (SIGUSR2); both children remain alive!
       TEST_CHECK(ngDual
@@ -2793,11 +3047,50 @@ namespace {
         ::usleep(25000);
       }
       TEST_CHECK(gotSig == SIGUSR2);
-      TEST_CHECK(::kill(static_cast<pid_t>(a2dpPid2), 0) == 0);
+      TEST_CHECK(::kill(static_cast<pid_t>(a2dpPid1), 0) == 0);
       TEST_CHECK(::kill(static_cast<pid_t>(hfpPid1), 0) == 0);
 
+      // Legacy bta2dpd fallback (no READY on ctrlFd): switchAudioCodec restarts a2dpChild cleanly.
+      const std::string legacyFlag = pidDir + "/legacy";
+      {
+        std::ofstream lofs(legacyFlag);
+        lofs << "1\n";
+      }
+      TEST_CHECK(ngDual
+                     .setAudioSession(
+                         "hci0", *BdAddr::parse("11:22:33:44:55:66"),
+                         AudioSessionRequest{
+                             .profile = AudioProfile::A2dpSink,
+                             .codec = AudioCodec::Aac,
+                             .quality = AudioQuality::High,
+                             .sampleRate = 48000U,
+                             .enableA2dp = true,
+                             .enableHfp = true,
+                         }
+                     )
+                     .has_value());
+      const std::int64_t legacyPid1 = waitForPid(a2dpPidFile, a2dpPid1);
+      TEST_CHECK(legacyPid1 > 0 && legacyPid1 != a2dpPid1);
+      TEST_CHECK(ngDual
+                     .switchAudioCodec(
+                         "hci0", *BdAddr::parse("11:22:33:44:55:66"),
+                         AudioSessionRequest{
+                             .profile = AudioProfile::A2dpSink,
+                             .codec = AudioCodec::Sbc,
+                             .quality = AudioQuality::Low,
+                             .sampleRate = 44100U,
+                             .enableA2dp = true,
+                             .enableHfp = true,
+                         }
+                     )
+                     .has_value());
+      const std::int64_t legacyPid2 = waitForPid(a2dpPidFile, legacyPid1);
+      TEST_CHECK(legacyPid2 > 0 && legacyPid2 != legacyPid1);
+      std::filesystem::remove(legacyFlag, ec);
+      const std::int64_t a2dpPid2 = legacyPid2;
+
       // Switching to a different device stops old children and spawns new ones.
-      const auto devAddr2 = *BdAddr::parse("11:22:33:44:55:66");
+      const auto devAddr2 = *BdAddr::parse("22:33:44:55:66:77");
       TEST_CHECK(ngDual
                      .setAudioSession(
                          "hci0", devAddr2,
@@ -2862,6 +3155,71 @@ int main(int argc, char** argv) {
         const std::string line = std::to_string(static_cast<long>(::getpid())) + "\n";
         (void)::write(pfd, line.data(), line.size());
         (void)::close(pfd);
+      }
+    }
+    int ctrlFd = -1;
+    bool legacyMode = false;
+    if (const char* pidDir = std::getenv("BSDBLUEZD_TEST_PID_DIR"); pidDir != nullptr && pidDir[0] != '\0') {
+      const std::string legacyFlag = std::string(pidDir) + "/legacy";
+      legacyMode = (::access(legacyFlag.c_str(), F_OK) == 0);
+    }
+    if (!isHfp && !legacyMode) {
+      if (const char* cenv = std::getenv("BTA2DPD_CTRL_FD"); cenv != nullptr && cenv[0] != '\0') {
+        ctrlFd = std::atoi(cenv);
+      }
+      if (ctrlFd >= 0) {
+        const std::string_view ready = "READY\n";
+        (void)::write(ctrlFd, ready.data(), ready.size());
+      }
+    }
+    if (ctrlFd >= 0) {
+      std::string buf;
+      for (;;) {
+        std::array<char, 256> tmp{};
+        const ssize_t n = ::read(ctrlFd, tmp.data(), tmp.size());
+        if (n <= 0) {
+          if (n < 0 && errno == EINTR) {
+            continue;
+          }
+          break;
+        }
+        buf.append(tmp.data(), static_cast<std::size_t>(n));
+        while (true) {
+          const auto nl = buf.find('\n');
+          if (nl == std::string::npos) {
+            break;
+          }
+          std::string line = buf.substr(0, nl);
+          buf.erase(0, nl + 1U);
+          if (const char* pidDir = std::getenv("BSDBLUEZD_TEST_PID_DIR"); pidDir != nullptr && pidDir[0] != '\0') {
+            const std::string ctrlFile = std::string(pidDir) + "/a2dp.ctrl";
+            const int cfd = ::open(ctrlFile.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (cfd >= 0) {
+              const std::string rec = line + "\n";
+              (void)::write(cfd, rec.data(), rec.size());
+              (void)::close(cfd);
+            }
+          }
+          std::string reply = "OK\n";
+          if (line.starts_with("CODEC ")) {
+            std::istringstream iss(line.substr(6U));
+            std::string c, q, r;
+            if (iss >> c >> q >> r) {
+              if (!statePath.empty()) {
+                const int sfd = ::open(statePath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (sfd >= 0) {
+                  const std::string body = "codec=" + c + "\nsample_rate=" + r + "\nchannels=2\n";
+                  (void)::write(sfd, body.data(), body.size());
+                  (void)::close(sfd);
+                }
+              }
+              reply = "OK codec=" + c + " rate=" + r + " ch=2\n";
+            } else {
+              reply = "ERR invalid\n";
+            }
+          }
+          (void)::write(ctrlFd, reply.data(), reply.size());
+        }
       }
     }
     for (;;) {
@@ -2971,5 +3329,6 @@ int main(int argc, char** argv) {
   testManagerConnectCancelsDiscovery();
   testManagerConnectionReliability();
   testManagerDeadlinesAndErrorFallbacks();
+  testManagerTeardownDispatchesEventsBeforeStopAudio();
   return 0;
 }

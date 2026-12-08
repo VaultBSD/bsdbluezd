@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BSD Bluetooth Audio Session Router
+Comment=Session PulseAudio router for bsdbluezd Bluetooth audio devices
+Exec=@LIBEXECDIR@/bsdbluez-audiod
+Icon=audio-headphones
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

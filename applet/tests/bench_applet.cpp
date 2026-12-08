@@ -323,7 +323,7 @@ int main(int argc, char** argv) {
         PairingPrompt{.kind = PairingKind::Confirmation, .deviceLabel = "AirPods", .passkeyText = "123456"}
     );
     MainWindow win(false);
-    AppletController ctrl(&model, nullptr, &agent, &sniSvc, &menuSvc, &win);
+    AppletController ctrl(&model, nullptr, &agent, &sniSvc, &menuSvc, &win, dummyBus);
     ctrl.start(false);
     runBench("ui::DeviceRowWidget_accessors", fastIters, [&] {
       doNotOptimize(rowWidget.devicePath());

@@ -604,7 +604,7 @@ namespace {
     BluezAgent agent(appBus);
     SniService sni(&model, appBus);
     DbusMenuService menu(&model, appBus);
-    AppletController controller(&model, &client, &agent, &sni, &menu, nullptr);
+    AppletController controller(&model, &client, &agent, &sni, &menu, nullptr, appBus);
 
     QStringList errs;
     QObject::connect(&client, &IBluetoothClient::operationFailed, &client, [&](const QString& m) { errs.append(m); });

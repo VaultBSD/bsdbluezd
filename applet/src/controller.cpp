@@ -2,11 +2,16 @@
 module;
 
 #include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
 #include <QObject>
 #include <QString>
 #include <QtCore/qmetatype.h>
 #include <QtCore/qtmochelpers.h>
 #include <QtCore/qxptype_traits.h>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -17,10 +22,10 @@ namespace bsdbluez::applet {
 
   AppletController::AppletController(
       AppletStateModel* model, IBluetoothClient* client, BluezAgent* agent, SniService* sni, DbusMenuService* menu,
-      MainWindow* window, PulseAudioRouter* audioRouter, QObject* parent
+      MainWindow* window, QDBusConnection sessionBus, QObject* parent
   )
       : QObject(parent), m_model(model), m_client(client), m_agent(agent), m_sni(sni), m_menu(menu), m_window(window),
-        m_audioRouter(audioRouter) {
+        m_sessionBus(std::move(sessionBus)) {
     if (m_client != nullptr) {
       connect(m_client, &IBluetoothClient::daemonAvailabilityChanged, this, [this](bool available) {
         m_model->setDaemonAvailable(available);
@@ -163,20 +168,26 @@ namespace bsdbluez::applet {
       );
       connect(m_window, &MainWindow::quitRequested, this, &AppletController::quitRequested);
     }
-
-    if (m_audioRouter != nullptr) {
-      connect(m_audioRouter, &PulseAudioRouter::audioRouteChanged, this, [this](const QString& msg, bool isError) {
-        m_model->setStatusBanner(msg.toStdString(), isError);
-        if (m_window != nullptr) {
-          m_window->showBanner(msg, isError);
-        }
-      });
-    }
   }
 
   AppletController::~AppletController() = default;
 
+  void AppletController::activateAudioRouterService() {
+    if (!m_sessionBus.isConnected()) {
+      return;
+    }
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QString::fromUtf8("org.freedesktop.DBus"), QString::fromUtf8("/org/freedesktop/DBus"),
+        QString::fromUtf8("org.freedesktop.DBus"), QString::fromUtf8("StartServiceByName")
+    );
+    msg << QString::fromUtf8("org.vaultbsd.BsdBluez.AudioRouter") << static_cast<std::uint32_t>(0U);
+    const QDBusPendingCall call = m_sessionBus.asyncCall(msg);
+    auto* watcher = new QDBusPendingCallWatcher(call, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, watcher, &QObject::deleteLater);
+  }
+
   void AppletController::start(bool openWindowImmediately) {
+    activateAudioRouterService();
     if (m_menu != nullptr) {
       std::ignore = m_menu->registerOnBus();
     }
@@ -300,53 +311,6 @@ namespace bsdbluez::applet {
     }
     if (m_window != nullptr) {
       m_window->renderModel(*m_model);
-    }
-    if (m_audioRouter != nullptr) {
-      const auto connected = m_model->connectedDevices();
-      const DeviceSnapshot* activeAudio = nullptr;
-      const DeviceSnapshot* anyAudio1 = nullptr;
-      const DeviceSnapshot* legacyAudio = nullptr;
-      for (const auto& d : connected) {
-        if (!d.availableAudioProfiles.empty()) {
-          if (activeAudio == nullptr && d.activeAudioProfile != "off" && !d.audioDspDevice.empty()) {
-            activeAudio = &d;
-            break;
-          }
-          if (anyAudio1 == nullptr) {
-            anyAudio1 = &d;
-          }
-        } else if (legacyAudio == nullptr && isAudioCapableDevice(d)) {
-          legacyAudio = &d;
-        }
-      }
-      const DeviceSnapshot* chosen = activeAudio;
-      if (chosen == nullptr) {
-        chosen = anyAudio1;
-      }
-      if (chosen == nullptr) {
-        chosen = legacyAudio;
-      }
-      if (chosen != nullptr) {
-        if (!chosen->availableAudioProfiles.empty()) {
-          if (chosen->activeAudioProfile == "off" || chosen->audioDspDevice.empty()) {
-            m_audioRouter->onAudioDeviceDisconnected();
-          } else {
-            m_audioRouter->syncAudioRoute(
-                AudioRouteTarget{
-                    .deviceName = displayNameForDevice(*chosen),
-                    .profile = chosen->activeAudioProfile,
-                    .dspDevice = chosen->audioDspDevice,
-                    .sampleRate = chosen->audioSampleRate,
-                    .channels = chosen->audioChannels,
-                }
-            );
-          }
-        } else {
-          m_audioRouter->onConnectedAudioDevice(QString::fromStdString(displayNameForDevice(*chosen)));
-        }
-      } else {
-        m_audioRouter->onAudioDeviceDisconnected();
-      }
     }
   }
 

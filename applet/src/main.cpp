@@ -61,8 +61,7 @@ int main(int argc, char** argv) noexcept {
     DbusMenuService menu(&model, sessionBus);
     MainWindow window(false);
     window.setAppletMode(cfg->appletMode);
-    PulseAudioRouter audioRouter;
-    AppletController controller(&model, &client, &agent, &sni, &menu, &window, &audioRouter);
+    AppletController controller(&model, &client, &agent, &sni, &menu, &window, sessionBus);
 
     QObject::connect(&controller, &AppletController::quitRequested, &app, &QCoreApplication::quit);
     controller.start(cfg->startWindow);

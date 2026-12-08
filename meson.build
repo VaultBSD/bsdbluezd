@@ -1,7 +1,7 @@
 project(
   'bsdbluezd',
   'cpp',
-  version: '0.2.0',
+  version: '0.2.3',
   license: 'BSD-3-Clause',
   meson_version: '>=1.1.0',
   default_options: [
@@ -251,4 +251,8 @@ endif
 
 if get_option('fuzz')
   subdir('fuzz')
+endif
+
+if get_option('audiod')
+  subdir('audiod')
 endif

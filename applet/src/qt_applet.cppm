@@ -35,7 +35,6 @@ module;
 #include <QPushButton>
 #include <QString>
 #include <QStringList>
-#include <QTimer>
 #include <QVBoxLayout>
 #include <QVariant>
 #include <QVariantMap>
@@ -1009,102 +1008,6 @@ namespace bsdbluez::applet {
     bool m_adapterPowered = false;
   };
 
-  /// @brief Target OSS/PulseAudio configuration derived from `org.vaultbsd.bsdbluezd.Audio1`.
-  export struct AudioRouteTarget {
-    std::string deviceName;                   ///< Human-readable device label.
-    std::string profile = "hfp_hf";           ///< Active profile ("a2dp_sink", "hfp_hf", or "off").
-    std::string dspDevice = "/dev/dsp.bthfp"; ///< Target OSS DSP device node.
-    std::uint32_t sampleRate = 16000U;        ///< Target sample rate in Hz.
-    std::uint8_t channels = 1U;               ///< Target channel count (2 or 1).
-
-    /// @brief Defaulted equality comparison.
-    [[nodiscard]] bool operator==(const AudioRouteTarget&) const = default;
-  };
-
-  /// @brief Automatic PulseAudio default sink/source switcher for FreeBSD Bluetooth OSS audio nodes.
-  export class PulseAudioRouter final : public QObject {
-    Q_OBJECT
-
-  public:
-    /// @brief Predicate checking whether the Bluetooth OSS audio character device is ready.
-    using DeviceReadyFn = std::function<bool()>;
-
-    /// @brief Predicate checking whether a specific OSS device path is ready.
-    using DevicePathReadyFn = std::function<bool(const QString& dspPath)>;
-
-    /// @brief Callback executing a PulseAudio control command (`pactl`) and capturing stdout/stderr.
-    using PactlRunnerFn = std::function<bool(const QStringList& args, QString* stdOut, QString* stdErr)>;
-
-    /// @brief Construct router watching for /dev/dsp.bta2dp or /dev/dsp.bthfp and managing PulseAudio OSS routing.
-    /// @param parent Optional QObject parent.
-    explicit PulseAudioRouter(QObject* parent = nullptr);
-
-    /// @brief Construct router with injectable legacy device readiness predicate and PulseAudio command runner.
-    /// @param deviceReadyFn Predicate returning true when the DSP node is accessible.
-    /// @param pactlRunnerFn Runner executing `pactl` commands.
-    /// @param pollIntervalMs Timer interval in milliseconds while waiting for device readiness.
-    /// @param parent Optional QObject parent.
-    PulseAudioRouter(
-        DeviceReadyFn deviceReadyFn, PactlRunnerFn pactlRunnerFn, int pollIntervalMs = 500, QObject* parent = nullptr
-    );
-
-    /// @brief Construct router with path-aware device readiness predicate and PulseAudio command runner.
-    /// @param devicePathReadyFn Predicate taking DSP device path and returning true when ready.
-    /// @param pactlRunnerFn Runner executing `pactl` commands.
-    /// @param pollIntervalMs Timer interval in milliseconds while waiting for device readiness.
-    /// @param parent Optional QObject parent.
-    PulseAudioRouter(
-        DevicePathReadyFn devicePathReadyFn, PactlRunnerFn pactlRunnerFn, int pollIntervalMs = 500,
-        QObject* parent = nullptr
-    );
-
-    /// @brief Unload any active Bluetooth headset module and restore the prior default sink/source.
-    ~PulseAudioRouter() override;
-
-    PulseAudioRouter(const PulseAudioRouter&) = delete;
-    PulseAudioRouter& operator=(const PulseAudioRouter&) = delete;
-    PulseAudioRouter(PulseAudioRouter&&) = delete;
-    PulseAudioRouter& operator=(PulseAudioRouter&&) = delete;
-
-    /// @brief Synchronize PulseAudio routing with an Audio1 target configuration.
-    /// @param target Target profile, DSP device, sample rate, and channels.
-    void syncAudioRoute(const AudioRouteTarget& target);
-
-    /// @brief Begin waiting for /dev/dsp.bthfp and switch default audio streams to the connected Bluetooth device.
-    /// @param deviceName Display label of the connected headset.
-    void onConnectedAudioDevice(const QString& deviceName);
-
-    /// @brief Unload the Bluetooth OSS sink/source and restore the previous system defaults.
-    void onAudioDeviceDisconnected();
-
-    /// @brief Query whether a Bluetooth OSS module is currently loaded and routed.
-    [[nodiscard]] bool isRouted() const noexcept { return m_moduleId >= 0; }
-
-  Q_SIGNALS:
-    /// @brief Emitted when audio routing switches to a headset or restores system defaults.
-    void audioRouteChanged(QString message, bool isError);
-
-  private:
-    void beginAttach();
-    void tryAttachDevice();
-    void restoreDefaultRoute();
-    [[nodiscard]] int findMatchingOrUnloadStaleModules(const QString& dspPath, bool isA2dp);
-    void moveAllStreams(const QString& listKind, const QString& moveCmd, const QString& targetName);
-    [[nodiscard]] QString findFallbackNode(const QString& listKind, const QString& excludePrefix);
-
-    QTimer m_waitTimer;
-    QTimer m_switchSettleTimer;
-    DevicePathReadyFn m_devicePathReadyFn;
-    PactlRunnerFn m_pactlRunnerFn;
-    AudioRouteTarget m_target;
-    QString m_activeDeviceName;
-    QString m_prevSink;
-    QString m_prevSource;
-    int m_moduleId = -1;
-    int m_attempts = 0;
-    bool m_activeRequested = false;
-  };
-
   /// @brief Top-level application coordinator wiring IBluetoothClient, AppletStateModel, SNI, DBusMenu, Agent, and
   /// MainWindow.
   export class AppletController final : public QObject {
@@ -1118,11 +1021,11 @@ namespace bsdbluez::applet {
     /// @param sni StatusNotifierItem D-Bus service (nullable).
     /// @param menu com.canonical.dbusmenu service (nullable).
     /// @param window MainWindow instance (nullable).
-    /// @param audioRouter Optional PulseAudio automatic audio router (nullable).
+    /// @param sessionBus Session D-Bus connection used for best-effort activation of bsdbluez-audiod.
     /// @param parent Optional QObject parent.
     AppletController(
         AppletStateModel* model, IBluetoothClient* client, BluezAgent* agent, SniService* sni, DbusMenuService* menu,
-        MainWindow* window, PulseAudioRouter* audioRouter = nullptr, QObject* parent = nullptr
+        MainWindow* window, QDBusConnection sessionBus = QDBusConnection::sessionBus(), QObject* parent = nullptr
     );
 
     /// @brief Destructor.
@@ -1133,7 +1036,7 @@ namespace bsdbluez::applet {
     AppletController(AppletController&&) = delete;
     AppletController& operator=(AppletController&&) = delete;
 
-    /// @brief Initialize services, register SNI + DBusMenu + Agent, and perform initial BlueZ sync.
+    /// @brief Initialize services, register SNI + DBusMenu + Agent, activate audio router, and perform initial sync.
     /// @param openWindowImmediately True to show MainWindow at startup.
     void start(bool openWindowImmediately);
 
@@ -1154,6 +1057,7 @@ namespace bsdbluez::applet {
     void quitRequested();
 
   private:
+    void activateAudioRouterService();
     void syncViews();
     [[nodiscard]] QString resolveAdapterPathForDevice(const QString& devicePath) const;
 
@@ -1163,7 +1067,7 @@ namespace bsdbluez::applet {
     SniService* m_sni = nullptr;
     DbusMenuService* m_menu = nullptr;
     MainWindow* m_window = nullptr;
-    PulseAudioRouter* m_audioRouter = nullptr;
+    QDBusConnection m_sessionBus;
   };
 
 } // namespace bsdbluez::applet

@@ -328,7 +328,7 @@ namespace {
     SniService sni(&model, noBus);
     DbusMenuService menu(&model, noBus);
     BluezAgent agent(noBus);
-    AppletController controller(&model, &client, &agent, &sni, &menu, &window);
+    AppletController controller(&model, &client, &agent, &sni, &menu, &window, noBus);
 
     // Multi-adapter setup to exercise adapterSelected + combo + checkboxes
     client.m_adapters.push_back(
@@ -572,255 +572,6 @@ namespace {
     CHECK(p3.exitCode() == 1);
   }
 
-  void testPulseAudioRouter() {
-    ::setenv("BSDBLUEZ_APPLET_DEBUG", "1", 1);
-
-    // 0. Exercise default production constructor safely without mutating host routing.
-    {
-      PulseAudioRouter defRouter;
-      defRouter.onConnectedAudioDevice(QString::fromUtf8("Probe"));
-      defRouter.onAudioDeviceDisconnected();
-      CHECK(!defRouter.isRouted());
-    }
-
-    // 1. Timeout after 20 polls when /dev/dsp.bthfp never becomes ready.
-    {
-      QList<QPair<QString, bool>> signalsSeen;
-      PulseAudioRouter router([] { return false; }, [](const QStringList&, QString*, QString*) { return true; }, 1);
-      QObject::connect(&router, &PulseAudioRouter::audioRouteChanged, &router, [&](const QString& msg, bool isErr) {
-        signalsSeen.append({msg, isErr});
-      });
-      router.onConnectedAudioDevice(QString::fromUtf8("AirPods Pro 2"));
-      CHECK(!router.isRouted());
-      QElapsedTimer timer;
-      timer.start();
-      while (signalsSeen.isEmpty() && timer.elapsed() < 2000) {
-        QApplication::processEvents(QEventLoop::AllEvents, 10);
-      }
-      CHECK(signalsSeen.size() == 1);
-      CHECK(signalsSeen.first().second);
-      CHECK(signalsSeen.first().first.contains("not ready"));
-      router.onAudioDeviceDisconnected();
-    }
-
-    // 2. Load-module failure emits error and remains unrouted.
-    {
-      QList<QPair<QString, bool>> signalsSeen;
-      PulseAudioRouter router(
-          [] { return true; },
-          [](const QStringList& args, QString* stdOut, QString* stdErr) {
-            if (args.contains(QString::fromUtf8("load-module"))) {
-              if (stdErr != nullptr) {
-                *stdErr = QString::fromUtf8("Failed to load module-oss");
-              }
-              return false;
-            }
-            if (args.contains(QString::fromUtf8("get-default-sink")) && stdOut != nullptr) {
-              *stdOut = QString::fromUtf8("oss_output.dsp3");
-            }
-            return true;
-          },
-          5
-      );
-      QObject::connect(&router, &PulseAudioRouter::audioRouteChanged, &router, [&](const QString& msg, bool isErr) {
-        signalsSeen.append({msg, isErr});
-      });
-      router.onConnectedAudioDevice(QString::fromUtf8("AirPods Pro 2"));
-      CHECK(!router.isRouted());
-      CHECK(signalsSeen.size() == 1);
-      CHECK(signalsSeen.first().second);
-      CHECK(signalsSeen.first().first.contains("Failed to switch"));
-    }
-
-    // 3. Full attach, stale module cleanup, move streams, disconnect restore, and fallback node lookup.
-    {
-      QList<QStringList> calls;
-      QList<QPair<QString, bool>> signalsSeen;
-      bool returnEmptyDefault = false;
-      PulseAudioRouter router(
-          [] { return true; },
-          [&](const QStringList& args, QString* stdOut, QString* stdErr) {
-            (void)stdErr;
-            calls.append(args);
-            const QString joined = args.join(QChar::fromLatin1(' '));
-            if (joined == QString::fromUtf8("get-default-sink")) {
-              if (stdOut != nullptr) {
-                *stdOut = returnEmptyDefault ? QString() : QString::fromUtf8("oss_output.dsp3");
-              }
-              return !returnEmptyDefault;
-            }
-            if (joined == QString::fromUtf8("get-default-source")) {
-              if (stdOut != nullptr) {
-                *stdOut = returnEmptyDefault ? QString() : QString::fromUtf8("oss_input.dsp3");
-              }
-              return !returnEmptyDefault;
-            }
-            if (joined == QString::fromUtf8("list short modules")) {
-              if (stdOut != nullptr) {
-                *stdOut = QString::fromUtf8(
-                    "19\tmodule-oss\tdevice=/dev/dsp.bthfp sink_name=bsdbluez_headset\n"
-                    "4\tmodule-oss\tdevice=/dev/dsp3\n"
-                );
-              }
-              return true;
-            }
-            if (joined == QString::fromUtf8("list short sink-inputs")) {
-              if (stdOut != nullptr) {
-                *stdOut = QString::fromUtf8("41\t3\t1\tprotocol-native.c\n");
-              }
-              return true;
-            }
-            if (joined == QString::fromUtf8("list short source-outputs")) {
-              if (stdOut != nullptr) {
-                *stdOut = QString::fromUtf8("52\t2\t1\tprotocol-native.c\n");
-              }
-              return true;
-            }
-            if (joined == QString::fromUtf8("list short sinks")) {
-              if (stdOut != nullptr) {
-                *stdOut = QString::fromUtf8(
-                    "0\tbsdbluez_headset\tmodule-oss.c\n"
-                    "3\toss_output.dsp3\tmodule-oss.c\n"
-                );
-              }
-              return true;
-            }
-            if (joined == QString::fromUtf8("list short sources")) {
-              if (stdOut != nullptr) {
-                *stdOut = QString::fromUtf8(
-                    "0\tbsdbluez_headset.monitor\tmodule-oss.c\n"
-                    "3\toss_input.dsp3\tmodule-oss.c\n"
-                );
-              }
-              return true;
-            }
-            if (args.startsWith(QString::fromUtf8("load-module"))) {
-              if (stdOut != nullptr) {
-                *stdOut = QString::fromUtf8("28");
-              }
-              return true;
-            }
-            return true;
-          },
-          5
-      );
-      QObject::connect(&router, &PulseAudioRouter::audioRouteChanged, &router, [&](const QString& msg, bool isErr) {
-        signalsSeen.append({msg, isErr});
-      });
-      router.onConnectedAudioDevice(QString::fromUtf8("AirPods Pro 2"));
-      CHECK(router.isRouted());
-      CHECK(signalsSeen.size() == 1 && !signalsSeen.first().second);
-      // Duplicate connect while already routed is a no-op
-      router.onConnectedAudioDevice(QString::fromUtf8("AirPods Pro 2"));
-      CHECK(signalsSeen.size() == 1);
-
-      bool sawUnloadStale = false;
-      bool sawMoveInput = false;
-      bool sawMoveOutput = false;
-      for (const auto& c : calls) {
-        if (c == QStringList{QString::fromUtf8("unload-module"), QString::fromUtf8("19")}) {
-          sawUnloadStale = true;
-        }
-        if (c
-            == QStringList{
-                QString::fromUtf8("move-sink-input"), QString::fromUtf8("41"), QString::fromUtf8("bsdbluez_headset")
-            }) {
-          sawMoveInput = true;
-        }
-        if (c
-            == QStringList{
-                QString::fromUtf8("move-source-output"), QString::fromUtf8("52"),
-                QString::fromUtf8("bsdbluez_headset_mic")
-            }) {
-          sawMoveOutput = true;
-        }
-      }
-      CHECK(sawUnloadStale && sawMoveInput && sawMoveOutput);
-
-      router.onAudioDeviceDisconnected();
-      CHECK(!router.isRouted());
-      CHECK(signalsSeen.size() == 2 && !signalsSeen.back().second);
-      bool sawRestoreSink = false;
-      bool sawUnloadLoaded = false;
-      for (const auto& c : calls) {
-        if (c == QStringList{QString::fromUtf8("set-default-sink"), QString::fromUtf8("oss_output.dsp3")}) {
-          sawRestoreSink = true;
-        }
-        if (c == QStringList{QString::fromUtf8("unload-module"), QString::fromUtf8("28")}) {
-          sawUnloadLoaded = true;
-        }
-      }
-      CHECK(sawRestoreSink && sawUnloadLoaded);
-
-      // Re-attach when previous default query fails so disconnect uses fallback node lookup.
-      calls.clear();
-      returnEmptyDefault = true;
-      PulseAudioRouter fallbackRouter(
-          [] { return true; },
-          [&](const QStringList& args, QString* stdOut, QString* stdErr) {
-            (void)stdErr;
-            calls.append(args);
-            const QString joined = args.join(QChar::fromLatin1(' '));
-            if (joined == QString::fromUtf8("get-default-sink") || joined == QString::fromUtf8("get-default-source")) {
-              return false;
-            }
-            if (joined == QString::fromUtf8("list short sinks")) {
-              if (stdOut != nullptr) {
-                *stdOut = QString::fromUtf8("3\toss_output.dsp3\tmodule-oss.c\n");
-              }
-              return true;
-            }
-            if (joined == QString::fromUtf8("list short sources")) {
-              if (stdOut != nullptr) {
-                *stdOut = QString::fromUtf8("3\toss_input.dsp3\tmodule-oss.c\n");
-              }
-              return true;
-            }
-            if (args.startsWith(QString::fromUtf8("load-module"))) {
-              if (stdOut != nullptr) {
-                *stdOut = QString::fromUtf8("31");
-              }
-              return true;
-            }
-            return true;
-          },
-          5
-      );
-      fallbackRouter.onConnectedAudioDevice(QString::fromUtf8("AirPods Pro 2"));
-      CHECK(fallbackRouter.isRouted());
-      fallbackRouter.onAudioDeviceDisconnected();
-      CHECK(!fallbackRouter.isRouted());
-      bool sawFallbackSink = false;
-      for (const auto& c : calls) {
-        if (c == QStringList{QString::fromUtf8("set-default-sink"), QString::fromUtf8("oss_output.dsp3")}) {
-          sawFallbackSink = true;
-        }
-      }
-      CHECK(sawFallbackSink);
-
-      // Failure responses for list short commands return cleanly without crashing.
-      PulseAudioRouter errListRouter(
-          [] { return true; },
-          [](const QStringList& args, QString* stdOut, QString* stdErr) {
-            (void)stdErr;
-            if (args.contains(QString::fromUtf8("short"))) {
-              return false;
-            }
-            if (args.startsWith(QString::fromUtf8("load-module")) && stdOut != nullptr) {
-              *stdOut = QString::fromUtf8("44");
-            }
-            return true;
-          },
-          5
-      );
-      errListRouter.onConnectedAudioDevice(QString::fromUtf8("AirPods Pro 2"));
-      CHECK(errListRouter.isRouted());
-      errListRouter.onAudioDeviceDisconnected();
-      CHECK(!errListRouter.isRouted());
-    }
-    ::unsetenv("BSDBLUEZ_APPLET_DEBUG");
-  }
-
   void testThemeSupport() {
     // 1. Platform theme fallback selection
     CHECK(selectDefaultPlatformTheme(true, true, true, true).isEmpty());
@@ -1014,140 +765,8 @@ namespace {
     QApplication::setPalette(origAppPal);
   }
 
-  void testAudioProfileSwitchingUiAndRouter() {
-    // 1. PulseAudioRouter A2DP <-> HFP <-> Off routing, move-before-unload ordering, 350ms settle timer, & clean
-    //    module unloading
-    std::vector<QStringList> pactlCalls;
-    QString probedPath;
-    int nextModId = 100;
-    PulseAudioRouter router(
-        [&](const QString& dspPath) {
-          probedPath = dspPath;
-          return true;
-        },
-        [&](const QStringList& args, QString* stdOut, QString* /*stdErr*/) {
-          pactlCalls.push_back(args);
-          const QString joined = args.join(QChar::fromLatin1(' '));
-          if (joined == QString::fromUtf8("get-default-sink") && stdOut != nullptr) {
-            *stdOut = QString::fromUtf8("oss_output.dsp0");
-          } else if (joined == QString::fromUtf8("get-default-source") && stdOut != nullptr) {
-            *stdOut = QString::fromUtf8("oss_input.dsp1");
-          } else if (joined == QString::fromUtf8("list short sink-inputs") && stdOut != nullptr) {
-            *stdOut = QString::fromUtf8("41\t0\t1\tprotocol-native.c\n");
-          } else if (joined == QString::fromUtf8("list short source-outputs") && stdOut != nullptr) {
-            *stdOut = QString::fromUtf8("52\t0\t1\tprotocol-native.c\n");
-          } else if (args.contains(QString::fromUtf8("load-module")) && stdOut != nullptr) {
-            *stdOut = QString::number(nextModId++);
-          }
-          return true;
-        },
-        5
-    );
-
-    // A2DP Sink: polls /dev/dsp.bta2dp, rate=48000, channels=2, record=0, audio-headphones, no source_name
-    router.syncAudioRoute(
-        AudioRouteTarget{
-            .deviceName = "AirPods Pro 2",
-            .profile = "a2dp_sink",
-            .dspDevice = "/dev/dsp.bta2dp",
-            .sampleRate = 48000U,
-            .channels = 2U,
-        }
-    );
-    CHECK(router.isRouted());
-    CHECK(probedPath == QString::fromUtf8("/dev/dsp.bta2dp"));
-    bool sawA2dpLoad = false;
-    for (const auto& call : pactlCalls) {
-      if (call.contains(QString::fromUtf8("load-module"))) {
-        sawA2dpLoad = true;
-        CHECK(call.contains(QString::fromUtf8("device=/dev/dsp.bta2dp")));
-        CHECK(call.contains(QString::fromUtf8("rate=48000")));
-        CHECK(call.contains(QString::fromUtf8("channels=2")));
-        CHECK(call.contains(QString::fromUtf8("record=0")));
-        CHECK(call.join(' ').contains(QString::fromUtf8("audio-headphones")));
-        CHECK(!call.join(' ').contains(QString::fromUtf8("source_name=")));
-      }
-      CHECK(!call.contains(QString::fromUtf8("set-default-source")));
-    }
-    CHECK(sawA2dpLoad);
-
-    // Switch A2DP -> HFP: moves sink-inputs to fallback BEFORE unloading module 100, waits 350ms settle timer,
-    // THEN loads /dev/dsp.bthfp with rate=16000 channels=1 audio-headset.
-    pactlCalls.clear();
-    router.syncAudioRoute(
-        AudioRouteTarget{
-            .deviceName = "AirPods Pro 2",
-            .profile = "hfp_hf",
-            .dspDevice = "/dev/dsp.bthfp",
-            .sampleRate = 16000U,
-            .channels = 1U,
-        }
-    );
-    CHECK(!router.isRouted());
-    std::optional<std::size_t> moveFallbackIdx;
-    std::optional<std::size_t> unloadIdx;
-    for (std::size_t i = 0U; i < pactlCalls.size(); ++i) {
-      if (pactlCalls[i]
-          == QStringList{
-              QString::fromUtf8("move-sink-input"), QString::fromUtf8("41"), QString::fromUtf8("oss_output.dsp0")
-          }) {
-        moveFallbackIdx = i;
-      }
-      if (pactlCalls[i] == QStringList{QString::fromUtf8("unload-module"), QString::fromUtf8("100")}) {
-        unloadIdx = i;
-      }
-      CHECK(!pactlCalls[i].contains(QString::fromUtf8("load-module")));
-    }
-    CHECK(moveFallbackIdx.has_value() && unloadIdx.has_value() && *moveFallbackIdx < *unloadIdx);
-
-    QElapsedTimer switchWait;
-    switchWait.start();
-    while (!router.isRouted() && switchWait.elapsed() < 1500) {
-      QApplication::processEvents(QEventLoop::AllEvents, 10);
-    }
-    CHECK(router.isRouted());
-    CHECK(probedPath == QString::fromUtf8("/dev/dsp.bthfp"));
-    std::optional<std::size_t> loadIdx;
-    for (std::size_t i = 0U; i < pactlCalls.size(); ++i) {
-      if (pactlCalls[i].contains(QString::fromUtf8("load-module"))) {
-        loadIdx = i;
-        CHECK(pactlCalls[i].contains(QString::fromUtf8("device=/dev/dsp.bthfp")));
-        CHECK(pactlCalls[i].contains(QString::fromUtf8("rate=16000")));
-        CHECK(pactlCalls[i].contains(QString::fromUtf8("channels=1")));
-        CHECK(pactlCalls[i].contains(QString::fromUtf8("source_name=bsdbluez_headset_mic")));
-        CHECK(pactlCalls[i].join(' ').contains(QString::fromUtf8("audio-headset")));
-      }
-    }
-    CHECK(loadIdx.has_value() && *loadIdx > *unloadIdx);
-
-    // Switch HFP -> off: moves streams to fallback BEFORE unloading module 101.
-    pactlCalls.clear();
-    router.syncAudioRoute(AudioRouteTarget{.deviceName = "AirPods Pro 2", .profile = "off"});
-    CHECK(!router.isRouted());
-    std::optional<std::size_t> offMoveSinkIdx;
-    std::optional<std::size_t> offMoveSrcIdx;
-    std::optional<std::size_t> offUnloadIdx;
-    for (std::size_t i = 0U; i < pactlCalls.size(); ++i) {
-      if (pactlCalls[i]
-          == QStringList{
-              QString::fromUtf8("move-sink-input"), QString::fromUtf8("41"), QString::fromUtf8("oss_output.dsp0")
-          }) {
-        offMoveSinkIdx = i;
-      }
-      if (pactlCalls[i]
-          == QStringList{
-              QString::fromUtf8("move-source-output"), QString::fromUtf8("52"), QString::fromUtf8("oss_input.dsp1")
-          }) {
-        offMoveSrcIdx = i;
-      }
-      if (pactlCalls[i] == QStringList{QString::fromUtf8("unload-module"), QString::fromUtf8("101")}) {
-        offUnloadIdx = i;
-      }
-    }
-    CHECK(offMoveSinkIdx.has_value() && offMoveSrcIdx.has_value() && offUnloadIdx.has_value());
-    CHECK(*offMoveSinkIdx < *offUnloadIdx && *offMoveSrcIdx < *offUnloadIdx);
-
-    // 2. DeviceRowWidget & MainWindow & AppletController audio profile/codec UI controls
+  void testAudioProfileSwitchingUi() {
+    // DeviceRowWidget & MainWindow & AppletController audio profile/codec UI controls
     AppletStateModel model;
     FakeBluetoothClient client;
     client.m_adapters.push_back(
@@ -1181,10 +800,10 @@ namespace {
         }
     );
     MainWindow win;
-    AppletController ctrl(&model, &client, nullptr, nullptr, nullptr, &win, &router);
+    const QDBusConnection noBus(QString::fromUtf8("test-audio-ui-nobus"));
+    AppletController ctrl(&model, &client, nullptr, nullptr, nullptr, &win, noBus);
     ctrl.start(false);
     QApplication::processEvents(QEventLoop::AllEvents, 10);
-    CHECK(router.isRouted());
 
     auto* row = win.findDeviceRow(QString::fromUtf8("/org/bluez/hci0/dev_6C_12_70_1E_F8_90"));
     CHECK(row != nullptr);
@@ -1212,30 +831,9 @@ namespace {
     CHECK(client.m_audioCodecCalls.back()[1] == QString::fromUtf8("cvsd"));
   }
 
-  void testMultiDeviceControllerAndRouterEdgeCases() {
-    // 1. AppletController::syncViews prefers active Audio1 device over an earlier connected device with profile="off".
-    std::vector<QStringList> pactlCalls;
-    QString probedPath;
-    int nextModId = 200;
-    PulseAudioRouter router(
-        [&](const QString& dspPath) {
-          probedPath = dspPath;
-          return true;
-        },
-        [&](const QStringList& args, QString* stdOut, QString* /*stdErr*/) {
-          pactlCalls.push_back(args);
-          if (args.contains(QString::fromUtf8("get-default-sink")) && stdOut != nullptr) {
-            *stdOut = QString::fromUtf8("oss_output.dsp0");
-          } else if (args.contains(QString::fromUtf8("get-default-source")) && stdOut != nullptr) {
-            *stdOut = QString::fromUtf8("oss_input.dsp1");
-          } else if (args.contains(QString::fromUtf8("load-module")) && stdOut != nullptr) {
-            *stdOut = QString::number(nextModId++);
-          }
-          return true;
-        },
-        5
-    );
-
+  void testControllerMultiDeviceAndBannerPersistence() {
+    // Error banner from SetProfile must NOT be cleared by unrelated deviceUpdated (RSSI/Battery1),
+    // and AppletController handles multi-device audio snapshot updates cleanly as a pure UI client.
     AppletStateModel model;
     FakeBluetoothClient client;
     client.m_adapters.push_back(
@@ -1283,237 +881,42 @@ namespace {
     client.m_devices = {offDev, activeDev};
 
     MainWindow win;
-    AppletController ctrl(&model, &client, nullptr, nullptr, nullptr, &win, &router);
+    const QDBusConnection noBus(QString::fromUtf8("test-banner-nobus"));
+    AppletController ctrl(&model, &client, nullptr, nullptr, nullptr, &win, noBus);
     ctrl.start(false);
     QApplication::processEvents(QEventLoop::AllEvents, 10);
-    CHECK(router.isRouted());
-    CHECK(probedPath == QString::fromUtf8("/dev/dsp.bta2dp"));
+    CHECK(win.connectedRowCount() == 2);
 
-    // Turning off second device tears down routing cleanly.
+    // Turning off second device updates UI cleanly without audio-router side effects.
     activeDev.activeAudioProfile = "off";
     activeDev.audioDspDevice.clear();
     activeDev.audioSampleRate = 0U;
     activeDev.audioChannels = 0U;
     Q_EMIT client.deviceUpdated(activeDev);
     QApplication::processEvents(QEventLoop::AllEvents, 10);
-    CHECK(!router.isRouted());
+    CHECK(win.findDeviceRow(QString::fromUtf8("/org/bluez/hci0/dev_6C_12_70_1E_F8_90"))->selectedAudioProfile()
+          == QString::fromUtf8("off"));
 
-    // Activating first device routes it cleanly.
+    // Activating first device updates UI cleanly.
     offDev.activeAudioProfile = "a2dp_sink";
     offDev.audioDspDevice = "/dev/dsp.bta2dp";
     offDev.audioSampleRate = 48000U;
     offDev.audioChannels = 2U;
     Q_EMIT client.deviceUpdated(offDev);
     QApplication::processEvents(QEventLoop::AllEvents, 10);
-    CHECK(router.isRouted());
+    CHECK(win.findDeviceRow(QString::fromUtf8("/org/bluez/hci0/dev_11_22_33_44_55_66"))->selectedAudioProfile()
+          == QString::fromUtf8("a2dp_sink"));
 
-    // Error banner from PulseAudioRouter or SetProfile must NOT be cleared by unrelated deviceUpdated (RSSI/Battery1).
-    Q_EMIT router.audioRouteChanged(QString::fromUtf8("PulseAudio route failed"), true);
-    CHECK(model.statusIsError());
-    CHECK(win.bannerText() == QString::fromUtf8("PulseAudio route failed"));
-    offDev.rssi = static_cast<std::int16_t>(-49);
-    offDev.batteryPct = static_cast<std::uint8_t>(82);
-    Q_EMIT client.deviceUpdated(offDev);
-    QApplication::processEvents(QEventLoop::AllEvents, 10);
-    CHECK(model.statusIsError());
-    CHECK(win.bannerText() == QString::fromUtf8("PulseAudio route failed"));
-
+    // Error banner from SetProfile must NOT be cleared by unrelated deviceUpdated (RSSI/Battery1).
     Q_EMIT client.operationFailed(QString::fromUtf8("SetProfile failed"));
     CHECK(model.statusIsError());
     CHECK(win.bannerText() == QString::fromUtf8("SetProfile failed"));
     activeDev.rssi = static_cast<std::int16_t>(-60);
+    activeDev.batteryPct = static_cast<std::uint8_t>(82);
     Q_EMIT client.deviceUpdated(activeDev);
     QApplication::processEvents(QEventLoop::AllEvents, 10);
     CHECK(model.statusIsError());
     CHECK(win.bannerText() == QString::fromUtf8("SetProfile failed"));
-
-    // 2. PulseAudioRouter rejects non-integer/negative pactl load-module stdout and never unloads module 0.
-    for (const QString& badOutput : {QString::fromUtf8(""), QString::fromUtf8("not-an-id"), QString::fromUtf8("-3")}) {
-      std::vector<QStringList> badCalls;
-      bool sawErr = false;
-      {
-        PulseAudioRouter badIdRouter(
-            [](const QString&) { return true; },
-            [&](const QStringList& args, QString* stdOut, QString* /*stdErr*/) {
-              badCalls.push_back(args);
-              if (args.contains(QString::fromUtf8("load-module")) && stdOut != nullptr) {
-                *stdOut = badOutput;
-              }
-              return true;
-            },
-            5
-        );
-        QObject::connect(&badIdRouter, &PulseAudioRouter::audioRouteChanged, [&](const QString&, bool isError) {
-          if (isError) {
-            sawErr = true;
-          }
-        });
-        badIdRouter.syncAudioRoute(
-            AudioRouteTarget{
-                .deviceName = "BadIdHeadset",
-                .profile = "a2dp_sink",
-                .dspDevice = "/dev/dsp.bta2dp",
-                .sampleRate = 48000U,
-                .channels = 2U,
-            }
-        );
-        CHECK(sawErr);
-        CHECK(!badIdRouter.isRouted());
-        badIdRouter.onAudioDeviceDisconnected();
-      }
-      for (const auto& c : badCalls) {
-        CHECK(c != (QStringList{QString::fromUtf8("unload-module"), QString::fromUtf8("0")}));
-        CHECK(!c.contains(QString::fromUtf8("set-default-sink")));
-      }
-    }
-
-    // 3. Repeated syncAudioRoute with same target while polling does NOT reset m_attempts.
-    int probeCalls = 0;
-    bool timedOutErr = false;
-    QString timeoutMsg;
-    PulseAudioRouter pollRouter(
-        [&](const QString&) {
-          ++probeCalls;
-          return false;
-        },
-        [](const QStringList&, QString*, QString*) { return true; }, 5
-    );
-    QObject::connect(&pollRouter, &PulseAudioRouter::audioRouteChanged, [&](const QString& msg, bool isError) {
-      if (isError) {
-        timedOutErr = true;
-        timeoutMsg = msg;
-      }
-    });
-    const AudioRouteTarget pendingTarget{
-        .deviceName = "SlowHeadset",
-        .profile = "hfp_hf",
-        .dspDevice = "/dev/dsp.bthfp",
-        .sampleRate = 16000U,
-        .channels = 1U,
-    };
-    pollRouter.syncAudioRoute(pendingTarget);
-    // Repeatedly re-sync same target while timer is active; timeout must still trigger after 20 attempts.
-    QElapsedTimer elapsed;
-    elapsed.start();
-    while (!timedOutErr && elapsed.elapsed() < 3000) {
-      QApplication::processEvents(QEventLoop::AllEvents, 10);
-      if (!timedOutErr) {
-        pollRouter.syncAudioRoute(pendingTarget);
-      }
-    }
-    CHECK(timedOutErr);
-    CHECK(timeoutMsg.contains(QString::fromUtf8("was not ready in time")));
-    CHECK(probeCalls == 20);
-
-    // 4. Idempotent reuse of already-loaded A2DP and HFP module-oss (e.g. loaded by noctalia) without unload/reload,
-    //    plus move-streams-before-unload when replacing a mismatched existing module.
-    {
-      std::vector<QStringList> idemCalls;
-      QString mockModules = QString::fromUtf8(
-          "42\tmodule-oss\tdevice=/dev/dsp.bta2dp sink_name=bsdbluez_headset "
-          "sink_properties='device.description=\"AirPods Pro 2\" device.icon_name=audio-headphones' "
-          "rate=48000 channels=2 record=0\n"
-      );
-      PulseAudioRouter idemRouter(
-          [](const QString&) { return true; },
-          [&](const QStringList& args, QString* stdOut, QString* /*stdErr*/) {
-            idemCalls.push_back(args);
-            const QString joined = args.join(QChar::fromLatin1(' '));
-            if (joined == QString::fromUtf8("get-default-sink") && stdOut != nullptr) {
-              *stdOut = QString::fromUtf8("oss_output.dsp0");
-            } else if (joined == QString::fromUtf8("get-default-source") && stdOut != nullptr) {
-              *stdOut = QString::fromUtf8("oss_input.dsp1");
-            } else if (joined == QString::fromUtf8("list short modules") && stdOut != nullptr) {
-              *stdOut = mockModules;
-            } else if (joined == QString::fromUtf8("list short sink-inputs") && stdOut != nullptr) {
-              *stdOut = QString::fromUtf8("71\t0\t1\tprotocol-native.c\n");
-            } else if (joined == QString::fromUtf8("list short source-outputs") && stdOut != nullptr) {
-              *stdOut = QString::fromUtf8("81\t0\t1\tprotocol-native.c\n");
-            } else if (args.startsWith(QString::fromUtf8("load-module")) && stdOut != nullptr) {
-              *stdOut = QString::fromUtf8("99");
-            }
-            return true;
-          },
-          5
-      );
-      idemRouter.syncAudioRoute(
-          AudioRouteTarget{
-              .deviceName = "AirPods Pro 2",
-              .profile = "a2dp_sink",
-              .dspDevice = "/dev/dsp.bta2dp",
-              .sampleRate = 48000U,
-              .channels = 2U,
-          }
-      );
-      CHECK(idemRouter.isRouted());
-      CHECK(std::ranges::none_of(idemCalls, [](const QStringList& c) {
-        return c.contains(QString::fromUtf8("unload-module")) || c.contains(QString::fromUtf8("load-module"));
-      }));
-      CHECK(std::ranges::any_of(idemCalls, [](const QStringList& c) {
-        return c == QStringList{QString::fromUtf8("set-default-sink"), QString::fromUtf8("bsdbluez_headset")};
-      }));
-      CHECK(std::ranges::any_of(idemCalls, [](const QStringList& c) {
-        return c
-            == QStringList{
-                QString::fromUtf8("move-sink-input"), QString::fromUtf8("71"), QString::fromUtf8("bsdbluez_headset")
-            };
-      }));
-      idemRouter.onAudioDeviceDisconnected();
-      CHECK(!idemRouter.isRouted());
-      CHECK(std::ranges::any_of(idemCalls, [](const QStringList& c) {
-        return c == QStringList{QString::fromUtf8("unload-module"), QString::fromUtf8("42")};
-      }));
-
-      // Identical HFP module reuse
-      idemCalls.clear();
-      mockModules = QString::fromUtf8(
-          "43\tmodule-oss\tdevice=/dev/dsp.bthfp sink_name=bsdbluez_headset source_name=bsdbluez_headset_mic "
-          "rate=16000 channels=1\n"
-      );
-      idemRouter.syncAudioRoute(
-          AudioRouteTarget{
-              .deviceName = "AirPods Pro 2",
-              .profile = "hfp_hf",
-              .dspDevice = "/dev/dsp.bthfp",
-              .sampleRate = 16000U,
-              .channels = 1U,
-          }
-      );
-      CHECK(idemRouter.isRouted());
-      CHECK(std::ranges::none_of(idemCalls, [](const QStringList& c) {
-        return c.contains(QString::fromUtf8("unload-module")) || c.contains(QString::fromUtf8("load-module"));
-      }));
-      CHECK(std::ranges::any_of(idemCalls, [](const QStringList& c) {
-        return c
-            == QStringList{
-                QString::fromUtf8("move-source-output"), QString::fromUtf8("81"),
-                QString::fromUtf8("bsdbluez_headset_mic")
-            };
-      }));
-
-      // Cancel active profile switch during 350ms settle timer -> stays unrouted and never loads HFP.
-      idemCalls.clear();
-      idemRouter.syncAudioRoute(
-          AudioRouteTarget{
-              .deviceName = "AirPods Pro 2",
-              .profile = "a2dp_sink",
-              .dspDevice = "/dev/dsp.bta2dp",
-              .sampleRate = 48000U,
-              .channels = 2U,
-          }
-      );
-      CHECK(!idemRouter.isRouted());
-      idemRouter.syncAudioRoute(AudioRouteTarget{.deviceName = "AirPods Pro 2", .profile = "off"});
-      QElapsedTimer cancelWait;
-      cancelWait.start();
-      while (cancelWait.elapsed() < 420) {
-        QApplication::processEvents(QEventLoop::AllEvents, 20);
-      }
-      CHECK(!idemRouter.isRouted());
-      CHECK(std::ranges::none_of(idemCalls, [](const QStringList& c) {
-        return c.contains(QString::fromUtf8("load-module"));
-      }));
-    }
   }
 
 } // namespace
@@ -1524,10 +927,9 @@ int main(int argc, char** argv) {
   testWidgetsAndDialogs();
   testControllerFourWorkflows();
   testCliBinaryHelpAndVersion();
-  testPulseAudioRouter();
   testThemeSupport();
-  testAudioProfileSwitchingUiAndRouter();
-  testMultiDeviceControllerAndRouterEdgeCases();
+  testAudioProfileSwitchingUi();
+  testControllerMultiDeviceAndBannerPersistence();
   (void)std::printf("test_applet_ui: ALL PASSED\n");
   return 0;
 }
