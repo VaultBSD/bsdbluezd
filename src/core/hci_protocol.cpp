@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -38,6 +39,11 @@ namespace bsdbluezd::hci {
           | (static_cast<std::uint32_t>(data[off + 3U]) << 24U);
     }
 
+    [[nodiscard]] std::uint64_t readU64Le(std::span<const std::uint8_t> data, std::size_t off) noexcept {
+      return static_cast<std::uint64_t>(readU32Le(data, off))
+          | (static_cast<std::uint64_t>(readU32Le(data, off + 4U)) << 32U);
+    }
+
     void appendU16Le(std::vector<std::uint8_t>& out, std::uint16_t val) {
       out.push_back(static_cast<std::uint8_t>(static_cast<unsigned>(val) & 0xFFU));
       out.push_back(static_cast<std::uint8_t>((static_cast<unsigned>(val) >> 8U) & 0xFFU));
@@ -48,6 +54,11 @@ namespace bsdbluezd::hci {
       out.push_back(static_cast<std::uint8_t>((val >> 8U) & 0xFFU));
       out.push_back(static_cast<std::uint8_t>((val >> 16U) & 0xFFU));
       out.push_back(static_cast<std::uint8_t>((val >> 24U) & 0xFFU));
+    }
+
+    void appendU64Le(std::vector<std::uint8_t>& out, std::uint64_t val) {
+      appendU32Le(out, static_cast<std::uint32_t>(val & 0xFFFFFFFFULL));
+      appendU32Le(out, static_cast<std::uint32_t>((val >> 32U) & 0xFFFFFFFFULL));
     }
 
     [[nodiscard]] std::vector<std::uint8_t> makeCmdHeader(std::uint16_t opcode, std::uint8_t plen) {
@@ -78,6 +89,28 @@ namespace bsdbluezd::hci {
       if (std::ranges::find(uuids, *maybeUuid) == uuids.end()) {
         uuids.push_back(*maybeUuid);
       }
+    }
+
+    void appendUuid16(std::vector<std::string>& uuids, std::uint16_t u16) {
+      const std::array<std::uint8_t, 2> be = {
+          static_cast<std::uint8_t>(static_cast<unsigned>(u16) >> 8U),
+          static_cast<std::uint8_t>(static_cast<unsigned>(u16) & 0xFFU),
+      };
+      appendUniqueUuid(uuids, normalizeUuid(formatHexBytes(be)));
+    }
+
+    [[nodiscard]] AddressType mapLeAddressType(std::uint8_t peerAddrType) noexcept {
+      return (peerAddrType == 0x01U || peerAddrType == 0x03U) ? AddressType::Random : AddressType::Public;
+    }
+
+    [[nodiscard]] bool containsAsciiCaseInsensitive(std::string_view haystack, std::string_view needle) noexcept {
+      if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+      }
+      const auto it = std::ranges::search(haystack, needle, [](char a, char b) noexcept {
+        return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+      });
+      return !it.empty();
     }
 
     [[nodiscard]] std::string formatUuid128FromLe(std::span<const std::uint8_t, 16> le) {
@@ -269,6 +302,62 @@ namespace bsdbluezd::hci {
     return cmd;
   }
 
+  std::vector<std::uint8_t> buildWriteLeHostSupportCmd(bool leSupported, bool simultaneous) {
+    auto cmd = makeCmdHeader(kOpWriteLeHostSupport, 2U);
+    cmd.push_back(leSupported ? 0x01U : 0x00U);
+    cmd.push_back((leSupported && simultaneous) ? 0x01U : 0x00U);
+    return cmd;
+  }
+
+  std::vector<std::uint8_t> buildLeSetEventMaskCmd(std::uint64_t mask) {
+    auto cmd = makeCmdHeader(kOpLeSetEventMask, 8U);
+    appendU64Le(cmd, mask);
+    return cmd;
+  }
+
+  std::vector<std::uint8_t> buildLeSetScanParametersCmd(
+      bool active, std::uint16_t interval, std::uint16_t window, std::uint8_t ownAddrType, std::uint8_t filterPolicy
+  ) {
+    auto cmd = makeCmdHeader(kOpLeSetScanParameters, 7U);
+    cmd.push_back(active ? 0x01U : 0x00U);
+    appendU16Le(cmd, interval);
+    appendU16Le(cmd, window);
+    cmd.push_back(ownAddrType);
+    cmd.push_back(filterPolicy);
+    return cmd;
+  }
+
+  std::vector<std::uint8_t> buildLeSetScanEnableCmd(bool enable, bool filterDuplicates) {
+    auto cmd = makeCmdHeader(kOpLeSetScanEnable, 2U);
+    cmd.push_back(enable ? 0x01U : 0x00U);
+    cmd.push_back(filterDuplicates ? 0x01U : 0x00U);
+    return cmd;
+  }
+
+  std::vector<std::uint8_t> buildLeEnableEncryptionCmd(
+      std::uint16_t handle, std::uint64_t randomNumber, std::uint16_t ediv, const std::array<std::uint8_t, 16>& ltk
+  ) {
+    auto cmd = makeCmdHeader(kOpLeEnableEncryption, 28U);
+    appendU16Le(cmd, static_cast<std::uint16_t>(handle & 0x0FFFU));
+    appendU64Le(cmd, randomNumber);
+    appendU16Le(cmd, ediv);
+    cmd.insert(cmd.end(), ltk.begin(), ltk.end());
+    return cmd;
+  }
+
+  std::vector<std::uint8_t> buildLeLtkReplyCmd(std::uint16_t handle, const std::array<std::uint8_t, 16>& ltk) {
+    auto cmd = makeCmdHeader(kOpLeLongTermKeyRequestReply, 18U);
+    appendU16Le(cmd, static_cast<std::uint16_t>(handle & 0x0FFFU));
+    cmd.insert(cmd.end(), ltk.begin(), ltk.end());
+    return cmd;
+  }
+
+  std::vector<std::uint8_t> buildLeLtkNegReplyCmd(std::uint16_t handle) {
+    auto cmd = makeCmdHeader(kOpLeLongTermKeyRequestNegReply, 2U);
+    appendU16Le(cmd, static_cast<std::uint16_t>(handle & 0x0FFFU));
+    return cmd;
+  }
+
   EirData parseEirData(std::span<const std::uint8_t> raw) {
     EirData out{};
     std::size_t pos = 0U;
@@ -288,12 +377,12 @@ namespace bsdbluezd::hci {
       case 0x02U: // Incomplete list of 16-bit UUIDs
       case 0x03U: // Complete list of 16-bit UUIDs
         for (std::size_t i = 0U; i + 2U <= payload.size(); i += 2U) {
-          const std::uint16_t u16 = readU16Le(payload, i);
-          const std::array<std::uint8_t, 2> be = {
-              static_cast<std::uint8_t>(u16 >> 8U),
-              static_cast<std::uint8_t>(u16 & 0xFFU),
-          };
-          appendUniqueUuid(out.serviceUuids, normalizeUuid(formatHexBytes(be)));
+          appendUuid16(out.serviceUuids, readU16Le(payload, i));
+        }
+        break;
+      case 0x01U: // Flags
+        if (!payload.empty()) {
+          out.flags = payload[0];
         }
         break;
       case 0x04U: // Incomplete list of 32-bit UUIDs
@@ -330,9 +419,20 @@ namespace bsdbluezd::hci {
           out.txPower = static_cast<std::int8_t>(payload[0]);
         }
         break;
+      case 0x16U: // Service Data - 16-bit UUID
+        if (payload.size() >= 2U) {
+          appendUuid16(out.serviceUuids, readU16Le(payload, 0U));
+        }
+        break;
       case 0x19U: // Appearance
         if (payload.size() >= 2U) {
           out.appearance = readU16Le(payload, 0U);
+        }
+        break;
+      case 0xFFU: // Manufacturer Specific Data
+        if (payload.size() >= 2U) {
+          out.manufacturerId = readU16Le(payload, 0U);
+          out.manufacturerData.assign(payload.begin() + 2, payload.end());
         }
         break;
       default:
@@ -579,6 +679,132 @@ namespace bsdbluezd::hci {
           .passkey = readU32Le(p, 6U),
       };
 
+    case kEvtLeMeta: {
+      if (p.empty()) {
+        return std::nullopt;
+      }
+      const std::uint8_t sub = p[0];
+      const auto body = p.subspan(1U);
+      switch (sub) {
+      case kLeSubEvtConnectionComplete:
+        if (body.size() < 18U) {
+          return std::nullopt;
+        }
+        return EvtLeConnectionComplete{
+            .status = body[0],
+            .handle = static_cast<std::uint16_t>(readU16Le(body, 1U) & 0x0FFFU),
+            .role = body[3],
+            .peerAddressType = mapLeAddressType(body[4]),
+            .address = readBdAddrLe(body, 5U),
+            .interval = readU16Le(body, 11U),
+            .latency = readU16Le(body, 13U),
+            .supervisionTimeout = readU16Le(body, 15U),
+        };
+      case kLeSubEvtEnhancedConnectionComplete:
+        if (body.size() < 30U) {
+          return std::nullopt;
+        }
+        return EvtLeConnectionComplete{
+            .status = body[0],
+            .handle = static_cast<std::uint16_t>(readU16Le(body, 1U) & 0x0FFFU),
+            .role = body[3],
+            .peerAddressType = mapLeAddressType(body[4]),
+            .address = readBdAddrLe(body, 5U),
+            .interval = readU16Le(body, 23U),
+            .latency = readU16Le(body, 25U),
+            .supervisionTimeout = readU16Le(body, 27U),
+        };
+      case kLeSubEvtAdvertisingReport: {
+        if (body.empty()) {
+          return std::nullopt;
+        }
+        const std::size_t count = body[0];
+        std::size_t off = 1U;
+        EvtLeAdvertisingReport out;
+        out.reports.reserve(count);
+        for (std::size_t i = 0U; i < count; ++i) {
+          if (off + 9U > body.size()) {
+            return std::nullopt;
+          }
+          const std::uint8_t dataLen = body[off + 8U];
+          if (off + 9U + dataLen + 1U > body.size()) {
+            return std::nullopt;
+          }
+          LeAdvertisingReportItem item;
+          item.eventType = body[off];
+          item.addressType = mapLeAddressType(body[off + 1U]);
+          item.address = readBdAddrLe(body, off + 2U);
+          item.data.assign(
+              body.begin() + static_cast<std::ptrdiff_t>(off + 9U),
+              body.begin() + static_cast<std::ptrdiff_t>(off + 9U + dataLen)
+          );
+          const auto rawRssi = static_cast<std::int8_t>(body[off + 9U + dataLen]);
+          if (rawRssi != 127) {
+            item.rssi = rawRssi;
+          }
+          out.reports.push_back(std::move(item));
+          off += 9U + static_cast<std::size_t>(dataLen) + 1U;
+        }
+        return out;
+      }
+      case kLeSubEvtExtendedAdvertisingReport: {
+        if (body.empty()) {
+          return std::nullopt;
+        }
+        const std::size_t count = body[0];
+        std::size_t off = 1U;
+        EvtLeAdvertisingReport out;
+        out.reports.reserve(count);
+        for (std::size_t i = 0U; i < count; ++i) {
+          if (off + 24U > body.size()) {
+            return std::nullopt;
+          }
+          const std::uint16_t extEvt = readU16Le(body, off);
+          const std::uint8_t dataLen = body[off + 23U];
+          if (off + 24U + dataLen > body.size()) {
+            return std::nullopt;
+          }
+          std::uint8_t legacyType = 0x03U;
+          if ((extEvt & 0x08U) != 0U) {
+            legacyType = 0x04U;
+          } else if ((extEvt & 0x04U) != 0U) {
+            legacyType = 0x01U;
+          } else if ((extEvt & 0x01U) != 0U) {
+            legacyType = 0x00U;
+          } else if ((extEvt & 0x02U) != 0U) {
+            legacyType = 0x02U;
+          }
+          LeAdvertisingReportItem item;
+          item.eventType = legacyType;
+          item.addressType = mapLeAddressType(body[off + 2U]);
+          item.address = readBdAddrLe(body, off + 3U);
+          const auto rawRssi = static_cast<std::int8_t>(body[off + 13U]);
+          if (rawRssi != 127) {
+            item.rssi = rawRssi;
+          }
+          item.data.assign(
+              body.begin() + static_cast<std::ptrdiff_t>(off + 24U),
+              body.begin() + static_cast<std::ptrdiff_t>(off + 24U + dataLen)
+          );
+          out.reports.push_back(std::move(item));
+          off += 24U + static_cast<std::size_t>(dataLen);
+        }
+        return out;
+      }
+      case kLeSubEvtLongTermKeyRequest:
+        if (body.size() < 12U) {
+          return std::nullopt;
+        }
+        return EvtLeLongTermKeyRequest{
+            .handle = static_cast<std::uint16_t>(readU16Le(body, 0U) & 0x0FFFU),
+            .randomNumber = readU64Le(body, 2U),
+            .encryptedDiversifier = readU16Le(body, 10U),
+        };
+      default:
+        return std::nullopt;
+      }
+    }
+
     default:
       return std::nullopt;
     }
@@ -626,6 +852,85 @@ namespace bsdbluezd::hci {
     }
   }
 
+  std::string_view iconForAppearance(std::uint16_t appearance) noexcept {
+    if (appearance == 0U) {
+      return "";
+    }
+    const auto category = static_cast<std::uint16_t>(appearance >> 6U);
+    if (category == 0x0FU) { // HID (0x03C0..0x03FF)
+      switch (appearance) {
+      case 0x03C1U: // Keyboard
+        return "input-keyboard";
+      case 0x03C2U: // Mouse
+        return "input-mouse";
+      case 0x03C3U: // Joystick
+      case 0x03C4U: // Gamepad
+        return "input-gaming";
+      case 0x03C5U: // Digitizer Tablet
+      case 0x03C6U: // Card Reader
+      case 0x03C7U: // Digital Pen
+      case 0x03C8U: // Barcode Scanner
+      case 0x03C9U: // Touchpad
+        return "input-tablet";
+      default:
+        return "input-keyboard";
+      }
+    }
+    switch (category) {
+    case 0x01U:
+      return "phone";
+    case 0x02U:
+      return "computer";
+    case 0x04U: // Display
+    case 0x0EU: // Media Player
+      return "video-display";
+    case 0x10U: // Gaming
+      return "input-gaming";
+    case 0x21U: // Audio Sink
+    case 0x25U: // Headset / Wearable Audio
+      return "audio-headset";
+    default:
+      return "";
+    }
+  }
+
+  std::string_view inferDeviceIcon(
+      std::uint32_t cod, std::uint16_t appearance, std::span<const std::string> uuids, std::string_view name
+  ) noexcept {
+    if (const auto appIcon = iconForAppearance(appearance); !appIcon.empty()) {
+      return appIcon;
+    }
+    if (const auto codIcon = iconForClassOfDevice(cod); !codIcon.empty()) {
+      return codIcon;
+    }
+    bool hasHid = false;
+    bool hasAudio = false;
+    for (const auto& u : uuids) {
+      if (u.starts_with("00001812-") || u.starts_with("00001124-")) {
+        hasHid = true;
+      } else if (u.starts_with("0000110b-") || u.starts_with("0000110e-") || u.starts_with("0000111e-")) {
+        hasAudio = true;
+      }
+    }
+    if (hasHid) {
+      if (containsAsciiCaseInsensitive(name, "mouse")
+          || containsAsciiCaseInsensitive(name, "trackpad")
+          || containsAsciiCaseInsensitive(name, "trackball")) {
+        return "input-mouse";
+      }
+      if (containsAsciiCaseInsensitive(name, "gamepad")
+          || containsAsciiCaseInsensitive(name, "controller")
+          || containsAsciiCaseInsensitive(name, "joystick")) {
+        return "input-gaming";
+      }
+      return "input-keyboard";
+    }
+    if (hasAudio) {
+      return "audio-headset";
+    }
+    return "";
+  }
+
   std::uint8_t capabilityToIoCap(AgentCapability cap) noexcept {
     switch (cap) {
     case AgentCapability::DisplayOnly:
@@ -641,6 +946,23 @@ namespace bsdbluezd::hci {
       return 0x03U;
     }
     return 0x01U;
+  }
+
+  std::uint8_t capabilityToSmpIoCap(AgentCapability cap) noexcept {
+    switch (cap) {
+    case AgentCapability::DisplayOnly:
+      return 0x00U;
+    case AgentCapability::DisplayYesNo:
+      return 0x01U;
+    case AgentCapability::KeyboardOnly:
+      return 0x02U;
+    case AgentCapability::NoInputNoOutput:
+      return 0x03U;
+    case AgentCapability::Default:
+    case AgentCapability::KeyboardDisplay:
+      return 0x04U;
+    }
+    return 0x04U;
   }
 
   BluezError mapHciStatusToBluezError(std::uint8_t hciStatus) noexcept {

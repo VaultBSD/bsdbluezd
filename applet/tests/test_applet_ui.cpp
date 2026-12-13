@@ -17,6 +17,7 @@
 #include <QLineEdit>
 #include <QList>
 #include <QMetaObject>
+#include <QMouseEvent>
 #include <QPair>
 #include <QPalette>
 #include <QProcess>
@@ -101,6 +102,10 @@ namespace {
     }
 
     void connectDevice(const QString& devicePath) override {
+      m_connectCalls.push_back(devicePath);
+      if (m_deferConnect) {
+        return;
+      }
       for (auto& dev : m_devices) {
         if (dev.path == devicePath.toStdString()) {
           dev.paired = true;
@@ -177,10 +182,12 @@ namespace {
     }
 
     bool m_online = true;
+    bool m_deferConnect = false;
     int m_refreshCount = 0;
     int m_cancelCount = 0;
     std::vector<AdapterSnapshot> m_adapters;
     std::vector<DeviceSnapshot> m_devices;
+    std::vector<QString> m_connectCalls;
     std::vector<QPair<QString, QString>> m_audioProfileCalls;
     std::vector<std::array<QString, 3>> m_audioCodecCalls;
   };
@@ -551,6 +558,86 @@ namespace {
     CHECK(sawVisibleDisconnect);
   }
 
+  void testHideStopsScanning() {
+    // Scanning must stop whenever the window is hidden: Hide-to-Tray button, applet-mode Quit,
+    // window close, and tray toggle all funnel through MainWindow::hideEvent -> windowHidden.
+    registerAllDbusTypes();
+    AppletStateModel model;
+    FakeBluetoothClient client;
+    client.m_adapters.push_back(
+        AdapterSnapshot{
+            .path = "/org/bluez/hci0",
+            .address = "B0:60:88:AE:1B:C1",
+            .name = "ubt0hci",
+            .alias = "ubt0hci",
+            .powered = true,
+            .pairable = true,
+        }
+    );
+
+    MainWindow window(false);
+    const QDBusConnection noBus(QString::fromUtf8("test-hide-nobus"));
+    SniService sni(&model, noBus);
+    DbusMenuService menu(&model, noBus);
+    BluezAgent agent(noBus);
+    AppletController controller(&model, &client, &agent, &sni, &menu, &window, noBus);
+    controller.start(false);
+
+    const auto findButton = [](MainWindow& w, const char* text) -> QPushButton* {
+      for (auto* btn : w.findChildren<QPushButton*>()) {
+        if (btn != nullptr && btn->text() == QString::fromUtf8(text)) {
+          return btn;
+        }
+      }
+      return nullptr;
+    };
+    const auto startScan = [&] {
+      window.show();
+      window.triggerScanToggle();
+      CHECK(model.activeAdapter()->discovering);
+    };
+
+    // 1. Hide-to-Tray footer button stops discovery.
+    startScan();
+    QPushButton* hideBtn = findButton(window, "Hide to Tray");
+    CHECK(hideBtn != nullptr);
+    hideBtn->click();
+    CHECK(!window.isVisible());
+    CHECK(!model.activeAdapter()->discovering);
+
+    // 2. Applet-mode Quit hides to tray and stops discovery without quitting.
+    int quits = 0;
+    QObject::connect(&controller, &AppletController::quitRequested, &controller, [&] { ++quits; });
+    window.setAppletMode(true);
+    startScan();
+    QPushButton* quitBtn = findButton(window, "Quit");
+    CHECK(quitBtn != nullptr);
+    quitBtn->click();
+    CHECK(!window.isVisible());
+    CHECK(!model.activeAdapter()->discovering);
+    CHECK(quits == 0);
+
+    // 3. Window close hides to tray and stops discovery.
+    window.setAppletMode(false);
+    startScan();
+    QCloseEvent closeEv;
+    QApplication::sendEvent(&window, &closeEv);
+    CHECK(!window.isVisible());
+    CHECK(!model.activeAdapter()->discovering);
+
+    // 4. Tray-icon toggle hiding the window stops discovery.
+    startScan();
+    controller.toggleWindow();
+    CHECK(!window.isVisible());
+    CHECK(!model.activeAdapter()->discovering);
+
+    // Re-opening the window does not silently resume scanning.
+    controller.toggleWindow();
+    CHECK(window.isVisible());
+    CHECK(!model.activeAdapter()->discovering);
+    window.hide();
+  }
+
   void testCliBinaryHelpAndVersion() {
     QProcess p1;
     p1.start(QString::fromUtf8(BSDBLUEZD_APPLET_BIN), {QString::fromUtf8("--version")});
@@ -894,8 +981,10 @@ namespace {
     activeDev.audioChannels = 0U;
     Q_EMIT client.deviceUpdated(activeDev);
     QApplication::processEvents(QEventLoop::AllEvents, 10);
-    CHECK(win.findDeviceRow(QString::fromUtf8("/org/bluez/hci0/dev_6C_12_70_1E_F8_90"))->selectedAudioProfile()
-          == QString::fromUtf8("off"));
+    CHECK(
+        win.findDeviceRow(QString::fromUtf8("/org/bluez/hci0/dev_6C_12_70_1E_F8_90"))->selectedAudioProfile()
+        == QString::fromUtf8("off")
+    );
 
     // Activating first device updates UI cleanly.
     offDev.activeAudioProfile = "a2dp_sink";
@@ -904,8 +993,10 @@ namespace {
     offDev.audioChannels = 2U;
     Q_EMIT client.deviceUpdated(offDev);
     QApplication::processEvents(QEventLoop::AllEvents, 10);
-    CHECK(win.findDeviceRow(QString::fromUtf8("/org/bluez/hci0/dev_11_22_33_44_55_66"))->selectedAudioProfile()
-          == QString::fromUtf8("a2dp_sink"));
+    CHECK(
+        win.findDeviceRow(QString::fromUtf8("/org/bluez/hci0/dev_11_22_33_44_55_66"))->selectedAudioProfile()
+        == QString::fromUtf8("a2dp_sink")
+    );
 
     // Error banner from SetProfile must NOT be cleared by unrelated deviceUpdated (RSSI/Battery1).
     Q_EMIT client.operationFailed(QString::fromUtf8("SetProfile failed"));
@@ -917,6 +1008,159 @@ namespace {
     QApplication::processEvents(QEventLoop::AllEvents, 10);
     CHECK(model.statusIsError());
     CHECK(win.bannerText() == QString::fromUtf8("SetProfile failed"));
+
+    // Display-only PairingDialog auto-dismisses when target becomes paired/removed.
+    MainWindow winPair;
+    winPair.show();
+    const QDBusConnection pairBus(QString::fromUtf8("test-disp-pair-nobus"));
+    BluezAgent agent(pairBus);
+    AppletController pairCtrl(&model, &client, &agent, nullptr, nullptr, &winPair, pairBus);
+    DeviceSnapshot keyDev{
+        .path = "/org/bluez/hci0/dev_33_44_55_66_77_88",
+        .adapterPath = "/org/bluez/hci0",
+        .address = "33:44:55:66:77:88",
+        .addressType = "random",
+        .name = "Keychron K3",
+        .alias = "Keychron K3",
+        .appearance = 0x03C1U,
+    };
+    Q_EMIT client.deviceUpdated(keyDev);
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    Q_EMIT agent.pairingPromptRequested(
+        PairingPrompt{.kind = PairingKind::DisplayPasskey, .devicePath = keyDev.path, .passkeyText = "123456"}
+    );
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    CHECK(winPair.findChild<PairingDialog*>() != nullptr);
+    keyDev.paired = true;
+    keyDev.bonded = true;
+    Q_EMIT client.deviceUpdated(keyDev);
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    CHECK(winPair.findChild<PairingDialog*>() == nullptr);
+
+    // Repeat with deviceRemoved auto-dismiss
+    Q_EMIT agent.pairingPromptRequested(
+        PairingPrompt{.kind = PairingKind::DisplayPinCode, .devicePath = keyDev.path, .passkeyText = "654321"}
+    );
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    CHECK(winPair.findChild<PairingDialog*>() != nullptr);
+    Q_EMIT client.deviceRemoved(QString::fromStdString(keyDev.path));
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    CHECK(winPair.findChild<PairingDialog*>() == nullptr);
+  }
+
+  void testScanChurnPreservesClickAndStopsScan() {
+    registerAllDbusTypes();
+    AppletStateModel model;
+    FakeBluetoothClient client;
+    client.m_adapters.push_back(
+        AdapterSnapshot{
+            .path = "/org/bluez/hci0",
+            .address = "B0:60:88:AE:1B:C1",
+            .name = "ubt0hci",
+            .alias = "ubt0hci",
+            .powered = true,
+            .discovering = true,
+        }
+    );
+    DeviceSnapshot mouseDev{
+        .path = "/org/bluez/hci0/dev_D4_36_14_C8_66_2B",
+        .adapterPath = "/org/bluez/hci0",
+        .address = "D4:36:14:C8:66:2B",
+        .addressType = "random",
+        .name = "Logi M650",
+        .alias = "Logi M650",
+        .appearance = 0x03C2U,
+        .rssi = -58,
+    };
+    DeviceSnapshot otherDev{
+        .path = "/org/bluez/hci0/dev_11_22_33_44_55_77",
+        .adapterPath = "/org/bluez/hci0",
+        .address = "11:22:33:44:55:77",
+        .addressType = "random",
+        .name = "Other BLE",
+        .alias = "Other BLE",
+        .rssi = -70,
+    };
+    client.m_devices = {mouseDev, otherDev};
+
+    MainWindow win;
+    const QDBusConnection noBus(QString::fromUtf8("test-scan-click-nobus"));
+    BluezAgent agent(noBus);
+    AppletController ctrl(&model, &client, &agent, nullptr, nullptr, &win, noBus);
+    ctrl.start(true);
+    QApplication::processEvents(QEventLoop::AllEvents, 20);
+
+    const QString mousePath = QString::fromStdString(mouseDev.path);
+    DeviceRowWidget* rowBefore = win.findDeviceRow(mousePath);
+    CHECK(rowBefore != nullptr);
+    QPushButton* connectBtn = nullptr;
+    for (auto* btn : rowBefore->findChildren<QPushButton*>()) {
+      if (btn != nullptr && btn->text() == QString::fromUtf8("Connect")) {
+        connectBtn = btn;
+        break;
+      }
+    }
+    CHECK(connectBtn != nullptr);
+
+    const QPoint centerPt = connectBtn->rect().center();
+    const QPointF center(centerPt);
+    const QPointF globalPos(connectBtn->mapToGlobal(centerPt));
+    client.m_deferConnect = true;
+    QMouseEvent pressEv(
+        QEvent::MouseButtonPress, center, center, globalPos, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier
+    );
+    QApplication::sendEvent(connectBtn, &pressEv);
+
+    // Simulate live BLE RSSI PropertiesChanged churn while mouse button is held down.
+    mouseDev.rssi = -55;
+    Q_EMIT client.deviceUpdated(mouseDev);
+    otherDev.rssi = -68;
+    Q_EMIT client.deviceUpdated(otherDev);
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    // Row and Connect button must survive RSSI churn in-place so release completes the click.
+    CHECK(win.findDeviceRow(mousePath) == rowBefore);
+
+    QMouseEvent releaseEv(
+        QEvent::MouseButtonRelease, center, center, globalPos, Qt::LeftButton, Qt::NoButton, Qt::NoModifier
+    );
+    QApplication::sendEvent(connectBtn, &releaseEv);
+    QApplication::processEvents(QEventLoop::AllEvents, 20);
+
+    CHECK(client.m_connectCalls.size() == 1U);
+    CHECK(client.m_connectCalls[0] == mousePath);
+    CHECK(!model.activeAdapter()->discovering);
+    CHECK(rowBefore->primaryButtonText() == QString::fromUtf8("Connecting..."));
+    CHECK(!connectBtn->isEnabled());
+    CHECK(win.bannerText().contains(QString::fromUtf8("Connecting to Logi M650")));
+
+    // Unrelated "Bluetooth scan stopped." must not clear Connecting state, whereas connected=true does.
+    Q_EMIT client.operationSucceeded(QString::fromUtf8("Bluetooth scan stopped."));
+    CHECK(win.connectingDevicePath() == mousePath);
+
+    mouseDev.connected = true;
+    mouseDev.paired = true;
+    Q_EMIT client.deviceUpdated(mouseDev);
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    CHECK(win.connectingDevicePath().isEmpty());
+    CHECK(win.connectedRowCount() == 1);
+    CHECK(win.findDeviceRow(mousePath)->primaryButtonText() == QString::fromUtf8("Disconnect"));
+
+    // Verify failure clears Connecting state and re-enables Connect.
+    win.setConnectingDevicePath(QString::fromStdString(otherDev.path));
+    CHECK(
+        win.findDeviceRow(QString::fromStdString(otherDev.path))->primaryButtonText()
+        == QString::fromUtf8("Connecting...")
+    );
+    Q_EMIT client.operationFailed(QString::fromUtf8("Timed out"));
+    CHECK(win.connectingDevicePath().isEmpty());
+    CHECK(
+        win.findDeviceRow(QString::fromStdString(otherDev.path))->primaryButtonText() == QString::fromUtf8("Connect")
+    );
+    win.hide();
   }
 
 } // namespace
@@ -926,10 +1170,12 @@ int main(int argc, char** argv) {
   testIconRenderer();
   testWidgetsAndDialogs();
   testControllerFourWorkflows();
+  testHideStopsScanning();
   testCliBinaryHelpAndVersion();
   testThemeSupport();
   testAudioProfileSwitchingUi();
   testControllerMultiDeviceAndBannerPersistence();
+  testScanChurnPreservesClickAndStopsScan();
   (void)std::printf("test_applet_ui: ALL PASSED\n");
   return 0;
 }

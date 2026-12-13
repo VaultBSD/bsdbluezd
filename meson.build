@@ -1,7 +1,7 @@
 project(
   'bsdbluezd',
   'cpp',
-  version: '0.2.3',
+  version: '0.3.0',
   license: 'BSD-3-Clause',
   meson_version: '>=1.1.0',
   default_options: [
@@ -131,6 +131,8 @@ wire_lib = static_library(
     'src/core/types.cpp',
     'src/core/hci_protocol.cpp',
     'src/core/hcsecd_keys.cpp',
+    'src/core/hid_report.cpp',
+    'src/core/ble_protocol.cpp',
   ),
   include_directories: inc,
   cpp_args: common_cpp_args,

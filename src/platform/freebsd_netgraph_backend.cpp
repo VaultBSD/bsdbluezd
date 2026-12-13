@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 #include "platform/freebsd_netgraph_backend.hpp"
 
+#include "bsdbluezd/ble_protocol.hpp"
 #include "bsdbluezd/hci_protocol.hpp"
+#include "bsdbluezd/hid_report.hpp"
 #include "bsdbluezd/types.hpp"
 
 #include <algorithm>
@@ -32,12 +34,15 @@
 #include <chrono>
 #include <csignal>
 #include <ctime>
+#include <dev/evdev/input.h>
+#include <dev/evdev/uinput.h>
 #include <map>
 #include <poll.h>
 #include <sdp.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #endif
@@ -113,6 +118,21 @@ namespace bsdbluezd {
                       static_cast<unsigned>(e.status)
                   );
                 }
+              },
+              [&](const hci::EvtLeConnectionComplete& e) {
+                (void)std::fprintf(
+                    stderr, "bsdbluezd[%.*s]: HCI LE_Connection_Complete status=%#04x handle=%#06x addr=%s type=%u\n",
+                    static_cast<int>(adapterId.size()), adapterId.data(), static_cast<unsigned>(e.status),
+                    static_cast<unsigned>(e.handle), e.address.toString().c_str(),
+                    static_cast<unsigned>(e.peerAddressType)
+                );
+              },
+              [&](const hci::EvtLeLongTermKeyRequest& e) {
+                (void)std::fprintf(
+                    stderr, "bsdbluezd[%.*s]: HCI LE_LTK_Request handle=%#06x ediv=%#06x\n",
+                    static_cast<int>(adapterId.size()), adapterId.data(), static_cast<unsigned>(e.handle),
+                    static_cast<unsigned>(e.encryptedDiversifier)
+                );
               },
               [](const auto&) {},
           },
@@ -398,6 +418,7 @@ namespace bsdbluezd {
         }
         ::bt_devfilter_evt_set(&filter, hci::kEvtSimplePairingComplete);
         ::bt_devfilter_evt_set(&filter, hci::kEvtUserPasskeyNotification);
+        ::bt_devfilter_evt_set(&filter, hci::kEvtLeMeta);
         (void)::bt_devfilter(fd, &filter, nullptr);
 
         const int flags = ::fcntl(fd, F_GETFL, 0);
@@ -453,27 +474,34 @@ namespace bsdbluezd {
           }
           return {};
         }
-        std::uint16_t serv = SDP_SERVICE_CLASS_PUBLIC_BROWSE_GROUP;
+        std::uint16_t serv = SDP_UUID_PROTOCOL_L2CAP;
         std::uint32_t attrs[1] = {SDP_ATTR_RANGE(SDP_ATTR_SERVICE_CLASS_ID_LIST, SDP_ATTR_SERVICE_CLASS_ID_LIST)};
         constexpr std::size_t kMaxSdpAttrs = 32U;
         constexpr std::size_t kSdpBufBytes = 256U;
         std::array<std::array<std::uint8_t, kSdpBufBytes>, kMaxSdpAttrs> bufs{};
         std::array<sdp_attr_t, kMaxSdpAttrs> values{};
-        for (std::size_t i = 0U; i < kMaxSdpAttrs; ++i) {
-          values[i].flags = SDP_ATTR_INVALID;
-          values[i].attr = 0U;
-          values[i].vlen = static_cast<std::uint32_t>(kSdpBufBytes);
-          values[i].value = bufs[i].data();
-        }
-        std::vector<std::string> uuids;
-        if (::sdp_search(xs, 1U, &serv, 1U, attrs, static_cast<std::uint32_t>(kMaxSdpAttrs), values.data()) == 0) {
-          for (const auto& v : values) {
-            if (v.flags == SDP_ATTR_OK && v.value != nullptr && v.vlen > 0U) {
-              (void)appendSdpUuidsFromElement(
-                  std::span<const std::uint8_t>(v.value, std::min<std::size_t>(v.vlen, kSdpBufBytes)), uuids, 0
-              );
+        auto searchWithService = [&](std::uint16_t serviceUuid, std::vector<std::string>& out) {
+          for (std::size_t i = 0U; i < kMaxSdpAttrs; ++i) {
+            values[i].flags = SDP_ATTR_INVALID;
+            values[i].attr = 0U;
+            values[i].vlen = static_cast<std::uint32_t>(kSdpBufBytes);
+            values[i].value = bufs[i].data();
+          }
+          if (::sdp_search(xs, 1U, &serviceUuid, 1U, attrs, static_cast<std::uint32_t>(kMaxSdpAttrs), values.data())
+              == 0) {
+            for (const auto& v : values) {
+              if (v.flags == SDP_ATTR_OK && v.value != nullptr && v.vlen > 0U) {
+                (void)appendSdpUuidsFromElement(
+                    std::span<const std::uint8_t>(v.value, std::min<std::size_t>(v.vlen, kSdpBufBytes)), out, 0
+                );
+              }
             }
           }
+        };
+        std::vector<std::string> uuids;
+        searchWithService(serv, uuids);
+        if (uuids.empty()) {
+          searchWithService(SDP_SERVICE_CLASS_PUBLIC_BROWSE_GROUP, uuids);
         }
         ::sdp_close(xs);
         return uuids;
@@ -596,6 +624,251 @@ namespace bsdbluezd {
           ::close(fd);
         }
       }
+
+      Result<int> openL2capChannel(
+          const BdAddr& localAddr, const BdAddr& remoteAddr, AddressType addressType, bool isBle, std::uint16_t psm,
+          std::uint16_t cid
+      ) override {
+        const int fd = ::socket(PF_BLUETOOTH, SOCK_SEQPACKET | SOCK_NONBLOCK, BLUETOOTH_PROTO_L2CAP);
+        if (fd < 0) {
+          const int err = errno;
+          return makeError(BluezError::Failed, "L2CAP channel socket failed: " + std::string(std::strerror(err)), err);
+        }
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+        if (!isBle) {
+          struct sockaddr_l2cap localSa{};
+          localSa.l2cap_len = sizeof(localSa);
+          localSa.l2cap_family = AF_BLUETOOTH;
+          localSa.l2cap_bdaddr_type = BDADDR_BREDR;
+          const auto localLe = localAddr.toLittleEndian();
+          std::memcpy(localSa.l2cap_bdaddr.b, localLe.data(), 6U);
+          if (::bind(fd, reinterpret_cast<const struct sockaddr*>(&localSa), sizeof(localSa)) < 0) {
+            const int err = errno;
+            ::close(fd);
+            return makeError(BluezError::Failed, "L2CAP channel bind failed: " + std::string(std::strerror(err)), err);
+          }
+        }
+
+        struct sockaddr_l2cap remoteSa{};
+        remoteSa.l2cap_len = sizeof(remoteSa);
+        remoteSa.l2cap_family = AF_BLUETOOTH;
+        const auto remoteLe = remoteAddr.toLittleEndian();
+        std::memcpy(remoteSa.l2cap_bdaddr.b, remoteLe.data(), 6U);
+        if (isBle) {
+          remoteSa.l2cap_bdaddr_type = (addressType == AddressType::Random) ? BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC;
+          remoteSa.l2cap_psm = 0;
+          remoteSa.l2cap_cid = cid;
+        } else {
+          remoteSa.l2cap_bdaddr_type = BDADDR_BREDR;
+          remoteSa.l2cap_psm = htole16(psm);
+          remoteSa.l2cap_cid = 0;
+        }
+
+        if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&remoteSa), sizeof(remoteSa)) < 0
+            && errno != EINPROGRESS) {
+          const int err = errno;
+          ::close(fd);
+          return makeError(BluezError::Failed, "L2CAP channel connect failed: " + std::string(std::strerror(err)), err);
+        }
+        return fd;
+      }
+
+      Result<int> openL2capPsmListener(std::uint16_t psm) override {
+        const int fd = ::socket(PF_BLUETOOTH, SOCK_SEQPACKET | SOCK_NONBLOCK, BLUETOOTH_PROTO_L2CAP);
+        if (fd < 0) {
+          const int err = errno;
+          return makeError(BluezError::Failed, "L2CAP listener socket failed: " + std::string(std::strerror(err)), err);
+        }
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+        struct sockaddr_l2cap localSa{};
+        localSa.l2cap_len = sizeof(localSa);
+        localSa.l2cap_family = AF_BLUETOOTH;
+        localSa.l2cap_bdaddr_type = BDADDR_BREDR;
+        localSa.l2cap_psm = htole16(psm);
+        if (::bind(fd, reinterpret_cast<const struct sockaddr*>(&localSa), sizeof(localSa)) < 0) {
+          const int err = errno;
+          ::close(fd);
+          return makeError(BluezError::Failed, "L2CAP listener bind failed: " + std::string(std::strerror(err)), err);
+        }
+        if (::listen(fd, 8) < 0) {
+          const int err = errno;
+          ::close(fd);
+          return makeError(BluezError::Failed, "L2CAP listener listen failed: " + std::string(std::strerror(err)), err);
+        }
+        return fd;
+      }
+
+      Result<int> acceptL2capClient(int listenFd, BdAddr& outRemoteAddr) override {
+        struct sockaddr_l2cap peerSa{};
+        socklen_t peerLen = sizeof(peerSa);
+        const int cfd = ::accept(listenFd, reinterpret_cast<struct sockaddr*>(&peerSa), &peerLen);
+        if (cfd < 0) {
+          const int err = errno;
+          if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
+            return -1;
+          }
+          return makeError(BluezError::Failed, "L2CAP accept failed: " + std::string(std::strerror(err)), err);
+        }
+        std::array<std::uint8_t, 6> le{};
+        std::memcpy(le.data(), peerSa.l2cap_bdaddr.b, 6U);
+        outRemoteAddr = BdAddr::fromLittleEndian(le);
+        const int flags = ::fcntl(cfd, F_GETFL, 0);
+        if (flags >= 0) {
+          (void)::fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+        }
+        (void)::fcntl(cfd, F_SETFD, FD_CLOEXEC);
+        return cfd;
+      }
+
+      Result<bool> checkL2capConnected(int fd) override {
+        int soErr = 0;
+        socklen_t len = sizeof(soErr);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) < 0) {
+          const int err = errno;
+          return makeError(BluezError::ConnectionAttemptFailed, std::strerror(err), err);
+        }
+        if (soErr != 0) {
+          return makeError(BluezError::ConnectionAttemptFailed, std::strerror(soErr), soErr);
+        }
+        struct sockaddr_l2cap peerSa{};
+        socklen_t peerLen = sizeof(peerSa);
+        if (::getpeername(fd, reinterpret_cast<struct sockaddr*>(&peerSa), &peerLen) < 0) {
+          if (errno == ENOTCONN || errno == EINPROGRESS) {
+            return false;
+          }
+          const int err = errno;
+          return makeError(BluezError::ConnectionAttemptFailed, std::strerror(err), err);
+        }
+        return true;
+      }
+
+      Result<std::vector<std::uint8_t>> recvL2capPacket(int fd) override {
+        std::array<std::uint8_t, 4096> buf{};
+        const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+        if (n < 0) {
+          const int err = errno;
+          if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
+            return std::vector<std::uint8_t>{};
+          }
+          if (err == ENOTCONN || err == ECONNRESET || err == EPIPE) {
+            return makeError(BluezError::DoesNotExist, "L2CAP channel disconnected", err);
+          }
+          return makeError(BluezError::Failed, "L2CAP recv failed: " + std::string(std::strerror(err)), err);
+        }
+        if (n == 0) {
+          return makeError(BluezError::DoesNotExist, "L2CAP channel EOF");
+        }
+        return std::vector<std::uint8_t>(buf.begin(), buf.begin() + n);
+      }
+
+      Result<void> sendL2capPacket(int fd, std::span<const std::uint8_t> data) override {
+        if (fd < 0 || data.empty()) {
+          return makeError(BluezError::InvalidArguments, "invalid L2CAP packet send");
+        }
+        const ssize_t n = ::send(fd, data.data(), data.size(), MSG_NOSIGNAL);
+        if (n < 0 || static_cast<std::size_t>(n) != data.size()) {
+          const int err = errno;
+          return makeError(BluezError::Failed, "L2CAP send failed: " + std::string(std::strerror(err)), err);
+        }
+        return {};
+      }
+
+      Result<int> openUinputDevice(const UinputDeviceConfig& cfg) override {
+        const int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+          const int err = errno;
+          return makeError(BluezError::Failed, "open(/dev/uinput) failed: " + std::string(std::strerror(err)), err);
+        }
+
+        if (::ioctl(fd, UI_SET_EVBIT, EV_SYN) < 0 || ::ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0) {
+          const int err = errno;
+          ::close(fd);
+          return makeError(BluezError::Failed, "uinput UI_SET_EVBIT failed: " + std::string(std::strerror(err)), err);
+        }
+        for (const std::uint16_t k : cfg.keyCodes) {
+          if (k <= KEY_MAX) {
+            (void)::ioctl(fd, UI_SET_KEYBIT, static_cast<int>(k));
+          }
+        }
+        if (cfg.hasPointer || !cfg.relCodes.empty()) {
+          (void)::ioctl(fd, UI_SET_EVBIT, EV_REL);
+          for (const std::uint16_t r : cfg.relCodes) {
+            if (r <= REL_MAX) {
+              (void)::ioctl(fd, UI_SET_RELBIT, static_cast<int>(r));
+            }
+          }
+          if (cfg.hasPointer) {
+            (void)::ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_POINTER);
+          }
+        }
+        if (!cfg.phys.empty()) {
+          (void)::ioctl(fd, UI_SET_PHYS, cfg.phys.c_str());
+        }
+        if (!cfg.uniq.empty()) {
+          (void)::ioctl(fd, UI_SET_BSDUNIQ, cfg.uniq.c_str());
+        }
+
+        struct uinput_setup us{};
+        us.id.bustype = BUS_BLUETOOTH;
+        us.id.vendor = (cfg.vendorId != 0U) ? cfg.vendorId : 0x0001U;
+        us.id.product = (cfg.productId != 0U) ? cfg.productId : 0x0001U;
+        us.id.version = (cfg.version != 0U) ? cfg.version : 0x0001U;
+        const std::string devName = cfg.name.empty() ? "Bluetooth HID Device" : cfg.name;
+        const std::size_t nCopy = std::min(devName.size(), sizeof(us.name) - 1U);
+        std::memcpy(us.name, devName.data(), nCopy);
+        us.name[nCopy] = '\0';
+
+        if (::ioctl(fd, UI_DEV_SETUP, &us) < 0 || ::ioctl(fd, UI_DEV_CREATE) < 0) {
+          const int err = errno;
+          ::close(fd);
+          return makeError(
+              BluezError::Failed, "uinput device creation failed: " + std::string(std::strerror(err)), err
+          );
+        }
+        return fd;
+      }
+
+      Result<void> writeUinputEvents(int fd, std::span<const hid::EvdevEvent> events) override {
+        if (fd < 0 || events.empty()) {
+          return {};
+        }
+        struct timeval tv{};
+        (void)::gettimeofday(&tv, nullptr);
+        std::vector<struct input_event> buf;
+        buf.reserve(events.size());
+        for (const auto& ev : events) {
+          struct input_event ie{};
+          ie.time = tv;
+          ie.type = ev.type;
+          ie.code = ev.code;
+          ie.value = ev.value;
+          buf.push_back(ie);
+        }
+        const auto* ptr = reinterpret_cast<const std::uint8_t*>(buf.data());
+        const std::size_t total = buf.size() * sizeof(struct input_event);
+        std::size_t off = 0U;
+        while (off < total) {
+          const ssize_t n = ::write(fd, ptr + off, total - off);
+          if (n < 0) {
+            if (errno == EINTR) {
+              continue;
+            }
+            const int err = errno;
+            return makeError(BluezError::Failed, "uinput write failed: " + std::string(std::strerror(err)), err);
+          }
+          off += static_cast<std::size_t>(n);
+        }
+        return {};
+      }
+
+      void closeUinputDevice(int fd) noexcept override {
+        if (fd >= 0) {
+          (void)::ioctl(fd, UI_DEV_DESTROY);
+          ::close(fd);
+        }
+      }
     };
 #else
     class StubFreeBsdBtSyscalls final : public IFreeBsdBtSyscalls {
@@ -676,6 +949,9 @@ namespace bsdbluezd {
     constexpr std::uint8_t kHelperOpStopAudio = 5U;
     constexpr std::uint8_t kHelperOpSwitchCodec = 6U;
     constexpr std::uint8_t kHelperOpQueryAudioStatus = 7U;
+    constexpr std::uint8_t kHelperOpOpenL2capChannel = 8U;
+    constexpr std::uint8_t kHelperOpOpenL2capListener = 9U;
+    constexpr std::uint8_t kHelperOpOpenUinput = 10U;
 
     volatile std::sig_atomic_t g_helperSigchldFd = -1; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
@@ -767,6 +1043,100 @@ namespace bsdbluezd {
       return true;
     }
 
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    bool sendHelperFdReply(int sockFd, const std::array<std::int32_t, 3>& reply, int passFd) noexcept {
+      struct iovec iov{};
+      iov.iov_base = const_cast<std::int32_t*>(reply.data());
+      iov.iov_len = sizeof(reply);
+
+      alignas(struct cmsghdr) std::array<std::uint8_t, CMSG_SPACE(sizeof(int))> cmsgBuf{};
+      struct msghdr msg{};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      if (passFd >= 0) {
+        msg.msg_control = cmsgBuf.data();
+        msg.msg_controllen = static_cast<socklen_t>(cmsgBuf.size());
+        struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(cmsg), &passFd, sizeof(int));
+      }
+
+      for (;;) {
+        const ssize_t n = ::sendmsg(sockFd, &msg, MSG_NOSIGNAL);
+        if (n < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          return false;
+        }
+        if (n == 0) {
+          return false;
+        }
+        if (static_cast<std::size_t>(n) == sizeof(reply)) {
+          return true;
+        }
+        return writeAllFd(
+            sockFd, reinterpret_cast<const std::uint8_t*>(reply.data()) + n, sizeof(reply) - static_cast<std::size_t>(n)
+        );
+      }
+    }
+
+    bool recvHelperFdReply(int sockFd, std::array<std::int32_t, 3>& reply, int& outFd) noexcept {
+      outFd = -1;
+      struct iovec iov{};
+      iov.iov_base = reply.data();
+      iov.iov_len = sizeof(reply);
+      alignas(struct cmsghdr) std::array<std::uint8_t, CMSG_SPACE(sizeof(int))> cmsgBuf{};
+      struct msghdr msg{};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_control = cmsgBuf.data();
+      msg.msg_controllen = static_cast<socklen_t>(cmsgBuf.size());
+
+      ssize_t n = -1;
+      for (;;) {
+        n = ::recvmsg(sockFd, &msg, 0);
+        if (n < 0 && errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (n <= 0) {
+        return false;
+      }
+      for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET
+            && cmsg->cmsg_type == SCM_RIGHTS
+            && cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+          std::memcpy(&outFd, CMSG_DATA(cmsg), sizeof(int));
+          (void)::fcntl(outFd, F_SETFD, FD_CLOEXEC);
+          break;
+        }
+      }
+      if (static_cast<std::size_t>(n) < sizeof(reply)) {
+        if (!readExactFd(
+                sockFd, reinterpret_cast<std::uint8_t*>(reply.data()) + n, sizeof(reply) - static_cast<std::size_t>(n)
+            )) {
+          if (outFd >= 0) {
+            ::close(outFd);
+            outFd = -1;
+          }
+          return false;
+        }
+      }
+      if (reply[0] == 0 && outFd < 0) {
+        return false;
+      }
+      if (reply[0] != 0 && outFd >= 0) {
+        ::close(outFd);
+        outFd = -1;
+      }
+      return true;
+    }
+#endif
+
     void stopChildAudioProcesses(std::span<HelperAudioChild* const> children, bool verbose) noexcept {
       struct PendingStop {
         HelperAudioChild* child = nullptr;
@@ -798,9 +1168,7 @@ namespace bsdbluezd {
           std::size_t remaining = 0U;
           for (auto& item : pending) {
             struct kevent kev{};
-            EV_SET(
-                &kev, static_cast<uintptr_t>(item.pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr
-            );
+            EV_SET(&kev, static_cast<uintptr_t>(item.pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
             if (::kevent(kq, &kev, 1, nullptr, 0, nullptr) == 0) {
               ++remaining;
             } else {
@@ -838,7 +1206,8 @@ namespace bsdbluezd {
               for (auto& item : pending) {
                 if (!item.exited && item.pid == exitedPid) {
                   int st = 0;
-                  (void)::waitpid(item.pid, &st, WNOHANG);
+                  while (::waitpid(item.pid, &st, 0) < 0 && errno == EINTR) {
+                  }
                   item.exited = true;
                   --remaining;
                   break;
@@ -922,6 +1291,7 @@ namespace bsdbluezd {
         targets[count++] = &session.a2dpChild;
       }
       if (session.hfpChild.pid > 0 && session.hfpChild.addr == addrStr) {
+        // cppcheck-suppress objectIndex
         targets[count++] = &session.hfpChild;
       }
       if (count > 0U) {
@@ -1099,7 +1469,9 @@ namespace bsdbluezd {
           }
           const int fdFlags = ::fcntl(4, F_GETFD, 0);
           if (fdFlags >= 0) {
-            (void)::fcntl(4, F_SETFD, static_cast<int>(static_cast<unsigned>(fdFlags) & ~static_cast<unsigned>(FD_CLOEXEC)));
+            (void)::fcntl(
+                4, F_SETFD, static_cast<int>(static_cast<unsigned>(fdFlags) & ~static_cast<unsigned>(FD_CLOEXEC))
+            );
           }
           if (req.profile == AudioProfile::HfpHf) {
             (void)::unsetenv("BTA2DPD_CTRL_FD");
@@ -1164,7 +1536,9 @@ namespace bsdbluezd {
       if (ctrlPair[0] >= 0) {
         const int fl = ::fcntl(ctrlPair[0], F_GETFL, 0);
         if (fl >= 0) {
-          (void)::fcntl(ctrlPair[0], F_SETFL, static_cast<int>(static_cast<unsigned>(fl) | static_cast<unsigned>(O_NONBLOCK)));
+          (void)::fcntl(
+              ctrlPair[0], F_SETFL, static_cast<int>(static_cast<unsigned>(fl) | static_cast<unsigned>(O_NONBLOCK))
+          );
         }
       }
       child.pid = static_cast<std::int64_t>(pid);
@@ -1321,8 +1695,7 @@ namespace bsdbluezd {
           && child.ctrlFd >= 0) {
         const std::string codecStr = (req.codec == AudioCodec::Sbc) ? "sbc" : "aac";
         const std::string qualStr = audioQualityToString(req.quality);
-        const std::uint32_t rate =
-            (req.sampleRate == 44100U || req.sampleRate == 48000U) ? req.sampleRate : 48000U;
+        const std::uint32_t rate = (req.sampleRate == 44100U || req.sampleRate == 48000U) ? req.sampleRate : 48000U;
         const std::string cmd = "CODEC " + codecStr + " " + qualStr + " " + std::to_string(rate) + "\n";
         std::string reply;
         if (sendChildCtrlCommand(child, cmd, reply, 3000)) {
@@ -1510,14 +1883,14 @@ namespace bsdbluezd {
             a2dpReq.sampleRate = (req.sampleRate != 0U) ? req.sampleRate : 48000U;
             a2dpReq.enableA2dp = true;
             a2dpReq.enableHfp = wantHfp;
-            const auto r =
-                startChildAudioProcess(session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose);
+            const auto r = startChildAudioProcess(
+                session.a2dpChild, adapterId, hciNode, ubtNode, addrStr, a2dpReq, paths, verbose
+            );
             if (r[0] != 0) {
               return r;
             }
           } else {
-            const bool needCodecUpdate =
-                (req.codec != AudioCodec::None && req.codec != session.a2dpChild.codec)
+            const bool needCodecUpdate = (req.codec != AudioCodec::None && req.codec != session.a2dpChild.codec)
                 || req.quality != session.a2dpChild.quality
                 || (req.sampleRate != 0U && req.sampleRate != session.a2dpChild.sampleRate);
             if (needCodecUpdate) {
@@ -1569,9 +1942,8 @@ namespace bsdbluezd {
           } else if (req.codec != AudioCodec::None && req.codec != session.hfpChild.codec) {
             AudioSessionRequest hfpReq = req;
             hfpReq.profile = AudioProfile::HfpHf;
-            const auto r = switchChildAudioCodec(
-                session.hfpChild, adapterId, hciNode, ubtNode, addrStr, hfpReq, paths, verbose
-            );
+            const auto r =
+                switchChildAudioCodec(session.hfpChild, adapterId, hciNode, ubtNode, addrStr, hfpReq, paths, verbose);
             if (r[0] != 0) {
               return r;
             }
@@ -1790,6 +2162,112 @@ namespace bsdbluezd {
               || (addrLen > 0U && !writeAllFd(sockFd, st.addr.data(), addrLen))) {
             break;
           }
+        } else if (op == kHelperOpOpenL2capChannel) {
+          std::array<std::uint8_t, 18> req{};
+          if (!readExactFd(sockFd, req.data(), req.size())) {
+            break;
+          }
+          const BdAddr local = BdAddr::fromLittleEndian(std::span<const std::uint8_t, 6>(req.data(), 6U));
+          const BdAddr remote = BdAddr::fromLittleEndian(std::span<const std::uint8_t, 6>(req.data() + 6U, 6U));
+          const auto addrType = static_cast<AddressType>(req[12]);
+          const bool isBle = (req[13] != 0U);
+          std::uint16_t psm = 0U;
+          std::uint16_t cid = 0U;
+          std::memcpy(&psm, req.data() + 14U, sizeof(psm));
+          std::memcpy(&cid, req.data() + 16U, sizeof(cid));
+          auto r = sys.openL2capChannel(local, remote, addrType, isBle, psm, cid);
+          std::array<std::int32_t, 3> reply{0, 0, 0};
+          int passFd = -1;
+          if (r.has_value()) {
+            passFd = *r;
+          } else {
+            reply[0] = 1;
+            reply[1] = static_cast<std::int32_t>(r.error().code);
+            reply[2] = r.error().errnum;
+          }
+          const bool ok = sendHelperFdReply(sockFd, reply, passFd);
+          if (passFd >= 0) {
+            sys.closeL2capSocket(passFd);
+          }
+          if (!ok) {
+            break;
+          }
+        } else if (op == kHelperOpOpenL2capListener) {
+          std::uint16_t psm = 0U;
+          if (!readExactFd(sockFd, &psm, sizeof(psm))) {
+            break;
+          }
+          auto r = sys.openL2capPsmListener(psm);
+          std::array<std::int32_t, 3> reply{0, 0, 0};
+          int passFd = -1;
+          if (r.has_value()) {
+            passFd = *r;
+          } else {
+            reply[0] = 1;
+            reply[1] = static_cast<std::int32_t>(r.error().code);
+            reply[2] = r.error().errnum;
+          }
+          const bool ok = sendHelperFdReply(sockFd, reply, passFd);
+          if (passFd >= 0) {
+            sys.closeL2capSocket(passFd);
+          }
+          if (!ok) {
+            break;
+          }
+        } else if (op == kHelperOpOpenUinput) {
+          std::array<std::uint8_t, 17> hdr{};
+          if (!readExactFd(sockFd, hdr.data(), hdr.size())) {
+            break;
+          }
+          UinputDeviceConfig cfg;
+          std::memcpy(&cfg.vendorId, hdr.data() + 0U, sizeof(cfg.vendorId));
+          std::memcpy(&cfg.productId, hdr.data() + 2U, sizeof(cfg.productId));
+          std::memcpy(&cfg.version, hdr.data() + 4U, sizeof(cfg.version));
+          cfg.hasPointer = (hdr[6] != 0U);
+          std::uint16_t nameLen = 0U;
+          std::uint16_t physLen = 0U;
+          std::uint16_t uniqLen = 0U;
+          std::uint16_t keyCount = 0U;
+          std::uint16_t relCount = 0U;
+          std::memcpy(&nameLen, hdr.data() + 7U, sizeof(nameLen));
+          std::memcpy(&physLen, hdr.data() + 9U, sizeof(physLen));
+          std::memcpy(&uniqLen, hdr.data() + 11U, sizeof(uniqLen));
+          std::memcpy(&keyCount, hdr.data() + 13U, sizeof(keyCount));
+          std::memcpy(&relCount, hdr.data() + 15U, sizeof(relCount));
+          nameLen = std::min<std::uint16_t>(nameLen, 128U);
+          physLen = std::min<std::uint16_t>(physLen, 128U);
+          uniqLen = std::min<std::uint16_t>(uniqLen, 128U);
+          keyCount = std::min<std::uint16_t>(keyCount, 512U);
+          relCount = std::min<std::uint16_t>(relCount, 32U);
+          cfg.name.resize(nameLen);
+          cfg.phys.resize(physLen);
+          cfg.uniq.resize(uniqLen);
+          cfg.keyCodes.resize(keyCount);
+          cfg.relCodes.resize(relCount);
+          if ((nameLen > 0U && !readExactFd(sockFd, cfg.name.data(), nameLen))
+              || (physLen > 0U && !readExactFd(sockFd, cfg.phys.data(), physLen))
+              || (uniqLen > 0U && !readExactFd(sockFd, cfg.uniq.data(), uniqLen))
+              || (keyCount > 0U && !readExactFd(sockFd, cfg.keyCodes.data(), keyCount * sizeof(std::uint16_t)))
+              || (relCount > 0U && !readExactFd(sockFd, cfg.relCodes.data(), relCount * sizeof(std::uint16_t)))) {
+            break;
+          }
+          auto r = sys.openUinputDevice(cfg);
+          std::array<std::int32_t, 3> reply{0, 0, 0};
+          int passFd = -1;
+          if (r.has_value()) {
+            passFd = *r;
+          } else {
+            reply[0] = 1;
+            reply[1] = static_cast<std::int32_t>(r.error().code);
+            reply[2] = r.error().errnum;
+          }
+          const bool ok = sendHelperFdReply(sockFd, reply, passFd);
+          if (passFd >= 0) {
+            ::close(passFd);
+          }
+          if (!ok) {
+            break;
+          }
         } else {
           break;
         }
@@ -1910,6 +2388,9 @@ namespace bsdbluezd {
     std::ignore = m_sys.writeHciPacket(ad.fd, hci::buildWriteUint8Cmd(hci::kOpWriteInquiryMode, 0x02U));
     // Raise BR/EDR Page Timeout to 10.24s (0x4000 * 0.625ms) best-effort.
     std::ignore = m_sys.writeHciPacket(ad.fd, hci::buildWritePageTimeoutCmd(0x4000U));
+    // Enable BLE host support and LE event mask (legacy events 0x01..0x05 for Netgraph ng_hci_evnt compatibility).
+    std::ignore = m_sys.writeHciPacket(ad.fd, hci::buildWriteLeHostSupportCmd(true, false));
+    std::ignore = m_sys.writeHciPacket(ad.fd, hci::buildLeSetEventMaskCmd(hci::kDefaultLeEventMask));
     return {};
   }
 
@@ -1955,6 +2436,7 @@ namespace bsdbluezd {
         // Raise BR/EDR Page Timeout to 10.24s (0x4000 * 0.625ms) best-effort.
         std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildWritePageTimeoutCmd(0x4000U));
       } else {
+        it->second.leScanEnabled = false;
         for (const auto& [addrKey, lfd] : it->second.l2capHoldFds) {
           closeHoldHandle(lfd);
         }
@@ -1995,6 +2477,11 @@ namespace bsdbluezd {
     if (it == m_openAdapters.end()) {
       return makeError(BluezError::DoesNotExist, "adapter not open");
     }
+    // Pause LE scan defensively first so LE_Set_Scan_Parameters never returns 0x0C (Command Disallowed).
+    std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildLeSetScanEnableCmd(false, false));
+    std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildLeSetScanParametersCmd(true, 0x0060U, 0x0030U));
+    it->second.leScanEnabled =
+        m_sys.writeHciPacket(it->second.fd, hci::buildLeSetScanEnableCmd(true, false)).has_value();
     return m_sys.writeHciPacket(it->second.fd, hci::buildInquiryCmd(8U, 0U));
   }
 
@@ -2003,6 +2490,8 @@ namespace bsdbluezd {
     if (it == m_openAdapters.end()) {
       return makeError(BluezError::DoesNotExist, "adapter not open");
     }
+    it->second.leScanEnabled = false;
+    std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildLeSetScanEnableCmd(false, false));
     return m_sys.writeHciPacket(it->second.fd, hci::buildSimpleCmd(hci::kOpInquiryCancel));
   }
 
@@ -2046,7 +2535,18 @@ namespace bsdbluezd {
     if (it == m_openAdapters.end()) {
       return;
     }
-    releaseL2capHold(it->second, addr.toString());
+    const std::string addrKey = addr.toString();
+    releaseL2capHold(it->second, addrKey);
+    if (std::erase(it->second.pendingLeConnects, addrKey) > 0U && it->second.fd >= 0) {
+      std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildSimpleCmd(hci::kOpLeCreateConnectionCancel));
+      if (m_verbose) {
+        (void)std::fprintf(
+            stderr, "bsdbluezd[%s]: canceled pending LE connection to %s\n", it->second.adapterId.c_str(),
+            addrKey.c_str()
+        );
+        (void)std::fflush(stderr);
+      }
+    }
   }
 
   Result<void> FreeBsdNetgraphBackend::disconnectDevice(std::string_view adapterId, std::uint16_t handle) {
@@ -2082,7 +2582,11 @@ namespace bsdbluezd {
     if (it == m_openAdapters.end()) {
       return makeError(BluezError::DoesNotExist, "adapter not open");
     }
-    return m_sys.writeHciPacket(it->second.fd, pkt);
+    auto res = m_sys.writeHciPacket(it->second.fd, pkt);
+    if (res.has_value() && pkt.size() >= 5U && pkt[0] == hci::kHciPacketCommand && pkt[1] == 0x0CU && pkt[2] == 0x20U) {
+      it->second.leScanEnabled = (pkt[4] != 0U);
+    }
+    return res;
   }
 
   Result<int> FreeBsdNetgraphBackend::prepareForSandbox() {
@@ -2337,10 +2841,16 @@ namespace bsdbluezd {
     if (it == m_openAdapters.end()) {
       return {};
     }
-    // Release any PSM=SDP L2CAP hold socket before libsdp opens its own SDP client channel.
-    releaseL2capHold(it->second, addr.toString());
+    const std::string addrKey = addr.toString();
+    const bool hadHold = it->second.l2capHoldFds.contains(addrKey);
+    // Release any PSM=SDP L2CAP hold socket before libsdp opens its own SDP client channel,
+    // and re-acquire it afterward so the BR/EDR ACL link stays alive until Connect()/audio setup.
+    releaseL2capHold(it->second, addrKey);
+    std::vector<std::string> out;
+    bool queried = false;
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
     if (m_helperFd >= 0) {
+      queried = true;
       const auto localLe = it->second.localAddr.toLittleEndian();
       const auto remoteLe = addr.toLittleEndian();
       std::array<std::uint8_t, 13> req{};
@@ -2348,26 +2858,29 @@ namespace bsdbluezd {
       std::memcpy(req.data() + 1U, localLe.data(), 6U);
       std::memcpy(req.data() + 7U, remoteLe.data(), 6U);
       std::uint32_t count = 0U;
-      if (!writeAllFd(m_helperFd, req.data(), req.size()) || !readExactFd(m_helperFd, &count, sizeof(count))) {
-        return {};
-      }
-      std::vector<std::string> out;
-      out.reserve(std::min<std::uint32_t>(count, 64U));
-      for (std::uint32_t i = 0U; i < count; ++i) {
-        std::uint16_t ulen = 0U;
-        if (!readExactFd(m_helperFd, &ulen, sizeof(ulen))) {
-          break;
+      if (writeAllFd(m_helperFd, req.data(), req.size()) && readExactFd(m_helperFd, &count, sizeof(count))) {
+        out.reserve(std::min<std::uint32_t>(count, 64U));
+        for (std::uint32_t i = 0U; i < count; ++i) {
+          std::uint16_t ulen = 0U;
+          if (!readExactFd(m_helperFd, &ulen, sizeof(ulen))) {
+            break;
+          }
+          std::string u(ulen, '\0');
+          if (ulen > 0U && !readExactFd(m_helperFd, u.data(), ulen)) {
+            break;
+          }
+          out.push_back(std::move(u));
         }
-        std::string u(ulen, '\0');
-        if (ulen > 0U && !readExactFd(m_helperFd, u.data(), ulen)) {
-          break;
-        }
-        out.push_back(std::move(u));
       }
-      return out;
     }
 #endif
-    return m_sys.querySdpUuids(it->second.localAddr, addr);
+    if (!queried) {
+      out = m_sys.querySdpUuids(it->second.localAddr, addr);
+    }
+    if (hadHold) {
+      ensureL2capHold(it->second, addr);
+    }
+    return out;
   }
 
   void FreeBsdNetgraphBackend::stopTrackedAudioProcesses(const BdAddr& addr) noexcept {
@@ -2663,7 +3176,9 @@ namespace bsdbluezd {
 
   std::vector<int> FreeBsdNetgraphBackend::eventFileDescriptors() const {
     std::vector<int> fds;
-    fds.reserve(m_openAdapters.size() + (m_sdpListenFd >= 0 ? 1U : 0U) + m_sdpClientFds.size());
+    fds.reserve(
+        m_openAdapters.size() + (m_sdpListenFd >= 0 ? 1U : 0U) + m_sdpClientFds.size() + m_watchedChannelFds.size()
+    );
     for (const auto& [id, ad] : m_openAdapters) {
       if (ad.fd >= 0) {
         fds.push_back(ad.fd);
@@ -2677,7 +3192,33 @@ namespace bsdbluezd {
         fds.push_back(cfd);
       }
     }
+    for (const auto& [wfd, wantW] : m_watchedChannelFds) {
+      (void)wantW;
+      if (wfd >= 0) {
+        fds.push_back(wfd);
+      }
+    }
     return fds;
+  }
+
+  std::vector<int> FreeBsdNetgraphBackend::writeEventFileDescriptors() const {
+    std::vector<int> fds;
+    for (const auto& [wfd, wantW] : m_watchedChannelFds) {
+      if (wfd >= 0 && wantW) {
+        fds.push_back(wfd);
+      }
+    }
+    return fds;
+  }
+
+  Result<void> FreeBsdNetgraphBackend::processWriteEvents(int fd) {
+    if (const auto it = m_watchedChannelFds.find(fd); it != m_watchedChannelFds.end()) {
+      if (m_channelCallback) {
+        m_channelCallback(fd, false, true);
+      }
+      return {};
+    }
+    return makeError(BluezError::DoesNotExist, "unknown write fd");
   }
 
   Result<void> FreeBsdNetgraphBackend::processEvents(int fd) {
@@ -2686,6 +3227,12 @@ namespace bsdbluezd {
     }
     if (std::ranges::find(m_sdpClientFds, fd) != m_sdpClientFds.end()) {
       return processSdpClientEvents(fd);
+    }
+    if (const auto it = m_watchedChannelFds.find(fd); it != m_watchedChannelFds.end()) {
+      if (m_channelCallback) {
+        m_channelCallback(fd, true, false);
+      }
+      return {};
     }
     std::string adapterId;
     for (const auto& [id, ad] : m_openAdapters) {
@@ -2732,6 +3279,10 @@ namespace bsdbluezd {
               ait->second.handleToAddr.erase(hit);
             }
           }
+        } else if (const auto* lc = std::get_if<hci::EvtLeConnectionComplete>(&*ev); lc != nullptr) {
+          if (const auto ait = m_openAdapters.find(adapterId); ait != m_openAdapters.end()) {
+            std::erase(ait->second.pendingLeConnects, lc->address.toString());
+          }
         }
         if (m_callback) {
           m_callback(adapterId, *ev);
@@ -2742,5 +3293,180 @@ namespace bsdbluezd {
   }
 
   void FreeBsdNetgraphBackend::setEventCallback(HciEventCallback callback) { m_callback = std::move(callback); }
+
+  void FreeBsdNetgraphBackend::setChannelEventCallback(ChannelEventCallback callback) {
+    m_channelCallback = std::move(callback);
+  }
+
+  void FreeBsdNetgraphBackend::watchChannelFd(int fd, bool wantWrite) {
+    if (fd >= 0) {
+      m_watchedChannelFds[fd] = wantWrite;
+    }
+  }
+
+  void FreeBsdNetgraphBackend::unwatchChannelFd(int fd) { m_watchedChannelFds.erase(fd); }
+
+  Result<int> FreeBsdNetgraphBackend::openL2capChannel(
+      std::string_view adapterId, const BdAddr& remoteAddr, AddressType addressType, bool isBle, std::uint16_t psm,
+      std::uint16_t cid
+  ) {
+    auto it = m_openAdapters.find(std::string(adapterId));
+    if (it == m_openAdapters.end()) {
+      return makeError(BluezError::DoesNotExist, "adapter not open");
+    }
+    const std::string remoteStr = remoteAddr.toString();
+    if (isBle && cid == ble::kL2capCidAtt && it->second.fd >= 0 && it->second.leScanEnabled) {
+      // Pause active LE scanning so the controller permits creating an LE ACL link cleanly.
+      std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildLeSetScanEnableCmd(false, false));
+      it->second.leScanEnabled = false;
+    }
+    if (m_verbose) {
+      (void)std::fprintf(
+          stderr, "bsdbluezd[%s]: openL2capChannel peer=%s type=%s ble=%d psm=0x%04x cid=0x%04x\n",
+          it->second.adapterId.c_str(), remoteStr.c_str(), addressType == AddressType::Random ? "random" : "public",
+          isBle ? 1 : 0, static_cast<unsigned>(psm), static_cast<unsigned>(cid)
+      );
+      (void)std::fflush(stderr);
+    }
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    if (m_helperFd >= 0) {
+      const auto localLe = it->second.localAddr.toLittleEndian();
+      const auto remoteLe = remoteAddr.toLittleEndian();
+      std::array<std::uint8_t, 19> req{};
+      req[0] = kHelperOpOpenL2capChannel;
+      std::memcpy(req.data() + 1U, localLe.data(), 6U);
+      std::memcpy(req.data() + 7U, remoteLe.data(), 6U);
+      req[13] = static_cast<std::uint8_t>(addressType);
+      req[14] = isBle ? 1U : 0U;
+      std::memcpy(req.data() + 15U, &psm, sizeof(psm));
+      std::memcpy(req.data() + 17U, &cid, sizeof(cid));
+      std::array<std::int32_t, 3> reply{};
+      int newFd = -1;
+      if (!writeAllFd(m_helperFd, req.data(), req.size()) || !recvHelperFdReply(m_helperFd, reply, newFd)) {
+        return makeError(BluezError::Failed, "L2CAP helper channel IPC failed", EIO);
+      }
+      if (reply[0] == 0) {
+        if (isBle
+            && cid == ble::kL2capCidAtt
+            && std::ranges::find(it->second.pendingLeConnects, remoteStr) == it->second.pendingLeConnects.end()) {
+          it->second.pendingLeConnects.push_back(remoteStr);
+        }
+        return newFd;
+      }
+      if (m_verbose) {
+        (void)std::fprintf(
+            stderr, "bsdbluezd[%s]: openL2capChannel failed peer=%s cid=0x%04x err=%s\n", it->second.adapterId.c_str(),
+            remoteStr.c_str(), static_cast<unsigned>(cid), std::strerror(reply[2])
+        );
+        (void)std::fflush(stderr);
+      }
+      return makeError(
+          static_cast<BluezError>(reply[1]), "L2CAP channel failed: " + std::string(std::strerror(reply[2])), reply[2]
+      );
+    }
+#endif
+    auto res = m_sys.openL2capChannel(it->second.localAddr, remoteAddr, addressType, isBle, psm, cid);
+    if (res.has_value()
+        && isBle
+        && cid == ble::kL2capCidAtt
+        && std::ranges::find(it->second.pendingLeConnects, remoteStr) == it->second.pendingLeConnects.end()) {
+      it->second.pendingLeConnects.push_back(remoteStr);
+    } else if (!res.has_value() && m_verbose) {
+      (void)std::fprintf(
+          stderr, "bsdbluezd[%s]: openL2capChannel failed peer=%s cid=0x%04x msg=%s\n", it->second.adapterId.c_str(),
+          remoteStr.c_str(), static_cast<unsigned>(cid), res.error().message.c_str()
+      );
+      (void)std::fflush(stderr);
+    }
+    return res;
+  }
+
+  Result<int> FreeBsdNetgraphBackend::openL2capPsmListener(std::uint16_t psm) {
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    if (m_helperFd >= 0) {
+      std::array<std::uint8_t, 3> req{};
+      req[0] = kHelperOpOpenL2capListener;
+      std::memcpy(req.data() + 1U, &psm, sizeof(psm));
+      std::array<std::int32_t, 3> reply{};
+      int listenFd = -1;
+      if (!writeAllFd(m_helperFd, req.data(), req.size()) || !recvHelperFdReply(m_helperFd, reply, listenFd)) {
+        return makeError(BluezError::Failed, "L2CAP helper listener IPC failed", EIO);
+      }
+      if (reply[0] == 0) {
+        return listenFd;
+      }
+      return makeError(
+          static_cast<BluezError>(reply[1]), "L2CAP listener failed: " + std::string(std::strerror(reply[2])), reply[2]
+      );
+    }
+#endif
+    return m_sys.openL2capPsmListener(psm);
+  }
+
+  Result<int> FreeBsdNetgraphBackend::acceptL2capClient(int listenFd, BdAddr& outRemoteAddr) {
+    return m_sys.acceptL2capClient(listenFd, outRemoteAddr);
+  }
+
+  Result<bool> FreeBsdNetgraphBackend::checkL2capConnected(int fd) { return m_sys.checkL2capConnected(fd); }
+
+  Result<std::vector<std::uint8_t>> FreeBsdNetgraphBackend::recvL2capPacket(int fd) {
+    return m_sys.recvL2capPacket(fd);
+  }
+
+  Result<void> FreeBsdNetgraphBackend::sendL2capPacket(int fd, std::span<const std::uint8_t> data) {
+    return m_sys.sendL2capPacket(fd, data);
+  }
+
+  void FreeBsdNetgraphBackend::closeChannelFd(int fd) {
+    unwatchChannelFd(fd);
+    m_sys.closeL2capSocket(fd);
+  }
+
+  Result<int> FreeBsdNetgraphBackend::openUinputDevice(const UinputDeviceConfig& cfg) {
+#if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
+    if (m_helperFd >= 0) {
+      const auto nameLen = static_cast<std::uint16_t>(std::min<std::size_t>(cfg.name.size(), 128U));
+      const auto physLen = static_cast<std::uint16_t>(std::min<std::size_t>(cfg.phys.size(), 128U));
+      const auto uniqLen = static_cast<std::uint16_t>(std::min<std::size_t>(cfg.uniq.size(), 128U));
+      const auto keyCount = static_cast<std::uint16_t>(std::min<std::size_t>(cfg.keyCodes.size(), 512U));
+      const auto relCount = static_cast<std::uint16_t>(std::min<std::size_t>(cfg.relCodes.size(), 32U));
+      std::array<std::uint8_t, 18> hdr{};
+      hdr[0] = kHelperOpOpenUinput;
+      std::memcpy(hdr.data() + 1U, &cfg.vendorId, sizeof(cfg.vendorId));
+      std::memcpy(hdr.data() + 3U, &cfg.productId, sizeof(cfg.productId));
+      std::memcpy(hdr.data() + 5U, &cfg.version, sizeof(cfg.version));
+      hdr[7] = cfg.hasPointer ? 1U : 0U;
+      std::memcpy(hdr.data() + 8U, &nameLen, sizeof(nameLen));
+      std::memcpy(hdr.data() + 10U, &physLen, sizeof(physLen));
+      std::memcpy(hdr.data() + 12U, &uniqLen, sizeof(uniqLen));
+      std::memcpy(hdr.data() + 14U, &keyCount, sizeof(keyCount));
+      std::memcpy(hdr.data() + 16U, &relCount, sizeof(relCount));
+      std::array<std::int32_t, 3> reply{};
+      int ufd = -1;
+      if (!writeAllFd(m_helperFd, hdr.data(), hdr.size())
+          || (nameLen > 0U && !writeAllFd(m_helperFd, cfg.name.data(), nameLen))
+          || (physLen > 0U && !writeAllFd(m_helperFd, cfg.phys.data(), physLen))
+          || (uniqLen > 0U && !writeAllFd(m_helperFd, cfg.uniq.data(), uniqLen))
+          || (keyCount > 0U && !writeAllFd(m_helperFd, cfg.keyCodes.data(), keyCount * sizeof(std::uint16_t)))
+          || (relCount > 0U && !writeAllFd(m_helperFd, cfg.relCodes.data(), relCount * sizeof(std::uint16_t)))
+          || !recvHelperFdReply(m_helperFd, reply, ufd)) {
+        return makeError(BluezError::Failed, "uinput helper IPC failed", EIO);
+      }
+      if (reply[0] == 0) {
+        return ufd;
+      }
+      return makeError(
+          static_cast<BluezError>(reply[1]), "uinput open failed: " + std::string(std::strerror(reply[2])), reply[2]
+      );
+    }
+#endif
+    return m_sys.openUinputDevice(cfg);
+  }
+
+  Result<void> FreeBsdNetgraphBackend::writeUinputEvents(int fd, std::span<const hid::EvdevEvent> events) {
+    return m_sys.writeUinputEvents(fd, events);
+  }
+
+  void FreeBsdNetgraphBackend::closeUinputDevice(int fd) { m_sys.closeUinputDevice(fd); }
 
 } // namespace bsdbluezd

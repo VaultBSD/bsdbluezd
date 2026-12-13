@@ -23,10 +23,21 @@ int main() {
   {
     std::ofstream kf(keysPath);
     kf << "bdaddr 6c:12:70:1e:f8:90 00112233445566778899aabbccddeeff\n";
+    kf << "bdaddr 00:11:22:33:44:55 00112233445566778899aabbccddeeff\n";
   }
   {
     std::ofstream cf(confPath);
     cf << "device {\n"
+          "  bdaddr 00:01:02:03:04:05;\n"
+          "  name \"Dummy\";\n"
+          "  key nokey;\n"
+          "}\n"
+          "device {\n"
+          "  bdaddr 00:11:22:33:44:55;\n"
+          "  name \"Dummy\";\n"
+          "  key 0x00112233445566778899aabbccddeeff;\n"
+          "}\n"
+          "device {\n"
           "  bdaddr 6c:12:70:1e:f8:90;\n"
           "  name \"AirPods Pro 2\";\n"
           "}\n"
@@ -77,6 +88,23 @@ int main() {
   dev.hasLinkKey = true;
   dev.linkKeyType = 4U;
   dev.linkKey = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  dev.transport = DeviceTransport::Dual;
+  dev.vendorIdSource = 2U;
+  dev.vendorId = 0x046DU;
+  dev.productId = 0xB01EU;
+  dev.productVersion = 0x0104U;
+  dev.hidControlPsm = 0x0015U;
+  dev.hidInterruptPsm = 0x0017U;
+  dev.hidBootDevice = true;
+  dev.hidReportMap = {0x05U, 0x01U, 0x09U, 0x02U, 0xC0U};
+  dev.hasLtk = true;
+  dev.ltk = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+  dev.ltkEdiv = 0x2468U;
+  dev.ltkRand = 0x1122334455667788ULL;
+  dev.ltkAuthenticated = true;
+  dev.ltkKeySize = 16U;
+  dev.hasIrk = true;
+  dev.irk = {0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 
   TEST_CHECK(store.saveDevice(adapterAddr, dev).has_value());
 
@@ -112,6 +140,12 @@ int main() {
       TEST_CHECK(d.alias == "Sony Headphones");
       TEST_CHECK(d.paired && d.bonded && d.trusted && d.wakeAllowed);
       TEST_CHECK(d.hasLinkKey && d.linkKey == dev.linkKey);
+      TEST_CHECK(d.transport == DeviceTransport::Dual);
+      TEST_CHECK(d.vendorIdSource == 2U && d.vendorId == 0x046DU && d.productId == 0xB01EU);
+      TEST_CHECK(d.productVersion == 0x0104U && d.hidControlPsm == 0x0015U && d.hidInterruptPsm == 0x0017U);
+      TEST_CHECK(d.hidBootDevice && d.hidReportMap == dev.hidReportMap);
+      TEST_CHECK(d.hasLtk && d.ltk == dev.ltk && d.ltkEdiv == 0x2468U && d.ltkRand == 0x1122334455667788ULL);
+      TEST_CHECK(d.ltkAuthenticated && d.ltkKeySize == 16U && d.hasIrk && d.irk == dev.irk);
     } else if (d.address == *BdAddr::parse("AA:BB:CC:DD:EE:22")) {
       TEST_CHECK(d.alias == "AA:BB:CC:DD:EE:22");
       TEST_CHECK(d.hasLinkKey);

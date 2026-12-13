@@ -76,10 +76,12 @@ namespace bsdbluez::applet {
     std::string path;                                ///< D-Bus object path ("/org/bluez/hci0/dev_...").
     std::string adapterPath;                         ///< Owning adapter D-Bus path.
     std::string address;                             ///< Remote Bluetooth address.
+    std::string addressType;                         ///< Remote Bluetooth address type ("public" or "random").
     std::string name;                                ///< Advertised remote name.
     std::string alias;                               ///< Display alias falling back to name/address.
     std::string icon;                                ///< Freedesktop/BlueZ icon name hint.
     std::uint32_t deviceClass = 0U;                  ///< 24-bit Class of Device bitfield.
+    std::uint16_t appearance = 0U;                   ///< 16-bit GAP Appearance value.
     bool paired = false;                             ///< Link key / LTK bonded with adapter.
     bool bonded = false;                             ///< Persistent bond flag.
     bool trusted = false;                            ///< Auto-connect / incoming connection trust.
@@ -379,11 +381,49 @@ namespace bsdbluez::applet {
 
   /// @brief Map a device snapshot's icon hint or Class of Device to a standard freedesktop icon name.
   /// @param bluezIcon BlueZ Icon property string (may be empty).
+  /// @brief Resolve freedesktop icon theme name for a Device1 snapshot.
+  /// @param bluezIcon BlueZ Icon property string.
   /// @param deviceClass 24-bit Class of Device bitfield.
+  /// @param appearance 16-bit GAP Appearance value.
+  /// @param uuids Advertised or resolved service UUIDs.
   /// @return Non-empty freedesktop icon name string.
-  export [[nodiscard]] std::string iconNameForDevice(std::string_view bluezIcon, std::uint32_t deviceClass) {
+  export [[nodiscard]] std::string iconNameForDevice(
+      std::string_view bluezIcon, std::uint32_t deviceClass, std::uint16_t appearance = 0U,
+      const std::vector<std::string>& uuids = {}
+  ) {
     if (!bluezIcon.empty()) {
       return std::string(bluezIcon);
+    }
+    if (appearance != 0U) {
+      const auto category = static_cast<std::uint16_t>(appearance >> 6U);
+      if (category == 0x0FU) {
+        switch (appearance) {
+        case 0x03C1U:
+          return "input-keyboard";
+        case 0x03C2U:
+          return "input-mouse";
+        case 0x03C3U:
+        case 0x03C4U:
+          return "input-gaming";
+        case 0x03C5U:
+        case 0x03C6U:
+        case 0x03C7U:
+        case 0x03C8U:
+        case 0x03C9U:
+          return "input-tablet";
+        default:
+          return "input-keyboard";
+        }
+      }
+      if (category == 0x01U) {
+        return "phone";
+      }
+      if (category == 0x02U) {
+        return "computer";
+      }
+      if (category == 0x21U || category == 0x25U) {
+        return "audio-headphones";
+      }
     }
     const std::uint32_t major = (deviceClass >> 8U) & 0x1FU;
     const std::uint32_t minor = (deviceClass >> 2U) & 0x3FU;
@@ -403,6 +443,14 @@ namespace bsdbluez::applet {
       }
       return "input-gaming";
     default:
+      for (const auto& u : uuids) {
+        if (u.starts_with("00001812-") || u.starts_with("00001124-")) {
+          return "input-keyboard";
+        }
+        if (u.starts_with("0000110b-") || u.starts_with("0000111e-")) {
+          return "audio-headphones";
+        }
+      }
       return "bluetooth";
     }
   }
@@ -450,7 +498,11 @@ namespace bsdbluez::applet {
     if (dev.paired || dev.bonded) {
       return 1;
     }
-    if (!dev.alias.empty() || !dev.name.empty()) {
+    const std::string& label = !dev.alias.empty() ? dev.alias : dev.name;
+    const bool hasReadableName = !label.empty() && !std::ranges::equal(label, dev.address, [](char a, char b) {
+      return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+    });
+    if (hasReadableName) {
       return 2;
     }
     return 3;

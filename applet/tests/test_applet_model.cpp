@@ -211,6 +211,16 @@ namespace {
     CHECK(iconNameForDevice("", (0x05U << 8U) | (0x20U << 2U)) == "input-mouse");
     CHECK(iconNameForDevice("", (0x05U << 8U) | (0x01U << 2U)) == "input-gaming");
     CHECK(iconNameForDevice("", 0x1FU << 8U) == "bluetooth");
+    CHECK(iconNameForDevice("", 0U, 0x03C1U) == "input-keyboard");
+    CHECK(iconNameForDevice("", 0U, 0x03C2U) == "input-mouse");
+    CHECK(iconNameForDevice("", 0U, 0x03C4U) == "input-gaming");
+    CHECK(iconNameForDevice("", 0U, 0x03C9U) == "input-tablet");
+    CHECK(iconNameForDevice("", 0U, 0x03C0U) == "input-keyboard");
+    CHECK(iconNameForDevice("", 0U, 0x0040U) == "phone");
+    CHECK(iconNameForDevice("", 0U, 0x0080U) == "computer");
+    CHECK(iconNameForDevice("", 0U, 0x0841U) == "audio-headphones");
+    CHECK(iconNameForDevice("", 0U, 0U, {"00001812-0000-1000-8000-00805f9b34fb"}) == "input-keyboard");
+    CHECK(iconNameForDevice("", 0U, 0U, {"0000110b-0000-1000-8000-00805f9b34fb"}) == "audio-headphones");
 
     CHECK(trayIconName(TrayVisualState::Unavailable) == "bluetooth-offline");
     CHECK(trayIconName(TrayVisualState::Disabled) == "bluetooth-disabled");
@@ -520,6 +530,50 @@ namespace {
     CHECK(devRowOff != nullptr);
     CHECK(devRowOff->children[0].children[2].toggleState == 1);
     CHECK(!devRowOff->children[1].enabled);
+
+    // Named generic devices sort ahead of unnamed raw-MAC BLE advertisements in availableDevices.
+    AppletStateModel sortModel;
+    sortModel.setAdapters({hci10});
+    DeviceSnapshot rawMacDev{
+        .path = "/org/bluez/hci10/dev_40_28_45_AD_69_1B",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "40:28:45:AD:69:1B",
+        .name = "40:28:45:AD:69:1B",
+        .alias = "40:28:45:AD:69:1B",
+    };
+    DeviceSnapshot rawMacLowerDev{
+        .path = "/org/bluez/hci10/dev_AA_BB_CC_DD_EE_01",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "AA:BB:CC:DD:EE:01",
+        .name = "aa:bb:cc:dd:ee:01",
+        .alias = "aa:bb:cc:dd:ee:01",
+    };
+    DeviceSnapshot namedDev{
+        .path = "/org/bluez/hci10/dev_D4_36_14_C8_66_2C",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "D4:36:14:C8:66:2C",
+        .name = "Logi M650",
+        .alias = "Logi M650",
+    };
+    DeviceSnapshot pairedRawDev{
+        .path = "/org/bluez/hci10/dev_11_22_33_44_55_99",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "11:22:33:44:55:99",
+        .name = "11:22:33:44:55:99",
+        .alias = "11:22:33:44:55:99",
+        .paired = true,
+    };
+    CHECK(deviceCategoryRank(pairedRawDev) == 1);
+    CHECK(deviceCategoryRank(namedDev) == 2);
+    CHECK(deviceCategoryRank(rawMacDev) == 3);
+    CHECK(deviceCategoryRank(rawMacLowerDev) == 3);
+    sortModel.setDevices({rawMacDev, rawMacLowerDev, namedDev, pairedRawDev});
+    const auto availSorted = sortModel.availableDevices();
+    CHECK(availSorted.size() == 4U);
+    CHECK(availSorted[0].path == pairedRawDev.path);
+    CHECK(availSorted[1].path == namedDev.path);
+    CHECK(availSorted[2].path == rawMacDev.path);
+    CHECK(availSorted[3].path == rawMacLowerDev.path);
   }
 
 } // namespace

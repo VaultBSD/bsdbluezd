@@ -45,10 +45,20 @@ namespace bsdbluezd::hci {
   inline constexpr std::uint16_t kOpWriteInquiryMode = 0x0C45;
   inline constexpr std::uint16_t kOpReadSimplePairingMode = 0x0C55;
   inline constexpr std::uint16_t kOpWriteSimplePairingMode = 0x0C56;
+  inline constexpr std::uint16_t kOpWriteLeHostSupport = 0x0C6D;
+  inline constexpr std::uint16_t kOpReadLeHostSupport = 0x0C6C;
   inline constexpr std::uint16_t kOpReadSecureConnectionsHostSupport = 0x0C79;
   inline constexpr std::uint16_t kOpWriteSecureConnectionsHostSupport = 0x0C7A;
   inline constexpr std::uint16_t kOpReadBdAddr = 0x1009;
   inline constexpr std::uint16_t kOpReadRssi = 0x1405;
+  inline constexpr std::uint16_t kOpLeSetEventMask = 0x2001;
+  inline constexpr std::uint16_t kOpLeSetScanParameters = 0x200B;
+  inline constexpr std::uint16_t kOpLeSetScanEnable = 0x200C;
+  inline constexpr std::uint16_t kOpLeCreateConnection = 0x200D;
+  inline constexpr std::uint16_t kOpLeCreateConnectionCancel = 0x200E;
+  inline constexpr std::uint16_t kOpLeEnableEncryption = 0x2019;
+  inline constexpr std::uint16_t kOpLeLongTermKeyRequestReply = 0x201A;
+  inline constexpr std::uint16_t kOpLeLongTermKeyRequestNegReply = 0x201B;
 
   // HCI Event Codes
   inline constexpr std::uint8_t kEvtInquiryComplete = 0x01;
@@ -71,6 +81,18 @@ namespace bsdbluezd::hci {
   inline constexpr std::uint8_t kEvtUserPasskeyRequest = 0x34;
   inline constexpr std::uint8_t kEvtSimplePairingComplete = 0x36;
   inline constexpr std::uint8_t kEvtUserPasskeyNotification = 0x3B;
+  inline constexpr std::uint8_t kEvtLeMeta = 0x3E;
+
+  inline constexpr std::uint8_t kLeSubEvtConnectionComplete = 0x01;
+  inline constexpr std::uint8_t kLeSubEvtAdvertisingReport = 0x02;
+  inline constexpr std::uint8_t kLeSubEvtConnectionUpdateComplete = 0x03;
+  inline constexpr std::uint8_t kLeSubEvtReadRemoteFeaturesComplete = 0x04;
+  inline constexpr std::uint8_t kLeSubEvtLongTermKeyRequest = 0x05;
+  inline constexpr std::uint8_t kLeSubEvtEnhancedConnectionComplete = 0x0A;
+  inline constexpr std::uint8_t kLeSubEvtExtendedAdvertisingReport = 0x0D;
+
+  /// Default LE event mask covering only subevents 0x01..0x05 so FreeBSD ng_hci_evnt receives legacy/basic events.
+  inline constexpr std::uint64_t kDefaultLeEventMask = 0x000000000000001FULL;
 
   /// @brief HCI link_type for synchronous SCO audio links.
   inline constexpr std::uint8_t kLinkTypeSco = 0x00;
@@ -84,6 +106,9 @@ namespace bsdbluezd::hci {
     std::vector<std::string> serviceUuids;
     std::optional<std::int8_t> txPower;
     std::optional<std::uint16_t> appearance;
+    std::optional<std::uint8_t> flags;
+    std::optional<std::uint16_t> manufacturerId;
+    std::vector<std::uint8_t> manufacturerData;
   };
 
   struct EvtInquiryComplete {
@@ -191,11 +216,41 @@ namespace bsdbluezd::hci {
     BdAddr address{};
   };
 
+  struct EvtLeConnectionComplete {
+    std::uint8_t status = 0;
+    std::uint16_t handle = 0;
+    std::uint8_t role = 0;
+    AddressType peerAddressType = AddressType::Public;
+    BdAddr address{};
+    std::uint16_t interval = 0;
+    std::uint16_t latency = 0;
+    std::uint16_t supervisionTimeout = 0;
+  };
+
+  struct LeAdvertisingReportItem {
+    std::uint8_t eventType = 0;
+    AddressType addressType = AddressType::Public;
+    BdAddr address{};
+    std::vector<std::uint8_t> data;
+    std::optional<std::int8_t> rssi;
+  };
+
+  struct EvtLeAdvertisingReport {
+    std::vector<LeAdvertisingReportItem> reports;
+  };
+
+  struct EvtLeLongTermKeyRequest {
+    std::uint16_t handle = 0;
+    std::uint64_t randomNumber = 0;
+    std::uint16_t encryptedDiversifier = 0;
+  };
+
   using DecodedHciEvent = std::variant<
       EvtInquiryComplete, EvtInquiryResult, EvtRemoteNameComplete, EvtConnectionComplete, EvtDisconnectionComplete,
       EvtAuthenticationComplete, EvtEncryptionChange, EvtCommandComplete, EvtCommandStatus, EvtPinCodeRequest,
       EvtLinkKeyRequest, EvtLinkKeyNotification, EvtIoCapabilityRequest, EvtIoCapabilityResponse,
-      EvtUserConfirmationRequest, EvtUserPasskeyRequest, EvtUserPasskeyNotification, EvtSimplePairingComplete>;
+      EvtUserConfirmationRequest, EvtUserPasskeyRequest, EvtUserPasskeyNotification, EvtSimplePairingComplete,
+      EvtLeConnectionComplete, EvtLeAdvertisingReport, EvtLeLongTermKeyRequest>;
 
   // Command builders (packet type 0x01 + opcode + length + params)
   [[nodiscard]] std::vector<std::uint8_t> buildInquiryCmd(std::uint8_t length128s, std::uint8_t numResponses);
@@ -218,11 +273,31 @@ namespace bsdbluezd::hci {
   [[nodiscard]] std::vector<std::uint8_t>
   buildLinkKeyReplyCmd(const BdAddr& addr, std::span<const std::uint8_t, 16> key);
 
+  // Pure BLE command builders
+  [[nodiscard]] std::vector<std::uint8_t> buildWriteLeHostSupportCmd(bool leSupported, bool simultaneous = false);
+  [[nodiscard]] std::vector<std::uint8_t> buildLeSetEventMaskCmd(std::uint64_t mask = kDefaultLeEventMask);
+  [[nodiscard]] std::vector<std::uint8_t> buildLeSetScanParametersCmd(
+      bool active = true, std::uint16_t interval = 0x0060, std::uint16_t window = 0x0030,
+      std::uint8_t ownAddrType = 0x00, std::uint8_t filterPolicy = 0x00
+  );
+  [[nodiscard]] std::vector<std::uint8_t> buildLeSetScanEnableCmd(bool enable, bool filterDuplicates = false);
+  [[nodiscard]] std::vector<std::uint8_t> buildLeEnableEncryptionCmd(
+      std::uint16_t handle, std::uint64_t randomNumber, std::uint16_t ediv, const std::array<std::uint8_t, 16>& ltk
+  );
+  [[nodiscard]] std::vector<std::uint8_t>
+  buildLeLtkReplyCmd(std::uint16_t handle, const std::array<std::uint8_t, 16>& ltk);
+  [[nodiscard]] std::vector<std::uint8_t> buildLeLtkNegReplyCmd(std::uint16_t handle);
+
   // Pure decoders
   [[nodiscard]] EirData parseEirData(std::span<const std::uint8_t> raw);
   [[nodiscard]] std::optional<DecodedHciEvent> decodeHciEvent(std::span<const std::uint8_t> packet);
   [[nodiscard]] std::string_view iconForClassOfDevice(std::uint32_t cod) noexcept;
+  [[nodiscard]] std::string_view iconForAppearance(std::uint16_t appearance) noexcept;
+  [[nodiscard]] std::string_view inferDeviceIcon(
+      std::uint32_t cod, std::uint16_t appearance, std::span<const std::string> uuids, std::string_view name
+  ) noexcept;
   [[nodiscard]] std::uint8_t capabilityToIoCap(AgentCapability cap) noexcept;
+  [[nodiscard]] std::uint8_t capabilityToSmpIoCap(AgentCapability cap) noexcept;
   [[nodiscard]] BluezError mapHciStatusToBluezError(std::uint8_t hciStatus) noexcept;
 
 } // namespace bsdbluezd::hci

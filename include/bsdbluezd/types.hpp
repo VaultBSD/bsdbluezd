@@ -76,6 +76,13 @@ namespace bsdbluezd {
     Random,
   };
 
+  enum class DeviceTransport : std::uint8_t {
+    Auto = 0,
+    BrEdr,
+    Le,
+    Dual,
+  };
+
   enum class AudioProfile : std::uint8_t {
     Off = 0,
     A2dpSink,
@@ -101,6 +108,8 @@ namespace bsdbluezd {
   [[nodiscard]] const char* powerStateToString(PowerState state) noexcept;
   [[nodiscard]] std::optional<AgentCapability> parseAgentCapability(std::string_view cap) noexcept;
   [[nodiscard]] const char* addressTypeToString(AddressType type) noexcept;
+  [[nodiscard]] const char* deviceTransportToString(DeviceTransport transport) noexcept;
+  [[nodiscard]] std::optional<DeviceTransport> parseDeviceTransport(std::string_view text) noexcept;
   [[nodiscard]] const char* audioProfileToString(AudioProfile profile) noexcept;
   [[nodiscard]] std::optional<AudioProfile> parseAudioProfile(std::string_view text) noexcept;
   [[nodiscard]] const char* audioCodecToString(AudioCodec codec) noexcept;
@@ -212,6 +221,23 @@ namespace bsdbluezd {
     bool hasLinkKey = false;
     std::uint8_t linkKeyType = 0;
     std::uint8_t ioCapability = 0;
+    DeviceTransport transport = DeviceTransport::Auto;
+    bool hasLtk = false;
+    std::array<std::uint8_t, 16> ltk{};
+    std::uint16_t ltkEdiv = 0;
+    std::uint64_t ltkRand = 0;
+    bool ltkAuthenticated = false;
+    std::uint8_t ltkKeySize = 16;
+    bool hasIrk = false;
+    std::array<std::uint8_t, 16> irk{};
+    std::uint16_t vendorIdSource = 0;
+    std::uint16_t vendorId = 0;
+    std::uint16_t productId = 0;
+    std::uint16_t productVersion = 0;
+    std::uint16_t hidControlPsm = 0x0011U;
+    std::uint16_t hidInterruptPsm = 0x0013U;
+    bool hidBootDevice = false;
+    std::vector<std::uint8_t> hidReportMap;
 
     bool operator==(const DeviceState&) const = default;
   };

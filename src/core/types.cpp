@@ -170,6 +170,36 @@ namespace bsdbluezd {
     return "public";
   }
 
+  const char* deviceTransportToString(DeviceTransport transport) noexcept {
+    switch (transport) {
+    case DeviceTransport::Auto:
+      return "auto";
+    case DeviceTransport::BrEdr:
+      return "bredr";
+    case DeviceTransport::Le:
+      return "le";
+    case DeviceTransport::Dual:
+      return "dual";
+    }
+    return "auto";
+  }
+
+  std::optional<DeviceTransport> parseDeviceTransport(std::string_view text) noexcept {
+    if (text == "auto") {
+      return DeviceTransport::Auto;
+    }
+    if (text == "bredr") {
+      return DeviceTransport::BrEdr;
+    }
+    if (text == "le") {
+      return DeviceTransport::Le;
+    }
+    if (text == "dual") {
+      return DeviceTransport::Dual;
+    }
+    return std::nullopt;
+  }
+
   const char* audioProfileToString(AudioProfile profile) noexcept {
     switch (profile) {
     case AudioProfile::Off:

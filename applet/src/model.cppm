@@ -588,7 +588,7 @@ namespace bsdbluez::applet {
           MenuNode row{
               .id = rowId,
               .label = std::move(label),
-              .iconName = iconNameForDevice(d.icon, d.deviceClass),
+              .iconName = iconNameForDevice(d.icon, d.deviceClass, d.appearance, d.uuids),
               .childrenDisplay = "submenu",
               .children = std::move(rowChildren),
           };
@@ -640,7 +640,7 @@ namespace bsdbluez::applet {
                 MenuNode{
                     .id = rowId,
                     .label = std::move(label),
-                    .iconName = iconNameForDevice(d.icon, d.deviceClass),
+                    .iconName = iconNameForDevice(d.icon, d.deviceClass, d.appearance, d.uuids),
                     .enabled = hasAdapter,
                     .childrenDisplay = "submenu",
                     .children = {std::move(connNode), std::move(forgetNode)},
@@ -652,7 +652,7 @@ namespace bsdbluez::applet {
                 MenuNode{
                     .id = rowId,
                     .label = "Connect: " + label,
-                    .iconName = iconNameForDevice(d.icon, d.deviceClass),
+                    .iconName = iconNameForDevice(d.icon, d.deviceClass, d.appearance, d.uuids),
                     .enabled = powered,
                     .actionKind = MenuActionKind::ConnectDevice,
                     .targetPath = d.path,

@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 #pragma once
 
+#include "bsdbluezd/ble_protocol.hpp"
 #include "bsdbluezd/hci_protocol.hpp"
+#include "bsdbluezd/hid_report.hpp"
 #include "bsdbluezd/interfaces.hpp"
 #include "bsdbluezd/types.hpp"
 #include "core/agent_registry.hpp"
@@ -9,11 +11,13 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -37,9 +41,12 @@ namespace bsdbluezd {
         IAdapterBackend& backend, IDeviceStore& store, AgentRegistry& agents, IAgentClient& agentClient,
         IEventNotifier& notifier, ManagerOptions opts = {}
     );
+    ~BluetoothManager();
 
     BluetoothManager(const BluetoothManager&) = delete;
     BluetoothManager& operator=(const BluetoothManager&) = delete;
+    BluetoothManager(BluetoothManager&&) = delete;
+    BluetoothManager& operator=(BluetoothManager&&) = delete;
 
     [[nodiscard]] Result<void> initialize(std::uint64_t nowMs);
     [[nodiscard]] Result<void> syncAdapters(std::uint64_t nowMs);
@@ -100,6 +107,7 @@ namespace bsdbluezd {
       std::string devicePath;
       BdAddr addr{};
       bool isPair = false;
+      bool wantConnect = false;
       std::uint8_t retryCount = 0;
       std::uint64_t notBeforeMs = 0;
     };
@@ -109,6 +117,7 @@ namespace bsdbluezd {
       std::string devicePath;
       BdAddr addr{};
       bool isPair = false;
+      bool wantConnect = false;
     };
 
     struct AdapterEntry {
@@ -117,7 +126,75 @@ namespace bsdbluezd {
       std::map<std::string, DiscoveryFilter> senderFilters;
       bool inquiryCancelPending = false;
       std::uint64_t inquiryCancelDeadlineMs = 0;
+      bool leCancelPending = false;
+      std::uint64_t leCancelDeadlineMs = 0;
       std::vector<DeferredConnect> deferredConnects;
+      std::vector<std::pair<BdAddr, std::uint8_t>> pendingRemoteNameQueue;
+      bool remoteNameInFlight = false;
+    };
+
+    struct HidBleSession {
+      enum class Mode : std::uint8_t {
+        None = 0,
+        Ble,
+        ClassicSdp,
+        ClassicHid,
+      };
+      Mode mode = Mode::None;
+      std::string devicePath;
+      std::string adapterId;
+      BdAddr address{};
+      AddressType addressType = AddressType::Public;
+      bool wantPair = false;
+      bool wantConnect = false;
+      bool leAclConnected = false;
+
+      // BLE ATT & SMP channels
+      int attFd = -1;
+      bool attConnected = false;
+      int smpFd = -1;
+      bool smpConnected = false;
+      bool triedSavedLtk = false;
+      bool agentPromptInFlight = false;
+      std::optional<ble::SmpInitiatorSession> smp;
+      std::optional<ble::GattHogpClient> gatt;
+
+      // Classic SDP & HID channels
+      int sdpFd = -1;
+      bool sdpConnected = false;
+      std::uint16_t sdpTid = 1U;
+      std::uint16_t sdpQueryUuid = 0x1124U;
+      std::vector<std::uint8_t> sdpAttrAccum;
+      int ctrlFd = -1;
+      bool ctrlConnected = false;
+      int intrFd = -1;
+      bool intrConnected = false;
+
+      // Shared HID report parser + virtual evdev device
+      std::optional<hid::HidReportSession> reportSession;
+      int uinputFd = -1;
+    };
+
+    struct SessionActions {
+      struct OpenBleSmpAction {
+        std::string adapterId;
+        std::string devicePath;
+        BdAddr address{};
+        AddressType addressType = AddressType::Public;
+      };
+
+      std::vector<std::pair<int, std::vector<std::uint8_t>>> sendPackets;
+      std::vector<std::pair<int, bool>> watchFds;
+      std::vector<int> unwatchAndCloseFds;
+      std::vector<std::pair<std::string, std::uint16_t>> disconnectHandles;
+      std::vector<std::pair<std::string, std::vector<std::uint8_t>>> hciCommands;
+      std::optional<OpenBleSmpAction> openBleSmp;
+      std::vector<std::tuple<std::string, BdAddr, PairingRequest, AgentRegistration, std::shared_ptr<HidBleSession>>>
+          agentPrompts;
+      std::vector<int> closeUinputFds;
+      std::vector<std::pair<int, std::vector<hid::EvdevEvent>>> uinputWrites;
+      std::vector<ManagerEvent> events;
+      std::vector<std::pair<CompletionCallback, Result<void>>> callbacks;
     };
 
     struct AudioSessionStart {
@@ -146,8 +223,11 @@ namespace bsdbluezd {
         AdapterEntry& adapter, std::uint64_t nowMs, std::vector<ManagerEvent>& events, bool& needStopDiscovery
     );
     static void enqueueDeferredConnectLocked(AdapterEntry& adapter, DeferredConnect item);
-    static void
-    collectReadyDeferredConnectsLocked(AdapterEntry& adapter, std::uint64_t nowMs, std::vector<ReadyConnect>& out);
+    [[nodiscard]] bool hasBlockingBleConnectLocked(
+        AdapterEntry& adapter, std::string_view targetDevicePath, SessionActions& sessActions,
+        std::vector<std::pair<std::string, BdAddr>>& cancelTargets
+    );
+    void collectReadyDeferredConnectsLocked(AdapterEntry& adapter, std::uint64_t nowMs, std::vector<ReadyConnect>& out);
     void executeReadyConnects(const std::vector<ReadyConnect>& readyConnects);
     void eraseDeferredConnectLocked(std::string_view devPath);
     void clearInquiryCancelAndCollectLocked(std::string_view adapterId, std::vector<ReadyConnect>& out);
@@ -162,13 +242,39 @@ namespace bsdbluezd {
 
     void
     onInquiryEntryLocked(AdapterEntry& adapter, const hci::DiscoveryEntry& entry, std::vector<ManagerEvent>& events);
+    void onLeAdvReportLocked(
+        AdapterEntry& adapter, const hci::LeAdvertisingReportItem& item, std::vector<ManagerEvent>& events,
+        std::optional<std::pair<std::string, BdAddr>>& autoReconnectTarget
+    );
     void onConnectionCompleteLocked(
         AdapterEntry& adapter, const hci::EvtConnectionComplete& ev, std::vector<ManagerEvent>& events,
-        std::vector<CompletionCallback>& callbacks
+        std::vector<CompletionCallback>& callbacks, std::optional<DeviceState>& classicHidStart
     );
     void onDisconnectionCompleteLocked(
         AdapterEntry& adapter, const hci::EvtDisconnectionComplete& ev, std::vector<ManagerEvent>& events,
-        std::vector<CompletionCallback>& callbacks, std::optional<BdAddr>& stoppedAudioAddr
+        std::vector<CompletionCallback>& callbacks, std::optional<BdAddr>& stoppedAudioAddr, SessionActions& sessActions
+    );
+    void ensureHidListeners();
+    void handleChannelEvent(int fd, bool readable, bool writable);
+    void executeSessionActions(SessionActions& actions);
+    [[nodiscard]] ble::SmpConfig makeBleSmpConfigLocked(
+        const AdapterState& adapter, const BdAddr& peerAddr, AddressType peerAddrType, const std::string& devPath
+    ) const;
+    void teardownDeviceSessionLocked(std::string_view devPath, SessionActions& actions);
+    [[nodiscard]] Result<void>
+    startBleTransport(std::string_view adapterId, const DeviceState& dev, bool wantPair, bool wantConnect);
+    [[nodiscard]] Result<void>
+    startClassicHidSession(std::string_view adapterId, const DeviceState& dev, bool allowSdp = true);
+    void processSmpActionsLocked(
+        const std::shared_ptr<HidBleSession>& sess, DeviceState& dev, const AdapterState& adapter,
+        SessionActions& actions
+    );
+    void processGattActionsLocked(
+        const std::shared_ptr<HidBleSession>& sess, DeviceState& dev, const AdapterState& adapter,
+        SessionActions& actions
+    );
+    void ensureSessionUinputLocked(
+        const std::shared_ptr<HidBleSession>& sess, const DeviceState& dev, SessionActions& actions
     );
 
     IAdapterBackend& m_backend;
@@ -184,6 +290,13 @@ namespace bsdbluezd {
     std::map<std::string, DeviceState> m_devicesByPath; // key: "/org/bluez/hciN/dev_..."
     std::unordered_map<std::string, std::vector<PendingOp>> m_pendingOps;
     std::set<std::string> m_pendingSspDevices;
+    std::map<std::string, std::shared_ptr<HidBleSession>> m_sessionsByPath;
+    std::unordered_map<int, std::string> m_fdToDevicePath;
+    std::unordered_map<std::string, BdAddr> m_rpaToIdentityByAdapter; // key: adapterPath + "|" + rpaStr
+    std::unordered_map<std::string, BdAddr> m_activeBleAddrByPath;    // key: devPath -> current RPA or addr
+    std::unordered_map<std::string, std::uint64_t> m_autoReconnectNextMs;
+    int m_hidCtrlListenFd = -1;
+    int m_hidIntrListenFd = -1;
     std::uint64_t m_lastNowMs = 0;
   };
 

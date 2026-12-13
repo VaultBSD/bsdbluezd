@@ -10,15 +10,16 @@ A modern C++23 FreeBSD Bluetooth daemon (**`bsdbluezd`**) implementing the **`or
 
 - **Wire / Protocol (`libbsdbluezd_wire`)**
   - `BdAddr`, UUID normalization (16/32/128-bit Bluetooth Base UUID), CoD-to-icon mapping, safe UTF-8 validation.
-  - Pure span-based HCI command builders, event decoders (Inquiry, Extended Inquiry Result, Inquiry Result with RSSI, Connection/Disconnection, Authentication, Link Key, SSP/IO Capability, Remote Name Request), and EIR parser (`parseEirData`).
+  - Pure span-based HCI command builders, event decoders (Inquiry, Extended Inquiry Result, Inquiry Result with RSSI, Connection/Disconnection, Authentication, Link Key, SSP/IO Capability, Remote Name Request, LE Advertising Report / Connection Complete / LTK Request), and EIR parser (`parseEirData`).
+  - BLE SMP initiator (`JustWorks`, `Passkey`, `NumericComparison`, LESC P-256 + Legacy, IRK/LTK key distribution) and ATT/GATT HoGP client (`ble_protocol`), plus Classic/BLE HID Report Descriptor parser & virtual Linux/FreeBSD `evdev` event translator (`hid_report`).
   - `/etc/bluetooth/hcsecd.conf` parser importing legacy paired device names and link keys.
 - **Core State & Security Boundaries (`libbsdbluezd_core`)**
-  - `BluetoothManager` state machine orchestrating adapters, multi-client discovery sessions, device lifecycle, battery state updates, async connect/pair tracking, and hotplug reconciliation.
+  - `BluetoothManager` state machine orchestrating adapters, multi-client discovery sessions, device lifecycle, per-adapter serialized `LE_Create_Connection` / `Inquiry_Cancel`, Classic HID & BLE HoGP/SMP sessions, virtual `uinput` injection, battery state updates, async connect/pair tracking, and hotplug reconciliation.
   - `AgentRegistry` managing registered `org.bluez.Agent1` and `org.bluez.Profile1` endpoints with automatic cleanup on `NameOwnerChanged`.
-  - `FileDeviceStore` persisting adapter aliases and device records via `openat(2)` / `O_NOFOLLOW` / `0600` / `mkdirat(2)` / `renameat(2)` atomic writes, immune to symlink traversal.
+  - `FileDeviceStore` persisting adapter aliases and device records via `openat(2)` / `O_NOFOLLOW` / `0600` / `mkdirat(2)` / `renameat(2)` atomic writes with `CAP_FTRUNCATE | CAP_SEEK`, immune to symlink traversal.
   - `config` INI + CLI11 (`CLI::App`) option parser with strict validation and fail-closed system-bus checks.
 - **Platform (`libbsdbluezd_platform`)**
-  - `FreeBsdNetgraphBackend` (`IAdapterBackend` over `IFreeBsdBtSyscalls`) for Netgraph HCI (`ubtNhci`) enumeration, `bt_devopen`/`bt_devfilter`/`bt_devreq`, and `libsdp` UUID discovery.
+  - `FreeBsdNetgraphBackend` (`IAdapterBackend` over `IFreeBsdBtSyscalls`) for Netgraph HCI (`ubtNhci`) enumeration, `bt_devopen`/`bt_devfilter`/`bt_devreq`, L2CAP channels & PSM listeners, `uinput` devices, child audio daemon supervision (`bta2dpd`/`bthfpd`), and `libsdp` UUID discovery.
   - `DevdMonitor` tracking `devd(8)` SEQPACKET hotplug events (`ubt*`).
   - `Sandbox` entering FreeBSD Capsicum capability mode (`cap_enter(2)`, `cap_rights_limit(2)`) with `libcasper` `system.pwd` and `system.grp` workers pre-spawned before capability confinement.
   - Single-threaded `kqueue(2)` / `poll(2)` daemon event loop cleanly decoupled from `libdbus` locking.
@@ -142,18 +143,13 @@ The FreeBSD ports (`comms/bsdbluezd` and `comms/bsdbluez-applet`) now live in th
 
 | Check | Result |
 | --- | --- |
-| Code Quality (`tools/check_quality.sh`: `clang-format`, `clang-tidy`, `clangd`) | `0` errors, `0` warnings across all `45` C++23 / C++20 module files |
-| Security Static Scans (`tools/check_security.sh` on Fedora 44 / Clang 22.1.8) | `0` issues across `31` `src/` + `applet/src/` files (`clang-tidy` CERT/analyzer), Clang Static Analyzer `--analyze`, and `cppcheck` (`17` `src/` + `14` `applet/src/` files) |
-| Strict Doxygen (`doxygen Doxyfile` on Fedora 44) | Passed with `WARN_AS_ERROR = YES` (`0` warnings/errors) |
-| Daemon LLVM Coverage (`tools/check_coverage.sh`, Clang 23.1.5) | `10/10` tests pass; **95.22%** lines (`5613/5895`), **99.68%** functions (`310/311`), **94.04%** regions (`3723/3959`) |
-| Applet LLVM Coverage (`tools/check_applet_coverage.sh`, Clang 23.1.5) | `13/13` non-benchmark tests pass; **96.67%** lines (`2845/2943`), **92.34%** functions (`241/261`), **94.33%** regions (`1415/1500`), **83.30%** branches (`888/1066`) |
-| Sanitizers (`tools/run_sanitizers.sh`, Clang 23.1.5) | `14/14` Meson tests pass under ASan+UBSan (`0` leaks/errors); `11/11` non-Qt tests pass under TSan (`--no-suite qt` with `setarch -R`, `0` races); MSan builds `test_msan_wire` + `test_applet_model` cleanly and `test_msan_wire` passes |
-| LibFuzzer (`FUZZ_SECONDS=5 ./tools/run_fuzzers.sh`, ASan+UBSan) | **2,344,713** total runs across 3 harnesses (`fuzz_hci_eir` `1,847,569`, `fuzz_hcsecd_config` `475,444`, `fuzz_applet_parsers` `21,700`), `0` crashes, leaks, or UB |
-| Valgrind Memcheck (Fedora 44 / Valgrind 3.27.1) | **0 errors, 0 definite/indirect leaks** across all `9` daemon test binaries and `test_applet_model` (`2,690` allocs/frees, `377,950` bytes) |
-| Valgrind Callgrind / Massif (Fedora 44 / Valgrind 3.27.1) | Daemon `bench_profile` (50k iters): `200,092,391 Ir`, `80.89 KiB` (`82,832 B`) peak heap; Applet `bench_applet --quick` (59 cases): `997,042,045 Ir`, `6.609 MiB` peak heap (snapshot 77) |
-| Release Benchmarks (`-O2`, Clang 23.1.5) | `bench_profile` **7.05 ms** for 50,000 iterations (**141.0 ns/iter**); `bench_applet --quick` all `59` cases pass (`types::parseAppletArgs` `2064.1 ns/iter`, `types::isValidObjectPath` `19.3 ns/iter`, `model::tooltipBody` `241.0 ns/iter`, `ui::MainWindow::renderModel(20)` `933.3 us/iter`) |
-| FreeBSD 15.1 (`flowx13`, Clang 19.1.7 + Qt 6.11.3) | `14/14` Meson tests passing against `cli11 2.7.2` |
-| Physical Hardware E2E (`ubt0hci` `B0:60:88:AE:1B:C1`) | Verified Capsicum `STAT=SC` + Casper `system.pwd`/`system.grp`, `/etc/bluetooth/hcsecd.conf` AirPods Pro 2 (`6C:12:70:1E:F8:90`) import, live `Discoverable` & `Powered` toggling in `hccontrol read_scan_enable`, `StartDiscovery`/`StopDiscovery`, `AgentManager1`, and live `bsdbluez-applet` `SNI` (`/StatusNotifierItem`), `DBusMenu` (`/MenuBar`), `AirPods Pro 2`, `Discovering=true`, and clean `Quit` exit `0` |
+| Code Quality (`tools/check_quality.sh`: `clang-format`, `clang-tidy`, `clangd`) | `0` errors, `0` warnings across all `49` C++23 / C++20 module files |
+| Security Static Scans (`tools/check_security.sh`, Clang 23.1.5) | `0` issues across all `34` `src/` + `applet/src/` files (`clang-tidy` CERT/analyzer) and Clang Static Analyzer `--analyze` |
+| Daemon LLVM Coverage (`tools/check_coverage.sh`, Clang 23.1.5) | `11/11` tests pass; **95.04%** lines (`13263/13955`), **99.03%** functions, **94.17%** regions |
+| Applet LLVM Coverage (`tools/check_applet_coverage.sh`, Clang 23.1.5) | `14/14` non-benchmark tests pass; **95.14%** lines (`4013/4218`), **93.33%** functions, **91.95%** regions |
+| Sanitizers (`tools/run_sanitizers.sh`, Clang 23.1.5) | `15/15` Meson tests pass under ASan+UBSan (`0` leaks/errors); `12/12` non-Qt tests pass under TSan (`--no-suite qt`, `0` races); MSan builds `test_msan_wire` + `test_applet_model` cleanly |
+| FreeBSD 15.2 (`flowx13`, Clang 21.1.8 + Valgrind 3.27.1) | `15/15` Meson tests pass; Valgrind Memcheck/Callgrind/Massif pass with `0` errors / `0` definite leaks across daemon and applet suites |
+| Physical Hardware E2E (`ubt0hci` `B0:60:88:AE:1B:C1`) | Verified first-attempt scan, pairing, Capsicum `/var/db/bsdbluezd` persistence, and live functionality with AirPods Pro 2 (`6C:12:70:1E:F8:90`), Logi M650 (`D4:36:14:C8:66:2D`), and Keychron K3 Max (`C5:19:CA:52:83:DF`) via `bsdbluez-applet` |
 
 ## License
 

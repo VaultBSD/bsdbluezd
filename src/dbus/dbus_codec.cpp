@@ -298,6 +298,26 @@ namespace bsdbluezd::dbus {
       return PropertyValue::fromStringArray(dev.uuids);
     }
     if (name == "Modalias") {
+      if (!dev.modalias.empty()) {
+        return PropertyValue::fromString(dev.modalias);
+      }
+      if (dev.vendorId != 0U) {
+        static constexpr std::array<char, 16> kHex = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                                      '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
+        auto pushU16Hex = [&](std::string& s, std::uint16_t v) {
+          s.push_back(kHex[(static_cast<unsigned>(v) >> 12U) & 0x0FU]);
+          s.push_back(kHex[(static_cast<unsigned>(v) >> 8U) & 0x0FU]);
+          s.push_back(kHex[(static_cast<unsigned>(v) >> 4U) & 0x0FU]);
+          s.push_back(kHex[static_cast<unsigned>(v) & 0x0FU]);
+        };
+        std::string mod = "bluetooth:v";
+        pushU16Hex(mod, dev.vendorId);
+        mod.push_back('p');
+        pushU16Hex(mod, dev.productId);
+        mod.push_back('d');
+        pushU16Hex(mod, dev.productVersion);
+        return PropertyValue::fromString(std::move(mod));
+      }
       return PropertyValue::fromString(dev.modalias);
     }
     if (name == "Adapter") {
@@ -403,7 +423,7 @@ namespace bsdbluezd::dbus {
       if (std::string_view(name) == "Icon" && dev.icon.empty()) {
         continue;
       }
-      if (std::string_view(name) == "Modalias" && dev.modalias.empty()) {
+      if (std::string_view(name) == "Modalias" && dev.modalias.empty() && dev.vendorId == 0U) {
         continue;
       }
       const auto val = getDevicePropertyValue(dev, name);

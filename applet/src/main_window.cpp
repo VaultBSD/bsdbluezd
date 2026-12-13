@@ -17,6 +17,7 @@ module;
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QIcon>
 #include <QLabel>
 #include <QLayoutItem>
@@ -41,6 +42,8 @@ module;
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -332,11 +335,59 @@ namespace bsdbluez::applet {
     (void)std::fflush(stderr);
   }
 
+  namespace {
+
+    [[nodiscard]] QString buildDeviceMetaText(const DeviceSnapshot& device) {
+      QStringList metaParts;
+      if (!device.address.empty()) {
+        metaParts.append(QString::fromStdString(sanitizeDisplayText(device.address, 32U)));
+      }
+      if (device.connected) {
+        metaParts.append(QString::fromUtf8("Connected"));
+      } else if (device.paired || device.bonded) {
+        metaParts.append(QString::fromUtf8("Paired"));
+      } else {
+        metaParts.append(QString::fromUtf8("New"));
+      }
+      if (const auto bat = formatBatteryLabel(device.batteryPct); !bat.empty()) {
+        metaParts.append(QString::fromUtf8("Battery: ") + QString::fromStdString(bat));
+      }
+      if (const auto rssi = formatRssiLabel(device.rssi); !rssi.empty()) {
+        metaParts.append(QString::fromStdString(rssi));
+      }
+      return metaParts.join(QString::fromUtf8("  ·  "));
+    }
+
+    [[nodiscard]] QString computeAudioSignature(const DeviceSnapshot& device) {
+      if (!device.connected || device.availableAudioProfiles.empty()) {
+        return {};
+      }
+      QString sig = QString::fromStdString(device.activeAudioProfile)
+          + QChar::fromLatin1('|')
+          + QString::fromStdString(device.activeAudioCodec)
+          + QChar::fromLatin1('|')
+          + QString::fromStdString(device.audioQuality)
+          + QChar::fromLatin1('|');
+      for (const auto& p : device.availableAudioProfiles) {
+        sig += QString::fromStdString(p) + QChar::fromLatin1(',');
+      }
+      sig += QChar::fromLatin1('|');
+      for (const auto& c : device.availableAudioCodecs) {
+        sig += QString::fromStdString(c) + QChar::fromLatin1(',');
+      }
+      return sig;
+    }
+
+  } // namespace
+
   DeviceRowWidget::DeviceRowWidget(const DeviceSnapshot& device, QWidget* parent)
       : QFrame(parent), m_adapterPath(QString::fromStdString(device.adapterPath)),
         m_devicePath(QString::fromStdString(device.path)),
-        m_iconThemeName(QString::fromStdString(iconNameForDevice(device.icon, device.deviceClass))),
-        m_connected(device.connected), m_iconLabel(new QLabel(this)) {
+        m_iconThemeName(
+            QString::fromStdString(iconNameForDevice(device.icon, device.deviceClass, device.appearance, device.uuids))
+        ),
+        m_connected(device.connected), m_iconLabel(new QLabel(this)), m_titleLabel(new QLabel(this)),
+        m_metaLabel(new QLabel(this)), m_textCol(new QVBoxLayout()), m_primaryBtn(new QPushButton(this)) {
     setFrameShape(QFrame::StyledPanel);
     setObjectName(QString::fromUtf8("DeviceRowWidget"));
 
@@ -348,134 +399,23 @@ namespace bsdbluez::applet {
     m_iconLabel->setFixedSize(28, 28);
     row->addWidget(m_iconLabel);
 
-    auto* textCol = new QVBoxLayout();
-    textCol->setContentsMargins(0, 0, 0, 0);
-    textCol->setSpacing(2);
+    m_textCol->setContentsMargins(0, 0, 0, 0);
+    m_textCol->setSpacing(2);
 
-    auto* titleLabel = new QLabel(QString::fromStdString(displayNameForDevice(device)), this);
-    titleLabel->setTextFormat(Qt::PlainText);
-    QFont titleFont = titleLabel->font();
+    m_titleLabel->setTextFormat(Qt::PlainText);
+    QFont titleFont = m_titleLabel->font();
     titleFont.setBold(true);
-    titleLabel->setFont(titleFont);
-    textCol->addWidget(titleLabel);
+    m_titleLabel->setFont(titleFont);
+    m_textCol->addWidget(m_titleLabel);
 
-    QStringList metaParts;
-    if (!device.address.empty()) {
-      metaParts.append(QString::fromStdString(sanitizeDisplayText(device.address, 32U)));
-    }
-    if (device.connected) {
-      metaParts.append(QString::fromUtf8("Connected"));
-    } else if (device.paired || device.bonded) {
-      metaParts.append(QString::fromUtf8("Paired"));
-    } else {
-      metaParts.append(QString::fromUtf8("New"));
-    }
-    if (const auto bat = formatBatteryLabel(device.batteryPct); !bat.empty()) {
-      metaParts.append(QString::fromUtf8("Battery: ") + QString::fromStdString(bat));
-    }
-    if (const auto rssi = formatRssiLabel(device.rssi); !rssi.empty()) {
-      metaParts.append(QString::fromStdString(rssi));
-    }
-
-    m_metaLabel = new QLabel(metaParts.join(QString::fromUtf8("  ·  ")), this);
     m_metaLabel->setTextFormat(Qt::PlainText);
-    textCol->addWidget(m_metaLabel);
+    m_textCol->addWidget(m_metaLabel);
 
-    if (device.connected && !device.availableAudioProfiles.empty()) {
-      m_updatingAudioControls = true;
-      auto* audioRow = new QHBoxLayout();
-      audioRow->setContentsMargins(0, 4, 0, 0);
-      audioRow->setSpacing(6);
+    row->addLayout(m_textCol, 1);
 
-      m_profileCombo = new QComboBox(this);
-      m_profileCombo->setToolTip(QString::fromUtf8("Bluetooth audio profile"));
-      for (const auto& prof : device.availableAudioProfiles) {
-        m_profileCombo->addItem(QString::fromStdString(audioProfileLabel(prof)), QString::fromStdString(prof));
-      }
-      if (!device.activeAudioProfile.empty()) {
-        const int idx = m_profileCombo->findData(QString::fromStdString(device.activeAudioProfile));
-        if (idx >= 0) {
-          m_profileCombo->setCurrentIndex(idx);
-        }
-      }
-      connect(m_profileCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
-        if (m_updatingAudioControls || m_profileCombo == nullptr || idx < 0) {
-          return;
-        }
-        const QString prof = m_profileCombo->itemData(idx).toString();
-        if (!prof.isEmpty()) {
-          Q_EMIT audioProfileRequested(m_devicePath, prof);
-        }
-      });
-      audioRow->addWidget(m_profileCombo);
-
-      m_codecCombo = new QComboBox(this);
-      m_codecCombo->setToolTip(QString::fromUtf8("Bluetooth audio codec and quality"));
-      const std::string curQuality = device.audioQuality.empty() ? std::string("high") : device.audioQuality;
-      if (device.activeAudioProfile == "a2dp_sink") {
-        for (const auto& codec : device.availableAudioCodecs) {
-          for (const std::string_view qual : {"high", "medium", "low"}) {
-            std::string data = codec;
-            data.push_back(':');
-            data.append(qual);
-            m_codecCombo->addItem(QString::fromStdString(audioCodecLabel(codec, qual)), QString::fromStdString(data));
-          }
-        }
-        if (!device.activeAudioCodec.empty()) {
-          std::string sel = device.activeAudioCodec;
-          sel.push_back(':');
-          sel.append(curQuality);
-          const int idx = m_codecCombo->findData(QString::fromStdString(sel));
-          if (idx >= 0) {
-            m_codecCombo->setCurrentIndex(idx);
-          }
-        }
-      } else if (device.activeAudioProfile == "hfp_hf") {
-        for (const auto& codec : device.availableAudioCodecs) {
-          std::string data = codec;
-          data.push_back(':');
-          data.append(curQuality);
-          m_codecCombo->addItem(QString::fromStdString(audioCodecLabel(codec)), QString::fromStdString(data));
-        }
-        if (!device.activeAudioCodec.empty()) {
-          std::string sel = device.activeAudioCodec;
-          sel.push_back(':');
-          sel.append(curQuality);
-          const int idx = m_codecCombo->findData(QString::fromStdString(sel));
-          if (idx >= 0) {
-            m_codecCombo->setCurrentIndex(idx);
-          }
-        }
-      }
-      if (device.activeAudioProfile == "off" || m_codecCombo->count() == 0) {
-        m_codecCombo->setEnabled(false);
-        m_codecCombo->setVisible(false);
-      }
-      connect(m_codecCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
-        if (m_updatingAudioControls || m_codecCombo == nullptr || idx < 0) {
-          return;
-        }
-        const QString data = m_codecCombo->itemData(idx).toString();
-        const qsizetype sep = data.indexOf(QChar::fromLatin1(':'));
-        const QString codec = (sep >= 0) ? data.left(sep) : data;
-        const QString quality = (sep >= 0) ? data.mid(sep + 1) : QString{};
-        if (!codec.isEmpty()) {
-          Q_EMIT audioCodecRequested(m_devicePath, codec, quality);
-        }
-      });
-      audioRow->addWidget(m_codecCombo);
-      audioRow->addStretch(1);
-      textCol->addLayout(audioRow);
-      m_updatingAudioControls = false;
-    }
-
-    row->addLayout(textCol, 1);
-
-    m_primaryBtn =
-        new QPushButton(device.connected ? QString::fromUtf8("Disconnect") : QString::fromUtf8("Connect"), this);
-    connect(m_primaryBtn, &QPushButton::clicked, this, [this, connected = device.connected] {
+    connect(m_primaryBtn, &QPushButton::clicked, this, [this] {
       const QString devPath = m_devicePath;
-      if (connected) {
+      if (m_connected) {
         Q_EMIT disconnectRequested(devPath);
       } else {
         Q_EMIT connectRequested(devPath);
@@ -492,7 +432,149 @@ namespace bsdbluez::applet {
     });
     row->addWidget(m_forgetBtn);
 
-    refreshTheme();
+    updateDevice(device, false);
+  }
+
+  void DeviceRowWidget::rebuildAudioControls(const DeviceSnapshot& device) {
+    const QString sig = computeAudioSignature(device);
+    if (sig == m_audioSignature) {
+      return;
+    }
+    m_audioSignature = sig;
+    m_profileCombo = nullptr;
+    m_codecCombo = nullptr;
+    if (m_audioContainer != nullptr) {
+      m_textCol->removeWidget(m_audioContainer);
+      m_audioContainer->hide();
+      m_audioContainer->deleteLater();
+      m_audioContainer = nullptr;
+    }
+    if (sig.isEmpty()) {
+      return;
+    }
+
+    m_updatingAudioControls = true;
+    m_audioContainer = new QWidget(this);
+    auto* audioRow = new QHBoxLayout(m_audioContainer);
+    audioRow->setContentsMargins(0, 4, 0, 0);
+    audioRow->setSpacing(6);
+
+    m_profileCombo = new QComboBox(m_audioContainer);
+    m_profileCombo->setToolTip(QString::fromUtf8("Bluetooth audio profile"));
+    for (const auto& prof : device.availableAudioProfiles) {
+      m_profileCombo->addItem(QString::fromStdString(audioProfileLabel(prof)), QString::fromStdString(prof));
+    }
+    if (!device.activeAudioProfile.empty()) {
+      const int idx = m_profileCombo->findData(QString::fromStdString(device.activeAudioProfile));
+      if (idx >= 0) {
+        m_profileCombo->setCurrentIndex(idx);
+      }
+    }
+    connect(m_profileCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+      if (m_updatingAudioControls || m_profileCombo == nullptr || idx < 0) {
+        return;
+      }
+      const QString prof = m_profileCombo->itemData(idx).toString();
+      if (!prof.isEmpty()) {
+        Q_EMIT audioProfileRequested(m_devicePath, prof);
+      }
+    });
+    audioRow->addWidget(m_profileCombo);
+
+    m_codecCombo = new QComboBox(m_audioContainer);
+    m_codecCombo->setToolTip(QString::fromUtf8("Bluetooth audio codec and quality"));
+    const std::string curQuality = device.audioQuality.empty() ? std::string("high") : device.audioQuality;
+    if (device.activeAudioProfile == "a2dp_sink") {
+      for (const auto& codec : device.availableAudioCodecs) {
+        for (const std::string_view qual : {"high", "medium", "low"}) {
+          std::string data = codec;
+          data.push_back(':');
+          data.append(qual);
+          m_codecCombo->addItem(QString::fromStdString(audioCodecLabel(codec, qual)), QString::fromStdString(data));
+        }
+      }
+      if (!device.activeAudioCodec.empty()) {
+        std::string sel = device.activeAudioCodec;
+        sel.push_back(':');
+        sel.append(curQuality);
+        const int idx = m_codecCombo->findData(QString::fromStdString(sel));
+        if (idx >= 0) {
+          m_codecCombo->setCurrentIndex(idx);
+        }
+      }
+    } else if (device.activeAudioProfile == "hfp_hf") {
+      for (const auto& codec : device.availableAudioCodecs) {
+        std::string data = codec;
+        data.push_back(':');
+        data.append(curQuality);
+        m_codecCombo->addItem(QString::fromStdString(audioCodecLabel(codec)), QString::fromStdString(data));
+      }
+      if (!device.activeAudioCodec.empty()) {
+        std::string sel = device.activeAudioCodec;
+        sel.push_back(':');
+        sel.append(curQuality);
+        const int idx = m_codecCombo->findData(QString::fromStdString(sel));
+        if (idx >= 0) {
+          m_codecCombo->setCurrentIndex(idx);
+        }
+      }
+    }
+    if (device.activeAudioProfile == "off" || m_codecCombo->count() == 0) {
+      m_codecCombo->setEnabled(false);
+      m_codecCombo->setVisible(false);
+    }
+    connect(m_codecCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+      if (m_updatingAudioControls || m_codecCombo == nullptr || idx < 0) {
+        return;
+      }
+      const QString data = m_codecCombo->itemData(idx).toString();
+      const qsizetype sep = data.indexOf(QChar::fromLatin1(':'));
+      const QString codec = (sep >= 0) ? data.left(sep) : data;
+      const QString quality = (sep >= 0) ? data.mid(sep + 1) : QString{};
+      if (!codec.isEmpty()) {
+        Q_EMIT audioCodecRequested(m_devicePath, codec, quality);
+      }
+    });
+    audioRow->addWidget(m_codecCombo);
+    audioRow->addStretch(1);
+    m_textCol->addWidget(m_audioContainer);
+    m_audioContainer->show();
+    m_updatingAudioControls = false;
+  }
+
+  void DeviceRowWidget::updateDevice(const DeviceSnapshot& device, bool connecting) {
+    m_adapterPath = QString::fromStdString(device.adapterPath);
+    const QString nextIconTheme =
+        QString::fromStdString(iconNameForDevice(device.icon, device.deviceClass, device.appearance, device.uuids));
+    const bool iconChanged = (nextIconTheme != m_iconThemeName) || (m_connected != device.connected);
+    m_iconThemeName = nextIconTheme;
+    m_connected = device.connected;
+    m_connecting = connecting && !device.connected;
+
+    const QString titleText = QString::fromStdString(displayNameForDevice(device));
+    if (m_titleLabel != nullptr && m_titleLabel->text() != titleText) {
+      m_titleLabel->setText(titleText);
+    }
+    const QString metaText = buildDeviceMetaText(device);
+    if (m_metaLabel != nullptr && m_metaLabel->text() != metaText) {
+      m_metaLabel->setText(metaText);
+    }
+
+    rebuildAudioControls(device);
+
+    if (m_primaryBtn != nullptr) {
+      QString btnText = m_connected ? QString::fromUtf8("Disconnect") : QString::fromUtf8("Connect");
+      if (m_connecting) {
+        btnText = QString::fromUtf8("Connecting...");
+      }
+      if (m_primaryBtn->text() != btnText) {
+        m_primaryBtn->setText(btnText);
+      }
+      m_primaryBtn->setEnabled(!m_connecting);
+    }
+    if (iconChanged || (m_iconLabel != nullptr && m_iconLabel->pixmap().isNull())) {
+      refreshTheme();
+    }
   }
 
   void DeviceRowWidget::refreshTheme() {
@@ -789,19 +871,6 @@ namespace bsdbluez::applet {
 
   MainWindow::~MainWindow() { dismissPairingPrompt(); }
 
-  void MainWindow::clearLayout(QVBoxLayout* layout) {
-    if (layout == nullptr) {
-      return;
-    }
-    while (QLayoutItem* item = layout->takeAt(0)) {
-      if (QWidget* w = item->widget()) {
-        w->hide();
-        w->deleteLater();
-      }
-      delete item;
-    }
-  }
-
   void MainWindow::renderModel(const AppletStateModel& model) {
     m_updatingControls = true;
 
@@ -864,10 +933,74 @@ namespace bsdbluez::applet {
     }
   }
 
-  void MainWindow::rebuildDeviceLists(bool hasActiveAdapter, const std::string& activeAdapterPath) {
-    clearLayout(m_connectedLayout);
-    clearLayout(m_availableLayout);
+  void MainWindow::setConnectingDevicePath(const QString& devicePath) {
+    if (m_connectingDevicePath == devicePath) {
+      return;
+    }
+    m_connectingDevicePath = devicePath;
+    rebuildDeviceLists(m_hasActiveAdapter, m_activeAdapterPath.toStdString());
+  }
 
+  void MainWindow::reconcileSectionLayout(
+      QVBoxLayout* layout, const std::vector<DeviceSnapshot>& items, bool isConnectedSection
+  ) {
+    if (layout == nullptr) {
+      return;
+    }
+
+    std::unordered_set<std::string> desiredPaths;
+    desiredPaths.reserve(items.size());
+    for (const auto& d : items) {
+      desiredPaths.insert(d.path);
+    }
+
+    std::unordered_map<std::string, DeviceRowWidget*> existingByPath;
+    for (int i = layout->count() - 1; i >= 0; --i) {
+      auto* row = qobject_cast<DeviceRowWidget*>(layout->itemAt(i)->widget());
+      if (row == nullptr) {
+        continue;
+      }
+      const std::string rowPath = row->devicePath().toStdString();
+      if (!desiredPaths.contains(rowPath) || existingByPath.contains(rowPath)) {
+        QLayoutItem* removed = layout->takeAt(i);
+        delete removed;
+        row->hide();
+        row->deleteLater();
+      } else {
+        existingByPath.emplace(rowPath, row);
+      }
+    }
+
+    QWidget* rowParent = m_scrollBody != nullptr ? m_scrollBody : this;
+    int idx = 0;
+    for (const auto& d : items) {
+      const bool isConnecting = !isConnectedSection && (QString::fromStdString(d.path) == m_connectingDevicePath);
+      const auto it = existingByPath.find(d.path);
+      if (it != existingByPath.end()) {
+        DeviceRowWidget* row = it->second;
+        row->updateDevice(d, isConnecting);
+        if (layout->indexOf(row) != idx) {
+          layout->removeWidget(row);
+          layout->insertWidget(idx, row);
+        }
+      } else {
+        auto* row = new DeviceRowWidget(d, rowParent);
+        connect(row, &DeviceRowWidget::connectRequested, this, &MainWindow::connectDeviceRequested);
+        connect(row, &DeviceRowWidget::disconnectRequested, this, &MainWindow::disconnectDeviceRequested);
+        connect(row, &DeviceRowWidget::forgetRequested, this, &MainWindow::forgetDeviceRequested);
+        connect(row, &DeviceRowWidget::audioProfileRequested, this, &MainWindow::audioProfileRequested);
+        connect(row, &DeviceRowWidget::audioCodecRequested, this, &MainWindow::audioCodecRequested);
+        if (isConnecting) {
+          row->updateDevice(d, true);
+        }
+        layout->insertWidget(idx, row);
+        row->show();
+      }
+      ++idx;
+    }
+  }
+
+  void MainWindow::rebuildDeviceLists(bool hasActiveAdapter, const std::string& activeAdapterPath) {
     std::vector<DeviceSnapshot> activeConns;
     std::vector<DeviceSnapshot> activeAvail;
     if (hasActiveAdapter) {
@@ -893,24 +1026,9 @@ namespace bsdbluez::applet {
     m_connectedEmptyLabel->setVisible(conns.empty());
     m_availableEmptyLabel->setVisible(avail.empty());
 
-    QWidget* rowParent = m_scrollBody != nullptr ? m_scrollBody : this;
-    for (const auto& d : conns) {
-      auto* row = new DeviceRowWidget(d, rowParent);
-      connect(row, &DeviceRowWidget::disconnectRequested, this, &MainWindow::disconnectDeviceRequested);
-      connect(row, &DeviceRowWidget::forgetRequested, this, &MainWindow::forgetDeviceRequested);
-      connect(row, &DeviceRowWidget::audioProfileRequested, this, &MainWindow::audioProfileRequested);
-      connect(row, &DeviceRowWidget::audioCodecRequested, this, &MainWindow::audioCodecRequested);
-      m_connectedLayout->addWidget(row);
-      row->show();
-    }
+    reconcileSectionLayout(m_connectedLayout, conns, true);
+    reconcileSectionLayout(m_availableLayout, avail, false);
 
-    for (const auto& d : avail) {
-      auto* row = new DeviceRowWidget(d, rowParent);
-      connect(row, &DeviceRowWidget::connectRequested, this, &MainWindow::connectDeviceRequested);
-      connect(row, &DeviceRowWidget::forgetRequested, this, &MainWindow::forgetDeviceRequested);
-      m_availableLayout->addWidget(row);
-      row->show();
-    }
     if (m_scrollBody != nullptr) {
       m_scrollBody->adjustSize();
       m_scrollBody->update();
@@ -1045,6 +1163,13 @@ namespace bsdbluez::applet {
     }
     hide();
     event->ignore();
+  }
+
+  void MainWindow::hideEvent(QHideEvent* event) {
+    QMainWindow::hideEvent(event);
+    // Inquiry must not outlive the visible window: every hide path (Hide to Tray, applet-mode Quit,
+    // close, tray toggle) funnels through here so the controller can stop active discovery.
+    Q_EMIT windowHidden();
   }
 
   void MainWindow::changeEvent(QEvent* event) {

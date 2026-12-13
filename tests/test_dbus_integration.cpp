@@ -873,6 +873,22 @@ namespace {
     );
     TEST_CHECK(!dbus::getAdapterPropertyValue(AdapterState{}, "Bogus").has_value());
     TEST_CHECK(!dbus::getDevicePropertyValue(DeviceState{}, "Bogus").has_value());
+    TEST_CHECK(!dbus::getDevicePropertyValue(DeviceState{}, "TxPower").has_value());
+    {
+      DeviceState modaliasDev{};
+      modaliasDev.vendorId = 0x046DU;
+      modaliasDev.vendorIdSource = 2U;
+      modaliasDev.productId = 0xB023U;
+      modaliasDev.productVersion = 0x0102U;
+      const auto mUsb = dbus::getDevicePropertyValue(modaliasDev, "Modalias");
+      TEST_CHECK(mUsb.has_value() && mUsb->strVal == "bluetooth:v046DpB023d0102");
+      modaliasDev.vendorIdSource = 1U;
+      const auto mBt = dbus::getDevicePropertyValue(modaliasDev, "Modalias");
+      TEST_CHECK(mBt.has_value() && mBt->strVal == "bluetooth:v046DpB023d0102");
+      modaliasDev.modalias = "custom:modalias";
+      const auto mCust = dbus::getDevicePropertyValue(modaliasDev, "Modalias");
+      TEST_CHECK(mCust.has_value() && mCust->strVal == "custom:modalias");
+    }
 
     // Direct handleMessage coverage for Peer (Ping, GetMachineId, Unknown), non-method-call, unknown interface
     {

@@ -21,6 +21,7 @@ module;
 #include <QDialog>
 #include <QEvent>
 #include <QFrame>
+#include <QHideEvent>
 #include <QIcon>
 #include <QImage>
 #include <QLabel>
@@ -379,8 +380,8 @@ namespace bsdbluez::applet {
     void subscribeSignals();
     void applyPropertyPatch(const QString& path, const QString& iface, const QVariantMap& changed);
     void setAdapterBoolProperty(const QString& adapterPath, const QString& propName, bool value);
-    void callDeviceConnect(const QString& devicePath);
-    void setDeviceTrustedAndConnect(const QString& devicePath);
+    void callDeviceConnect(const QString& devicePath, std::uint64_t generation);
+    void setDeviceTrustedAndConnect(const QString& devicePath, std::uint64_t generation);
     void launchCall(const QDBusPendingCall& call, std::function<void(QDBusPendingCallWatcher*)> onFinished);
     void launchVoidCall(
         const QDBusMessage& msg, int timeoutMs, const QString& errPrefix, const QString& okMsg = {},
@@ -391,6 +392,8 @@ namespace bsdbluez::applet {
     std::unique_ptr<QDBusServiceWatcher> m_watcher;
     std::vector<std::unique_ptr<QDBusPendingCallWatcher>> m_pendingWatchers;
     BluezObjectMap m_cachedObjects;
+    QString m_activeConnectPath;
+    std::uint64_t m_connectGeneration = 0;
     bool m_signalsSubscribed = false;
   };
 
@@ -777,6 +780,11 @@ namespace bsdbluez::applet {
     /// @param parent Optional parent widget.
     explicit DeviceRowWidget(const DeviceSnapshot& device, QWidget* parent = nullptr);
 
+    /// @brief Update displayed labels, icon, action buttons, and audio controls in-place.
+    /// @param device Updated snapshot for this device.
+    /// @param connecting True while a pair/connect workflow is in progress for this device.
+    void updateDevice(const DeviceSnapshot& device, bool connecting = false);
+
     /// @brief Return object path associated with this row.
     [[nodiscard]] const QString& devicePath() const noexcept { return m_devicePath; }
 
@@ -838,14 +846,21 @@ namespace bsdbluez::applet {
     QString m_adapterPath;
     QString m_devicePath;
     QString m_iconThemeName;
+    QString m_audioSignature;
     bool m_connected = false;
+    bool m_connecting = false;
     bool m_updatingAudioControls = false;
     QLabel* m_iconLabel = nullptr;
+    QLabel* m_titleLabel = nullptr;
     QLabel* m_metaLabel = nullptr;
+    QVBoxLayout* m_textCol = nullptr;
+    QWidget* m_audioContainer = nullptr;
     QComboBox* m_profileCombo = nullptr;
     QComboBox* m_codecCombo = nullptr;
     QPushButton* m_primaryBtn = nullptr;
     QPushButton* m_forgetBtn = nullptr;
+
+    void rebuildAudioControls(const DeviceSnapshot& device);
   };
 
   /// @brief Modal/non-blocking Qt6 dialog presenting Agent1 pairing confirmation or PIN/passkey input.
@@ -895,6 +910,13 @@ namespace bsdbluez::applet {
     /// @param message Text to display (empty hides banner).
     /// @param isError True to highlight in warning/error palette colors.
     void showBanner(const QString& message, bool isError);
+
+    /// @brief Mark a device object path as currently connecting (or empty to clear) and update its row.
+    /// @param devicePath Device D-Bus path currently initiating Pair/Connect, or empty string.
+    void setConnectingDevicePath(const QString& devicePath);
+
+    /// @brief Return the device path currently marked as connecting, or empty string.
+    [[nodiscard]] QString connectingDevicePath() const { return m_connectingDevicePath; }
 
     /// @brief Present or update a pairing prompt dialog for org.bluez.Agent1.
     /// @param prompt Prompt parameters.
@@ -967,9 +989,17 @@ namespace bsdbluez::applet {
     /// @brief Emitted when user clicks Quit in the footer.
     void quitRequested();
 
+    /// @brief Emitted whenever the window is hidden (Hide to Tray button, Quit in applet mode,
+    /// window close, or tray toggle) so callers can stop ongoing discovery.
+    void windowHidden();
+
   protected:
     /// @brief Hide to tray instead of terminating unless quit-on-close is set.
     void closeEvent(QCloseEvent* event) override;
+
+    /// @brief Announce every hide transition so active scanning can be cancelled.
+    /// @param event Incoming Qt hide event.
+    void hideEvent(QHideEvent* event) override;
 
     /// @brief Refresh banner and child device row styling when system palette or theme changes.
     /// @param event Incoming Qt change event.
@@ -977,9 +1007,9 @@ namespace bsdbluez::applet {
 
   private:
     void rebuildDeviceLists(bool hasActiveAdapter, const std::string& activeAdapterPath);
+    void reconcileSectionLayout(QVBoxLayout* layout, const std::vector<DeviceSnapshot>& items, bool isConnectedSection);
     void refreshBannerStyle();
     void refreshThemeStyles();
-    static void clearLayout(QVBoxLayout* layout);
 
     bool m_quitOnClose = false;
     bool m_appletMode = false;
@@ -987,6 +1017,7 @@ namespace bsdbluez::applet {
     bool m_isDiscovering = false;
     bool m_bannerIsError = false;
     QString m_activeAdapterPath;
+    QString m_connectingDevicePath;
 
     QComboBox* m_adapterCombo = nullptr;
     QCheckBox* m_powerCheck = nullptr;
@@ -1059,6 +1090,8 @@ namespace bsdbluez::applet {
   private:
     void activateAudioRouterService();
     void syncViews();
+    void beginConnectDevice(const QString& devicePath);
+    void stopDiscoveryForAllScanningAdapters();
     [[nodiscard]] QString resolveAdapterPathForDevice(const QString& devicePath) const;
 
     AppletStateModel* m_model = nullptr;
@@ -1068,6 +1101,7 @@ namespace bsdbluez::applet {
     DbusMenuService* m_menu = nullptr;
     MainWindow* m_window = nullptr;
     QDBusConnection m_sessionBus;
+    std::string m_displayPromptDevicePath;
   };
 
 } // namespace bsdbluez::applet

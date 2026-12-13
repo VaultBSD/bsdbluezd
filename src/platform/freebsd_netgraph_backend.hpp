@@ -43,6 +43,32 @@ namespace bsdbluezd {
       return makeError(BluezError::NotSupported, "SDP send not supported");
     }
     virtual void closeSdpSocket(int /*fd*/) noexcept {}
+    [[nodiscard]] virtual Result<int> openL2capChannel(
+        const BdAddr& /*localAddr*/, const BdAddr& /*remoteAddr*/, AddressType /*addressType*/, bool /*isBle*/,
+        std::uint16_t /*psm*/, std::uint16_t /*cid*/
+    ) {
+      return makeError(BluezError::NotSupported, "L2CAP channel not supported");
+    }
+    [[nodiscard]] virtual Result<int> openL2capPsmListener(std::uint16_t /*psm*/) {
+      return makeError(BluezError::NotSupported, "L2CAP PSM listener not supported");
+    }
+    [[nodiscard]] virtual Result<int> acceptL2capClient(int /*listenFd*/, BdAddr& /*outRemoteAddr*/) {
+      return makeError(BluezError::NotSupported, "L2CAP accept not supported");
+    }
+    [[nodiscard]] virtual Result<bool> checkL2capConnected(int /*fd*/) { return true; }
+    [[nodiscard]] virtual Result<std::vector<std::uint8_t>> recvL2capPacket(int /*fd*/) {
+      return makeError(BluezError::NotSupported, "L2CAP recv not supported");
+    }
+    [[nodiscard]] virtual Result<void> sendL2capPacket(int /*fd*/, std::span<const std::uint8_t> /*data*/) {
+      return makeError(BluezError::NotSupported, "L2CAP send not supported");
+    }
+    [[nodiscard]] virtual Result<int> openUinputDevice(const UinputDeviceConfig& /*cfg*/) {
+      return makeError(BluezError::NotSupported, "uinput not supported");
+    }
+    [[nodiscard]] virtual Result<void> writeUinputEvents(int /*fd*/, std::span<const hid::EvdevEvent> /*events*/) {
+      return {};
+    }
+    virtual void closeUinputDevice(int /*fd*/) noexcept {}
   };
 
   [[nodiscard]] std::unique_ptr<IFreeBsdBtSyscalls> createPlatformBtSyscalls();
@@ -107,7 +133,25 @@ namespace bsdbluezd {
         std::string_view a2dpBin = "/usr/local/sbin/bta2dpd", std::string_view hfpBin = "/usr/local/sbin/bthfpd"
     );
     [[nodiscard]] std::vector<int> eventFileDescriptors() const override;
+    [[nodiscard]] std::vector<int> writeEventFileDescriptors() const override;
     [[nodiscard]] Result<void> processEvents(int fd) override;
+    [[nodiscard]] Result<void> processWriteEvents(int fd) override;
+
+    [[nodiscard]] Result<int> openL2capChannel(
+        std::string_view adapterId, const BdAddr& remoteAddr, AddressType addressType, bool isBle, std::uint16_t psm,
+        std::uint16_t cid
+    ) override;
+    [[nodiscard]] Result<int> openL2capPsmListener(std::uint16_t psm) override;
+    [[nodiscard]] Result<int> acceptL2capClient(int listenFd, BdAddr& outRemoteAddr) override;
+    [[nodiscard]] Result<bool> checkL2capConnected(int fd) override;
+    [[nodiscard]] Result<std::vector<std::uint8_t>> recvL2capPacket(int fd) override;
+    [[nodiscard]] Result<void> sendL2capPacket(int fd, std::span<const std::uint8_t> data) override;
+    void closeChannelFd(int fd) override;
+    [[nodiscard]] Result<int> openUinputDevice(const UinputDeviceConfig& cfg) override;
+    [[nodiscard]] Result<void> writeUinputEvents(int fd, std::span<const hid::EvdevEvent> events) override;
+    void closeUinputDevice(int fd) override;
+    void watchChannelFd(int fd, bool wantWrite) override;
+    void unwatchChannelFd(int fd) override;
 
     /// @brief Fork an unsandboxed helper process (FreeBSD only) before entering Capsicum capability mode.
     /// @return Helper IPC socket file descriptor on FreeBSD, or -1 when no helper is required.
@@ -117,6 +161,7 @@ namespace bsdbluezd {
     [[nodiscard]] int helperFileDescriptor() const noexcept { return m_helperFd; }
 
     void setEventCallback(HciEventCallback callback) override;
+    void setChannelEventCallback(ChannelEventCallback callback) override;
 
   private:
     struct OpenAdapter {
@@ -127,8 +172,10 @@ namespace bsdbluezd {
       bool powered = true;
       bool discoverable = false;
       bool pairable = true;
+      bool leScanEnabled = false;
       std::map<std::string, int> l2capHoldFds;
       std::map<std::uint16_t, std::string> handleToAddr;
+      std::vector<std::string> pendingLeConnects;
     };
 
     struct AudioSessionImpl;
@@ -164,7 +211,9 @@ namespace bsdbluezd {
     std::unique_ptr<AudioSessionImpl> m_audioSession;
     std::map<std::string, OpenAdapter> m_openAdapters;
     std::map<std::string, AdapterInfo> m_knownAdapters;
+    std::map<int, bool> m_watchedChannelFds;
     HciEventCallback m_callback;
+    ChannelEventCallback m_channelCallback;
   };
 
 } // namespace bsdbluezd

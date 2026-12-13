@@ -35,6 +35,7 @@
 #include <vector>
 
 #ifdef BSDBLUEZD_HAVE_DAEMON_CORE
+#include "bsdbluezd/ble_protocol.hpp"
 #include "bsdbluezd/hci_protocol.hpp"
 #include "bsdbluezd/types.hpp"
 #include "core/agent_registry.hpp"
@@ -688,6 +689,7 @@ namespace {
     });
 
     CHECK(waitUntil([&] { return agents.selectAgent().has_value(); }));
+    ::setenv("BSDBLUEZ_APPLET_DEBUG", "1", 1);
     client.connectDevice(QString::fromUtf8("/org/bluez/hci0/dev_11_22_33_44_55_66"));
     const bool devConnected = waitUntil([&] {
       const auto d = model.findDevice("/org/bluez/hci0/dev_11_22_33_44_55_66");
@@ -820,11 +822,21 @@ namespace {
     );
     CHECK(waitUntil([&] { return errs.size() >= prevErrs + 4; }));
     auth.setAllow(true);
+    ::unsetenv("BSDBLUEZ_APPLET_DEBUG");
 
     client.removeDevice(
         QString::fromUtf8("/org/bluez/hci0"), QString::fromUtf8("/org/bluez/hci0/dev_11_22_33_44_55_66")
     );
     CHECK(waitUntil([&] { return !model.findDevice("/org/bluez/hci0/dev_11_22_33_44_55_66").has_value(); }));
+
+    // Verify AddressType & Appearance parsing in BluezDbusClient::parseDeviceProps.
+    QVariantMap bleMap;
+    bleMap.insert(QString::fromUtf8("Address"), QString::fromUtf8("FB:5E:CD:64:80:5D"));
+    bleMap.insert(QString::fromUtf8("AddressType"), QString::fromUtf8("random"));
+    bleMap.insert(QString::fromUtf8("Appearance"), static_cast<uint>(0x03C2U));
+    const auto bleSnap =
+        BluezDbusClient::parseDeviceProps(QString::fromUtf8("/org/bluez/hci0/dev_FB_5E_CD_64_80_5D"), bleMap, {}, {});
+    CHECK(bleSnap.addressType == "random" && bleSnap.appearance == 0x03C2U);
 
     // End-to-end Audio1 parsing + SetProfile / SetCodec + DBusMenu radio activation via BluezDbusClient.
     {
@@ -1156,6 +1168,166 @@ namespace {
     d2.stop();
     QDBusConnection::disconnectFromBus(QString::fromUtf8("applet-rereg-bus"));
   }
+
+  void testSupersededConnectCancelsPrevious(const std::string& busAddr) {
+    using namespace bsdbluezd;
+
+    const QString qtAddr = QString::fromStdString(busAddr);
+    QDBusConnection supBus = QDBusConnection::connectToBus(qtAddr, QString::fromUtf8("applet-sup-bus"));
+    CHECK(supBus.isConnected());
+
+    test::MockAdapterBackend backend;
+    MemoryDeviceStore store;
+    AgentRegistry agents;
+    DbusAgentClient agentClient{nullptr};
+    ForwardingNotifier forwarder;
+    const auto adapterAddr = *BdAddr::parse("B0:60:88:AE:1B:C1");
+    backend.m_adapters.push_back(
+        AdapterInfo{.id = "hci0", .netgraphNode = "ubt0hci", .address = adapterAddr, .powered = true}
+    );
+    BluetoothManager mgr(backend, store, agents, agentClient, forwarder);
+    test::MockAuthPolicy auth;
+    auth.setAllow(true);
+    dbus::DbusService svc(mgr, agents, auth);
+    CHECK(mgr.initialize(1000U).has_value());
+
+    UniqueDbusError err;
+    DBusConnection* raw = ::dbus_connection_open_private(busAddr.c_str(), &err.err);
+    CHECK(raw != nullptr);
+    CHECK(::dbus_bus_register(raw, &err.err) != FALSE);
+    agentClient.setConnection(raw);
+    forwarder.target = &svc;
+    CHECK(svc.attach(raw, "org.bluez").has_value());
+
+    QTimer pump;
+    QObject::connect(&pump, &QTimer::timeout, &pump, [&] {
+      ::dbus_connection_read_write_dispatch(raw, 0);
+      while (::dbus_connection_get_dispatch_status(raw) == DBUS_DISPATCH_DATA_REMAINS) {
+        ::dbus_connection_dispatch(raw);
+      }
+      ::dbus_connection_flush(raw);
+    });
+    pump.start(2);
+
+    const auto addrA = *BdAddr::parse("D4:36:14:C8:66:2B");
+    const auto addrB = *BdAddr::parse("D4:36:14:C8:66:2C");
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Random,
+                    .address = addrA,
+                    .data = {2U, 0x01U, 0x06U},
+                    .rssi = -60,
+                },
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Random,
+                    .address = addrB,
+                    .data = {2U, 0x01U, 0x06U, 10U, 0x09U, 'L', 'o', 'g', 'i', ' ', 'M', '6', '5', '0'},
+                    .rssi = -45,
+                },
+            },
+        }
+    );
+    const QString pathA = QString::fromUtf8("/org/bluez/hci0/dev_D4_36_14_C8_66_2B");
+    const QString pathB = QString::fromUtf8("/org/bluez/hci0/dev_D4_36_14_C8_66_2C");
+
+    BluezDbusClient client(supBus);
+    int failedCount = 0;
+    int connectedCount = 0;
+    bool gotSnapshot = false;
+    QObject::connect(&client, &IBluetoothClient::operationFailed, &client, [&](const QString&) { ++failedCount; });
+    QObject::connect(&client, &IBluetoothClient::operationSucceeded, &client, [&](const QString& msg) {
+      if (msg == QString::fromUtf8("Device connected.")) {
+        ++connectedCount;
+      }
+    });
+    QObject::connect(
+        &client, &IBluetoothClient::snapshotLoaded, &client,
+        [&](const std::vector<AdapterSnapshot>&, const std::vector<DeviceSnapshot>& devices) {
+          if (devices.size() == 2U) {
+            gotSnapshot = true;
+          }
+        }
+    );
+    client.refreshAll();
+    CHECK(waitUntil([&] { return gotSnapshot; }));
+
+    // Start connecting A, then immediately supersede with B before A's ACL arrives.
+    client.connectDevice(pathA);
+    CHECK(waitUntil([&] { return backend.m_openedChannels.size() == 1U; }));
+    client.connectDevice(pathB);
+    CHECK(waitUntil([&] { return !backend.m_canceledConnects.empty(); }));
+    CHECK(backend.m_canceledConnects[0] == addrA);
+
+    // Controller acknowledges cancel of A; daemon automatically opens ATT channel for B.
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0x02U,
+            .handle = 0U,
+            .peerAddressType = AddressType::Random,
+            .address = addrA,
+        }
+    );
+    CHECK(waitUntil([&] { return backend.m_openedChannels.size() == 2U; }));
+    CHECK(backend.m_openedChannels[1].remoteAddr == addrB);
+
+    // Complete B ACL -> ATT -> SMP (JustWorks) -> GATT ready!
+    const int attB = backend.m_openedChannels[1].fd;
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0041U,
+            .peerAddressType = AddressType::Random,
+            .address = addrB,
+        }
+    );
+    CHECK(backend.processWriteEvents(attB).has_value());
+    CHECK(waitUntil([&] { return backend.m_openedChannels.size() == 3U; }));
+    const int smpB = backend.m_openedChannels[2].fd;
+    CHECK(backend.processWriteEvents(smpB).has_value());
+    CHECK(!backend.m_outboundPackets[smpB].empty());
+    const auto preq = backend.m_outboundPackets[smpB].back();
+    CHECK(preq.size() == 7U);
+    const std::array<std::uint8_t, 7> pres = {0x02U, 0x03U, 0x00U, 0x01U, 16U, 0x00U, 0x00U};
+    backend.m_inboundPackets[smpB].emplace_back(pres.begin(), pres.end());
+    CHECK(backend.processEvents(smpB).has_value());
+    std::array<std::uint8_t, 16> zeroTk{};
+    std::array<std::uint8_t, 16> nbBe{};
+    nbBe.fill(0x11U);
+    const auto cbBe = ble::smpC1(
+        zeroTk, nbBe, std::span<const std::uint8_t, 7>(preq.data(), 7U), pres, 0x00U, adapterAddr, 0x01U, addrB
+    );
+    std::vector<std::uint8_t> cbPdu(17U);
+    cbPdu[0] = 0x03U;
+    std::ranges::reverse_copy(cbBe, cbPdu.begin() + 1);
+    backend.m_inboundPackets[smpB].push_back(std::move(cbPdu));
+    CHECK(backend.processEvents(smpB).has_value());
+    std::vector<std::uint8_t> rbPdu(17U);
+    rbPdu[0] = 0x04U;
+    std::ranges::reverse_copy(nbBe, rbPdu.begin() + 1);
+    backend.m_inboundPackets[smpB].push_back(std::move(rbPdu));
+    CHECK(backend.processEvents(smpB).has_value());
+    mgr.handleHciEvent("hci0", hci::EvtEncryptionChange{.status = 0U, .handle = 0x0041U, .enabled = 1U});
+
+    backend.m_inboundPackets[attB].push_back({0x03U, 247U, 0U});
+    backend.m_inboundPackets[attB].push_back({0x01U, 0x10U, 0U, 0U, 0x0AU});
+    CHECK(backend.processEvents(attB).has_value());
+
+    CHECK(waitUntil([&] { return connectedCount == 1; }));
+    CHECK(failedCount == 0);
+
+    pump.stop();
+    svc.detach();
+    ::dbus_connection_close(raw);
+    ::dbus_connection_unref(raw);
+    QDBusConnection::disconnectFromBus(QString::fromUtf8("applet-sup-bus"));
+  }
 #endif
 
 } // namespace
@@ -1170,6 +1342,7 @@ int main(int argc, char** argv) {
   testSniAndDbusMenuOverDbus(QString::fromStdString(daemon.address));
   testLiveDaemonIntegrationAndAgent(daemon.address);
   testBluezAgentReregistrationOnOwnerChange(daemon.address);
+  testSupersededConnectCancelsPrevious(daemon.address);
 #endif
 
   (void)std::printf("test_applet_dbus: ALL PASSED\n");

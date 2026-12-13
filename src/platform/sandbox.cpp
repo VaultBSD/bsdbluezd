@@ -87,8 +87,9 @@ namespace bsdbluezd {
     if (m_stateDirFd >= 0) {
       cap_rights_t dirRights{};
       cap_rights_init(
-          &dirRights, CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_CREATE, CAP_UNLINKAT, CAP_RENAMEAT_SOURCE,
-          CAP_RENAMEAT_TARGET, CAP_MKDIRAT, CAP_FSTAT, CAP_FCHMOD, CAP_FCHMODAT, CAP_EVENT, CAP_FCNTL
+          &dirRights, CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_CREATE, CAP_FTRUNCATE, CAP_SEEK, CAP_UNLINKAT,
+          CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_MKDIRAT, CAP_FSTAT, CAP_FCHMOD, CAP_FCHMODAT, CAP_EVENT,
+          CAP_FCNTL
       );
       if (::cap_rights_limit(m_stateDirFd, &dirRights) != 0) {
         const int err = errno != 0 ? errno : EPERM;

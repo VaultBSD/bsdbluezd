@@ -179,6 +179,21 @@ namespace bsdbluezd {
       for (const int hfd : hciFds) {
         pfds.push_back(pollfd{.fd = hfd, .events = POLLIN, .revents = 0});
       }
+      const auto writeFds = backend.writeEventFileDescriptors();
+      for (const int wfd : writeFds) {
+        bool merged = false;
+        for (auto& existing : pfds) {
+          if (existing.fd == wfd) {
+            existing.events =
+                static_cast<short>(static_cast<unsigned>(existing.events) | static_cast<unsigned>(POLLOUT));
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) {
+          pfds.push_back(pollfd{.fd = wfd, .events = POLLOUT, .revents = 0});
+        }
+      }
 
       const std::uint64_t now = steadyNowMs();
       const std::uint64_t nextWakeMs = std::min(nextSweepMs, manager.nextDeadlineMs().value_or(nextSweepMs));
@@ -187,11 +202,18 @@ namespace bsdbluezd {
 #ifdef __FreeBSD__
       if (kq >= 0) {
         std::vector<struct kevent> changes;
-        changes.reserve(pfds.size() + 1U);
+        changes.reserve((pfds.size() * 2U) + 1U);
         for (const auto& p : pfds) {
-          struct kevent kev{};
-          EV_SET(&kev, static_cast<uintptr_t>(p.fd), EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, nullptr);
-          changes.push_back(kev);
+          if ((static_cast<unsigned>(p.events) & static_cast<unsigned>(POLLIN)) != 0U) {
+            struct kevent kev{};
+            EV_SET(&kev, static_cast<uintptr_t>(p.fd), EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, nullptr);
+            changes.push_back(kev);
+          }
+          if ((static_cast<unsigned>(p.events) & static_cast<unsigned>(POLLOUT)) != 0U) {
+            struct kevent kev{};
+            EV_SET(&kev, static_cast<uintptr_t>(p.fd), EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, nullptr);
+            changes.push_back(kev);
+          }
         }
         struct timespec ts{};
         ts.tv_sec = timeoutMs / 1000;
@@ -202,8 +224,13 @@ namespace bsdbluezd {
             &ts
         );
         for (int i = 0; i < nev; ++i) {
-          if (outEvents[static_cast<std::size_t>(i)].filter == EVFILT_READ) {
-            const int readyFd = static_cast<int>(outEvents[static_cast<std::size_t>(i)].ident);
+          const int readyFd = static_cast<int>(outEvents[static_cast<std::size_t>(i)].ident);
+          if (outEvents[static_cast<std::size_t>(i)].filter == EVFILT_WRITE) {
+            const std::uint64_t evNow = steadyNowMs();
+            service.setNowMsProvider(evNow);
+            manager.setNowMs(evNow);
+            (void)backend.processWriteEvents(readyFd);
+          } else if (outEvents[static_cast<std::size_t>(i)].filter == EVFILT_READ) {
             if (readyFd == dbusFd) {
               (void)::dbus_connection_read_write(conn.get(), 0);
             } else if (readyFd == devd.fd()) {
@@ -224,20 +251,30 @@ namespace bsdbluezd {
         const int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeoutMs);
         if (pr > 0) {
           for (const auto& p : pfds) {
-            if ((static_cast<unsigned>(p.revents) & static_cast<unsigned>(POLLIN | POLLERR | POLLHUP)) == 0U) {
+            const auto rev = static_cast<unsigned>(p.revents);
+            if ((rev & static_cast<unsigned>(POLLIN | POLLOUT | POLLERR | POLLHUP)) == 0U) {
               continue;
             }
             if (p.fd == dbusFd) {
-              (void)::dbus_connection_read_write(conn.get(), 0);
+              if ((rev & static_cast<unsigned>(POLLIN | POLLERR | POLLHUP)) != 0U) {
+                (void)::dbus_connection_read_write(conn.get(), 0);
+              }
             } else if (p.fd == devd.fd()) {
-              if (const auto ev = devd.readEvent(); ev.has_value() && !sandbox.active()) {
-                manager.onAdapterHotplug(steadyNowMs());
+              if ((rev & static_cast<unsigned>(POLLIN | POLLERR | POLLHUP)) != 0U) {
+                if (const auto ev = devd.readEvent(); ev.has_value() && !sandbox.active()) {
+                  manager.onAdapterHotplug(steadyNowMs());
+                }
               }
             } else {
               const std::uint64_t evNow = steadyNowMs();
               service.setNowMsProvider(evNow);
               manager.setNowMs(evNow);
-              std::ignore = backend.processEvents(p.fd);
+              if ((rev & static_cast<unsigned>(POLLIN | POLLERR | POLLHUP)) != 0U) {
+                std::ignore = backend.processEvents(p.fd);
+              }
+              if ((rev & static_cast<unsigned>(POLLOUT)) != 0U) {
+                std::ignore = backend.processWriteEvents(p.fd);
+              }
             }
           }
         }

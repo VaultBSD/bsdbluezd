@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
+#include "bsdbluezd/ble_protocol.hpp"
 #include "core/agent_registry.hpp"
 #include "core/bluetooth_manager.hpp"
 #include "core/device_store.hpp"
@@ -40,7 +41,7 @@ namespace {
 
   using namespace bsdbluezd;
 
-  class MockBtSyscalls final : public IFreeBsdBtSyscalls {
+  class MockBtSyscalls : public IFreeBsdBtSyscalls {
   public:
     Result<std::vector<AdapterInfo>> enumerateHciNodes(std::string_view /*prefix*/) override {
       if (m_failEnum) {
@@ -259,8 +260,10 @@ namespace {
       ngVerbose.cancelConnect("hci1", d1);
       TEST_CHECK(!ngVerbose.hasL2capHold("hci1", d1));
       ngVerbose.cancelConnect("missing-hci", d1);
-      // Powering off adapter releases any open L2CAP hold sockets.
+      // Powering off adapter releases any open L2CAP hold sockets; querySdpUuids re-acquires active hold.
       TEST_CHECK(ngVerbose.connectDevice("hci1", d1).has_value());
+      TEST_CHECK(ngVerbose.hasL2capHold("hci1", d1));
+      (void)ngVerbose.querySdpUuids("hci1", d1);
       TEST_CHECK(ngVerbose.hasL2capHold("hci1", d1));
       TEST_CHECK(ngVerbose.setPowered("hci1", false).has_value());
       TEST_CHECK(!ngVerbose.hasL2capHold("hci1", d1));
@@ -1551,16 +1554,21 @@ namespace {
       explicit OrderingNotifier(std::vector<std::string>& log) : m_log(log) {}
 
       void notify(const ManagerEvent& ev) override {
-        if (ev.kind == ManagerEventKind::AudioPropertiesChanged && ev.device.has_value()
+        if (ev.kind == ManagerEventKind::AudioPropertiesChanged
+            && ev.device.has_value()
             && ev.device->audio.dspDevice.empty()
             && std::ranges::find(ev.changedProperties, "DspDevice") != ev.changedProperties.end()) {
           m_log.emplace_back("event:AudioDspCleared");
         }
-        if (ev.kind == ManagerEventKind::DevicePropertiesChanged && ev.device.has_value() && !ev.device->connected
+        if (ev.kind == ManagerEventKind::DevicePropertiesChanged
+            && ev.device.has_value()
+            && !ev.device->connected
             && std::ranges::find(ev.changedProperties, "Connected") != ev.changedProperties.end()) {
           m_log.emplace_back("event:Connected=false");
         }
-        if (ev.kind == ManagerEventKind::AdapterPropertiesChanged && ev.adapter.has_value() && !ev.adapter->powered
+        if (ev.kind == ManagerEventKind::AdapterPropertiesChanged
+            && ev.adapter.has_value()
+            && !ev.adapter->powered
             && std::ranges::find(ev.changedProperties, "Powered") != ev.changedProperties.end()) {
           m_log.emplace_back("event:Powered=false");
         }
@@ -1575,8 +1583,7 @@ namespace {
 
     class OrderingBackend final : public IAdapterBackend {
     public:
-      OrderingBackend(test::MockAdapterBackend& inner, std::vector<std::string>& log)
-          : m_inner(inner), m_log(log) {}
+      OrderingBackend(test::MockAdapterBackend& inner, std::vector<std::string>& log) : m_inner(inner), m_log(log) {}
 
       Result<std::vector<AdapterInfo>> enumerateAdapters() override { return m_inner.enumerateAdapters(); }
       Result<void> openAdapter(std::string_view adapterId) override { return m_inner.openAdapter(adapterId); }
@@ -1631,10 +1638,10 @@ namespace {
       std::optional<AudioRuntimeStatus> queryAudioStatus(std::string_view adapterId) override {
         return m_inner.queryAudioStatus(adapterId);
       }
-      bool hasL2capHold(std::string_view adapterId, const BdAddr& addr) const noexcept override {
+      [[nodiscard]] bool hasL2capHold(std::string_view adapterId, const BdAddr& addr) const noexcept override {
         return m_inner.hasL2capHold(adapterId, addr);
       }
-      std::vector<int> eventFileDescriptors() const override { return m_inner.eventFileDescriptors(); }
+      [[nodiscard]] std::vector<int> eventFileDescriptors() const override { return m_inner.eventFileDescriptors(); }
       Result<void> processEvents(int fd) override { return m_inner.processEvents(fd); }
       void setEventCallback(HciEventCallback callback) override { m_inner.setEventCallback(std::move(callback)); }
 
@@ -2045,7 +2052,8 @@ namespace {
       );
       TEST_CHECK(localBackend.hasL2capHold("hci0", probeAddr));
       TEST_CHECK(!localBackend.querySdpUuids("hci0", probeAddr).empty());
-      TEST_CHECK(!localBackend.hasL2capHold("hci0", probeAddr));
+      TEST_CHECK(localBackend.hasL2capHold("hci0", probeAddr));
+      TEST_CHECK(!localSys.m_closedL2capFds.empty());
       // Releasing PSM=SDP hold before setAudioSession(active) and switchAudioCodec(active).
 #if defined(__FreeBSD__) && defined(BSDBLUEZD_HAVE_FREEBSD_BT)
       const bool hasBthfpd = (::access("/usr/local/sbin/bthfpd", X_OK) == 0);
@@ -2988,9 +2996,7 @@ namespace {
       TEST_CHECK(waitForCtrlLine("CODEC sbc medium 44100"));
       {
         const auto stSwitched = ngDual.queryAudioStatus("hci0");
-        TEST_CHECK(
-            stSwitched.has_value() && stSwitched->codec == AudioCodec::Sbc && stSwitched->sampleRate == 44100U
-        );
+        TEST_CHECK(stSwitched.has_value() && stSwitched->codec == AudioCodec::Sbc && stSwitched->sampleRate == 44100U);
       }
 
       // HfpHf -> A2dpSink sends RESUME without restarting either child.
@@ -3119,6 +3125,1604 @@ namespace {
 
     std::filesystem::remove_all(tmpDir, ec);
 #endif
+  }
+
+  void testNetgraphBackendHidChannels() {
+    struct ExtendedSys final : MockBtSyscalls {
+      Result<int> openL2capChannel(
+          const BdAddr& /*local*/, const BdAddr& /*remote*/, AddressType /*type*/, bool /*isBle*/,
+          std::uint16_t /*psm*/, std::uint16_t /*cid*/
+      ) override {
+        return 210;
+      }
+      Result<int> openL2capPsmListener(std::uint16_t /*psm*/) override { return 211; }
+      Result<int> acceptL2capClient(int /*listenFd*/, BdAddr& outRemote) override {
+        outRemote = *BdAddr::parse("11:22:33:44:55:66");
+        return 212;
+      }
+      Result<bool> checkL2capConnected(int /*fd*/) override { return true; }
+      Result<std::vector<std::uint8_t>> recvL2capPacket(int /*fd*/) override {
+        return std::vector<std::uint8_t>{0xA1U, 0x01U};
+      }
+      Result<void> sendL2capPacket(int /*fd*/, std::span<const std::uint8_t> data) override {
+        m_sent.emplace_back(data.begin(), data.end());
+        return {};
+      }
+      Result<int> openUinputDevice(const UinputDeviceConfig& /*cfg*/) override { return 310; }
+      Result<void> writeUinputEvents(int /*fd*/, std::span<const hid::EvdevEvent> evs) override {
+        m_uinputCount += evs.size();
+        return {};
+      }
+      void closeUinputDevice(int fd) noexcept override { m_closedUinput = fd; }
+      std::vector<std::vector<std::uint8_t>> m_sent;
+      std::size_t m_uinputCount = 0;
+      int m_closedUinput = -1;
+    };
+
+    ExtendedSys sys;
+    FreeBsdNetgraphBackend ng(sys, "ubt", true, true);
+    TEST_CHECK(ng.enumerateAdapters().has_value());
+    TEST_CHECK(ng.openAdapter("hci0").has_value());
+    const auto remote = *BdAddr::parse("11:22:33:44:55:66");
+    auto ch = ng.openL2capChannel("hci0", remote, AddressType::Random, true, 0U, ble::kL2capCidAtt);
+    TEST_CHECK(ch.has_value() && *ch == 210);
+    ng.watchChannelFd(*ch, true);
+    TEST_CHECK(ng.writeEventFileDescriptors() == std::vector<int>{210});
+    int cbCount = 0;
+    ng.setChannelEventCallback([&](int fd, bool r, bool w) {
+      if (fd == 210 && (r || w)) {
+        ++cbCount;
+      }
+    });
+    TEST_CHECK(ng.processWriteEvents(210).has_value() && cbCount == 1);
+    TEST_CHECK(ng.processEvents(210).has_value() && cbCount == 2);
+    TEST_CHECK(!ng.processWriteEvents(999).has_value());
+    TEST_CHECK(ng.checkL2capConnected(210).value_or(false));
+    TEST_CHECK(ng.recvL2capPacket(210)->size() == 2U);
+    TEST_CHECK(ng.sendL2capPacket(210, std::array<std::uint8_t, 2>{1, 2}).has_value());
+    ng.closeChannelFd(210);
+    ng.cancelConnect("hci0", remote);
+    TEST_CHECK(ng.openL2capChannel("hci0", remote, AddressType::Random, true, 0U, ble::kL2capCidAtt).has_value());
+    TEST_CHECK(ng.writeEventFileDescriptors().empty());
+
+    auto lst = ng.openL2capPsmListener(0x0011U);
+    TEST_CHECK(lst.has_value() && *lst == 211);
+    BdAddr peer;
+    TEST_CHECK(ng.acceptL2capClient(211, peer).value_or(-1) == 212);
+    ng.closeChannelFd(211);
+    ng.closeChannelFd(212);
+
+    auto ufd = ng.openUinputDevice(UinputDeviceConfig{.name = "Test Mouse", .hasPointer = true});
+    TEST_CHECK(ufd.has_value() && *ufd == 310);
+    const std::array<hid::EvdevEvent, 2> evs = {
+        hid::EvdevEvent{.type = hid::kEvKey, .code = hid::kBtnLeft, .value = 1},
+        hid::EvdevEvent{.type = hid::kEvSyn, .code = hid::kSynReport, .value = 0},
+    };
+    TEST_CHECK(ng.writeUinputEvents(*ufd, evs).has_value() && sys.m_uinputCount == 2U);
+    ng.closeUinputDevice(*ufd);
+    TEST_CHECK(sys.m_closedUinput == 310);
+
+    sys.m_rxQueue.push_back({
+        hci::kHciPacketEvent,
+        hci::kEvtLeMeta,
+        19,
+        hci::kLeSubEvtConnectionComplete,
+        0x00,
+        0x41,
+        0x00,
+        0x00,
+        0x01,
+        0x5D,
+        0x80,
+        0x64,
+        0xCD,
+        0x5E,
+        0xFB,
+        0x06,
+        0,
+        0,
+        0,
+        0x2A,
+        0,
+        0,
+    });
+    sys.m_rxQueue.push_back({
+        hci::kHciPacketEvent,
+        hci::kEvtLeMeta,
+        13,
+        hci::kLeSubEvtLongTermKeyRequest,
+        0x41,
+        0x00,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x34,
+        0x12,
+    });
+    TEST_CHECK(ng.processEvents(42).has_value());
+    // Opening SMP (0x0006) on an already-connected LE peer must not re-arm pendingLeConnects.
+    const auto leConnectedPeer = *BdAddr::parse("FB:5E:CD:64:80:5D");
+    TEST_CHECK(
+        ng.openL2capChannel("hci0", leConnectedPeer, AddressType::Random, true, 0U, ble::kL2capCidSmp).has_value()
+    );
+    const std::size_t txBeforeCancel = sys.m_written.size();
+    ng.cancelConnect("hci0", leConnectedPeer);
+    TEST_CHECK(sys.m_written.size() == txBeforeCancel);
+    // Active LE scan is paused automatically on ATT channel open, then cleared.
+    TEST_CHECK(ng.sendHciCommand("hci0", hci::buildLeSetScanEnableCmd(true, false)).has_value());
+    const std::size_t txBeforeAtt = sys.m_written.size();
+    TEST_CHECK(
+        ng.openL2capChannel("hci0", leConnectedPeer, AddressType::Random, true, 0U, ble::kL2capCidAtt).has_value()
+    );
+    TEST_CHECK(sys.m_written.size() == txBeforeAtt + 1U);
+    ng.closeAdapter("hci0");
+  }
+
+  void testHidAndBleWorkflows() {
+    MemoryDeviceStore store;
+    test::MockAdapterBackend backend;
+    backend.m_enableListeners = true;
+    AgentRegistry agents;
+    TEST_CHECK(agents.registerAgent(":1.20", "/org/noctalia/HidAgent", "DisplayYesNo").has_value());
+    test::MockAgentClient agentClient;
+    test::MockNotifier notifier;
+    const auto adapterAddr = *BdAddr::parse("B0:60:88:AE:1B:C1");
+    backend.m_adapters.push_back(
+        AdapterInfo{
+            .id = "hci0",
+            .netgraphNode = "ubt0hci",
+            .address = adapterAddr,
+            .name = "flowx13",
+            .powered = true,
+        }
+    );
+
+    BluetoothManager mgr(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr.initialize(1000).has_value());
+    TEST_CHECK(backend.m_listenerFdByPsm.empty() || !backend.m_listenerPsmByFd.empty());
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.20").has_value());
+
+    // 1. BLE Advertising: non-connectable empty beacon filtered; BLE mouse & bonded RPA resolved.
+    const auto anonBeacon = *BdAddr::parse("AA:11:22:33:44:55");
+    const auto bleMouseAddr = *BdAddr::parse("FB:5E:CD:64:80:5D");
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x03U,
+                    .addressType = AddressType::Random,
+                    .address = anonBeacon,
+                    .data = {},
+                    .rssi = -80
+                },
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Random,
+                    .address = bleMouseAddr,
+                    .data =
+                        {2, 0x01, 0x06, 3, 0x03, 0x12, 0x18, 3, 0x19, 0xC2, 0x03, 7, 0x09, 'M', 'X', ' ', 'L', 'E',
+                         '3'},
+                    .rssi = -52,
+                },
+            },
+        }
+    );
+    TEST_CHECK(!mgr.getDevice("/org/bluez/hci0/dev_AA_11_22_33_44_55").has_value());
+    const auto bleMouse = mgr.getDevice("/org/bluez/hci0/dev_FB_5E_CD_64_80_5D");
+    TEST_CHECK(bleMouse.has_value() && bleMouse->icon == "input-mouse" && bleMouse->transport == DeviceTransport::Le);
+
+    // 2. Classic unnamed mouse inquiry -> Remote Name Request on EvtInquiryComplete -> Name/Icon updated.
+    const auto clMouseAddr = *BdAddr::parse("22:33:44:55:66:77");
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtInquiryResult{
+            .entries = {hci::DiscoveryEntry{.address = clMouseAddr, .deviceClass = 0x002580U, .rssi = -50}},
+        }
+    );
+    mgr.handleHciEvent("hci0", hci::EvtInquiryComplete{});
+    TEST_CHECK(!backend.m_sentCommands.empty());
+    mgr.handleHciEvent("hci0", hci::EvtRemoteNameComplete{.status = 0U, .address = clMouseAddr, .name = "ThinkMouse"});
+    const auto clDev = mgr.getDevice("/org/bluez/hci0/dev_22_33_44_55_66_77");
+    TEST_CHECK(clDev.has_value() && clDev->name == "ThinkMouse" && clDev->icon == "input-mouse");
+
+    // 3. Connect BLE Mouse -> ATT channel -> SMP channel -> GATT HOGP + NeedEncryption -> LESC LTK + uinput mouse
+    // events!
+    std::optional<Result<void>> bleConnRes;
+    mgr.connectDeviceAsync("/org/bluez/hci0/dev_FB_5E_CD_64_80_5D", [&](Result<void> r) { bleConnRes = r; });
+    mgr.handleHciEvent("hci0", hci::EvtInquiryComplete{});
+    TEST_CHECK(backend.m_openedChannels.size() == 1U);
+    const int attFd = backend.m_openedChannels[0].fd;
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0051U,
+            .peerAddressType = AddressType::Random,
+            .address = bleMouseAddr,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(attFd).has_value());
+    TEST_CHECK(backend.m_openedChannels.size() == 2U);
+    const int smpFd = backend.m_openedChannels[1].fd;
+    TEST_CHECK(backend.processWriteEvents(smpFd).has_value());
+    // MTU 247, Service 0x1812 + Battery 0x180F, chars, Insufficient Auth, EncryptionChange, ReportMap, ReportRef, CCCD,
+    // Input!
+    auto feedAtt = [&](std::vector<std::uint8_t> pkt) {
+      backend.m_inboundPackets[attFd].push_back(std::move(pkt));
+      TEST_CHECK(backend.processEvents(attFd).has_value());
+    };
+    feedAtt({0x03, 247, 0});
+    feedAtt({0x11, 6, 0x01, 0x00, 0x04, 0x00, 0x0F, 0x18, 0x10, 0x00, 0xFF, 0xFF, 0x12, 0x18});
+    feedAtt({0x09, 7, 2, 0, 0x12, 3, 0, 0x19, 0x2A});
+    feedAtt({0x01, 0x08, 3, 0, 0x0A});
+    feedAtt({0x09, 7, 17, 0, 0x02, 18, 0, 0x4B, 0x2A, 19, 0, 0x10, 20, 0, 0x4D, 0x2A});
+    feedAtt({0x01, 0x08, 20, 0, 0x0A});
+    feedAtt({0x0B, 92}); // Battery = 92%
+    // Trigger NeedEncryption on Report Map read, then simulate EncryptionChange
+    feedAtt({0x01, 0x0A, 18, 0, 0x05});
+    mgr.handleHciEvent("hci0", hci::EvtEncryptionChange{.status = 0U, .handle = 0x0051U, .enabled = 1U});
+    // Boot Mouse descriptor bytes returned on retry
+    const std::vector<std::uint8_t> bootMouseDesc = {
+        0x0B, 0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15,
+        0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x03, 0x05, 0x01, 0x09,
+        0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0,
+    };
+    feedAtt(bootMouseDesc);
+    feedAtt({0x01, 0x04, 4, 0, 0x0A}); // Battery FindInfo -> none
+    feedAtt({0x05, 0x01, 21, 0, 0x08, 0x29, 22, 0, 0x02, 0x29});
+    feedAtt({0x01, 0x04, 23, 0, 0x0A});
+    feedAtt({0x0B, 0, 1}); // ReportRef ID=0 Input
+    feedAtt({0x13});       // Write CCCD ack -> Ready!
+    TEST_CHECK(bleConnRes.has_value() && bleConnRes->has_value());
+    TEST_CHECK(mgr.getDevice("/org/bluez/hci0/dev_FB_5E_CD_64_80_5D")->battery.percentage == 92U);
+
+    // Send live BLE Mouse notification: left click + dx=7, dy=-3
+    feedAtt({0x1B, 20, 0, 0x01, 7, 0xFD, 0});
+    TEST_CHECK(!backend.m_uinputEvents.empty());
+    const auto& uevs = backend.m_uinputEvents.begin()->second;
+    TEST_CHECK(uevs.size() == 4U && uevs[0].code == hid::kBtnLeft && uevs[1].value == 7 && uevs[2].value == -3);
+
+    // Disconnect releases pressed button cleanly
+    TEST_CHECK(mgr.disconnectDevice("/org/bluez/hci0/dev_FB_5E_CD_64_80_5D").has_value());
+    TEST_CHECK(!backend.m_closedUinputs.empty());
+
+    // 4. Classic HID SDP + Control/Interrupt + incoming wake-up reconnect
+    const std::size_t prevChans = backend.m_openedChannels.size();
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtConnectionComplete{
+            .status = 0U,
+            .handle = 0x0062U,
+            .address = clMouseAddr,
+            .linkType = hci::kLinkTypeAcl,
+            .encryptionEnabled = 1U,
+        }
+    );
+    TEST_CHECK(backend.m_openedChannels.size() == prevChans + 1U);
+    const int sdpFd = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(sdpFd).has_value());
+    // Feed empty SDP 0x1124 then empty SDP 0x1200 -> falls back to Boot Mouse and opens Ctrl+Intr!
+    backend.m_inboundPackets[sdpFd].push_back({0x07, 0x00, 0x01, 0x00, 0x05, 0x00, 0x02, 0x35, 0x00, 0x00});
+    TEST_CHECK(backend.processEvents(sdpFd).has_value());
+    backend.m_inboundPackets[sdpFd].push_back({0x07, 0x00, 0x02, 0x00, 0x05, 0x00, 0x02, 0x35, 0x00, 0x00});
+    TEST_CHECK(backend.processEvents(sdpFd).has_value());
+    TEST_CHECK(backend.m_openedChannels.size() == prevChans + 3U);
+    const int clCtrlFd = backend.m_openedChannels[prevChans + 1U].fd;
+    const int clIntrFd = backend.m_openedChannels[prevChans + 2U].fd;
+    TEST_CHECK(backend.processWriteEvents(clCtrlFd).has_value());
+    TEST_CHECK(backend.processWriteEvents(clIntrFd).has_value());
+    backend.m_inboundPackets[clCtrlFd].push_back({0x70U}); // SET_PROTOCOL -> HANDSHAKE 0x00
+    TEST_CHECK(backend.processEvents(clCtrlFd).has_value());
+    TEST_CHECK(!backend.m_outboundPackets[clCtrlFd].empty() && backend.m_outboundPackets[clCtrlFd].back()[0] == 0x00U);
+    backend.m_inboundPackets[clIntrFd].push_back({0xA1U, 0x00U, 5U, 0xFBU, 0x01U});
+    TEST_CHECK(backend.processEvents(clIntrFd).has_value());
+    mgr.handleHciEvent("hci0", hci::EvtDisconnectionComplete{.status = 0U, .handle = 0x0062U, .reason = 0x13U});
+
+    // LTK request negative reply for unknown key
+    mgr.handleHciEvent(
+        "hci0", hci::EvtLeLongTermKeyRequest{.handle = 0x0051U, .randomNumber = 9U, .encryptedDiversifier = 1U}
+    );
+  }
+
+  void testBleLtkAndAgentCoverage(
+      test::MockAdapterBackend& backend, AgentRegistry& agents, BluetoothManager& mgr2, const BdAddr& adapterAddr,
+      const std::string& smpPath, const BdAddr& smpPeer, const BdAddr& peerBle, const BdAddr& peerClassic,
+      int ctrlListen, int intrListen
+  ) {
+    std::array<std::uint8_t, 32> entPeer{};
+    entPeer.fill(0x55U);
+    const auto peerEc = ble::generateP256KeyPair(entPeer);
+    static constexpr std::array<std::uint8_t, 16> kZero16{};
+
+    // 4. connectDeviceAsync error checks + saved-LTK auto-encryption + connect->pair fast-path + AskPasskey
+    std::optional<Result<void>> missingRes;
+    mgr2.connectDeviceAsync("/org/bluez/hci0/dev_00_00_00_00_00_99", [&](Result<void> r) { missingRes = r; });
+    TEST_CHECK(missingRes.has_value() && !missingRes->has_value());
+
+    // Reconnect bonded trusted LTK device (smpPeer) -> EvtLeConnectionComplete triggers buildLeEnableEncryptionCmd +
+    // saved-LTK retry
+    std::optional<Result<void>> savedLtkConnRes;
+    mgr2.connectDeviceAsync(smpPath, [&](Result<void> r) { savedLtkConnRes = r; });
+    const int ltkAttFd = backend.m_openedChannels.back().fd;
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0074U,
+            .peerAddressType = AddressType::Public,
+            .address = smpPeer,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(ltkAttFd).has_value());
+    const int ltkSmpFd = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(ltkSmpFd).has_value());
+    backend.m_inboundPackets[ltkAttFd].push_back({0x01U, 0x02U, 0U, 0U, 0x05U});
+    TEST_CHECK(backend.processEvents(ltkAttFd).has_value());
+    mgr2.handleHciEvent("hci0", hci::EvtEncryptionChange{.status = 0U, .handle = 0x0074U, .enabled = 1U});
+    backend.m_inboundPackets[ltkAttFd].push_back({0x03U, 247U, 0U});
+    backend.m_inboundPackets[ltkAttFd].push_back({0x01U, 0x10U, 0U, 0U, 0x0AU});
+    TEST_CHECK(backend.processEvents(ltkAttFd).has_value());
+    TEST_CHECK(savedLtkConnRes.has_value() && savedLtkConnRes->has_value());
+    backend.closeChannelFd(ltkAttFd);
+    TEST_CHECK(backend.processEvents(ltkAttFd).has_value());
+    mgr2.handleHciEvent("hci0", hci::EvtDisconnectionComplete{.status = 0U, .handle = 0x0074U, .reason = 0x13U});
+
+    // Connect then Pair on ALREADY-connected ATT/SMP session (KeyboardOnly agent -> AskPasskey + reportId=1)
+    TEST_CHECK(agents.registerAgent(":1.40", "/org/noctalia/KbAgent", "KeyboardOnly").has_value());
+    TEST_CHECK(agents.requestDefaultAgent("/org/noctalia/KbAgent").has_value());
+    const auto kbPeer = *BdAddr::parse("E1:E2:E3:E4:E5:E6");
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Public,
+                    .address = kbPeer,
+                    .data = {2, 0x01, 0x06, 3, 0x03, 0x12, 0x18, 4, 0x09, 'K', 'B', '1'},
+                    .rssi = -41,
+                },
+            },
+        }
+    );
+    const std::string kbPath = deviceObjectPath("/org/bluez/hci0", kbPeer);
+    std::optional<Result<void>> kbConnRes;
+    mgr2.connectDeviceAsync(kbPath, [&](Result<void> r) { kbConnRes = r; });
+    const int kbAttFd = backend.m_openedChannels.back().fd;
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0076U,
+            .peerAddressType = AddressType::Public,
+            .address = kbPeer,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(kbAttFd).has_value());
+    const int kbSmpFd = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(kbSmpFd).has_value());
+    backend.m_inboundPackets[kbAttFd].push_back({0x03U, 247U, 0U});
+    backend.m_inboundPackets[kbAttFd].push_back({0x11U, 6U, 0x01U, 0x00U, 0x10U, 0x00U, 0x12U, 0x18U});
+    backend.m_inboundPackets[kbAttFd].push_back({0x01U, 0x10U, 0U, 0U, 0x0AU});
+    backend.m_inboundPackets[kbAttFd].push_back({0x09U, 7U, 0x04U, 0U, 0x10U, 0x05U, 0U, 0x4DU, 0x2AU});
+    backend.m_inboundPackets[kbAttFd].push_back({0x01U, 0x08U, 0U, 0U, 0x0AU});
+    backend.m_inboundPackets[kbAttFd].push_back({0x05U, 0x01U, 0x06U, 0U, 0x08U, 0x29U, 0x07U, 0U, 0x02U, 0x29U});
+    backend.m_inboundPackets[kbAttFd].push_back({0x01U, 0x04U, 0U, 0U, 0x0AU});
+    backend.m_inboundPackets[kbAttFd].push_back({0x0BU, 1U, 1U}); // reportId = 1, Input
+    backend.m_inboundPackets[kbAttFd].push_back({0x13U});
+    TEST_CHECK(backend.processEvents(kbAttFd).has_value());
+    TEST_CHECK(kbConnRes.has_value() && kbConnRes->has_value());
+    backend.m_inboundPackets[kbAttFd].push_back({0x1BU, 0x05U, 0U, 0x01U, 0x00U, 0x00U});
+    TEST_CHECK(backend.processEvents(kbAttFd).has_value());
+    // Clear aclHandle via EvtDisconnectionComplete? Or disconnect? Actually keep session & call pairDeviceAsync!
+    // Since alreadyConnectedWithHandle would take buildAuthenticationRequestedCmd unless handle==0, let's test
+    // pairDeviceAsync:
+    std::optional<Result<void>> kbPairRes;
+    mgr2.pairDeviceAsync(kbPath, ":1.40", [&](Result<void> r) { kbPairRes = r; });
+    backend.closeChannelFd(kbAttFd);
+    TEST_CHECK(backend.processEvents(kbAttFd).has_value());
+    TEST_CHECK(kbPairRes.has_value() && !kbPairRes->has_value());
+
+    TEST_CHECK(mgr2.setDeviceProperty(kbPath, "Blocked", PropertyValue::fromBool(true)).has_value());
+    std::optional<Result<void>> blockedRes;
+    mgr2.connectDeviceAsync(kbPath, [&](Result<void> r) { blockedRes = r; });
+    TEST_CHECK(blockedRes.has_value() && !blockedRes->has_value());
+
+    // 4a. Dual-transport Public device advertising HOGP 0x1812 (without 0x1124/audio) still routes to LE
+    const auto dualBlePeer = *BdAddr::parse("D0:D1:D2:D3:D4:D5");
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtInquiryResult{
+            .entries = {
+                hci::DiscoveryEntry{
+                    .address = dualBlePeer,
+                    .pageScanRepMode = 1U,
+                    .deviceClass = 0x002580U,
+                    .clockOffset = 0U,
+                    .rssi = -52,
+                    .eir = hci::EirData{.localName = "Dual"},
+                },
+            },
+        }
+    );
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Public,
+                    .address = dualBlePeer,
+                    .data = {2, 0x01, 0x06, 3, 0x03, 0x12, 0x18},
+                    .rssi = -48,
+                },
+            },
+        }
+    );
+    const std::string dualBlePath = deviceObjectPath("/org/bluez/hci0", dualBlePeer);
+    const std::size_t chBeforeDual = backend.m_openedChannels.size();
+    std::optional<Result<void>> dualBleConnRes;
+    mgr2.connectDeviceAsync(dualBlePath, [&](Result<void> r) { dualBleConnRes = r; });
+    TEST_CHECK(backend.m_openedChannels.size() == chBeforeDual + 1U);
+    backend.closeChannelFd(backend.m_openedChannels[chBeforeDual].fd);
+    TEST_CHECK(backend.processEvents(backend.m_openedChannels[chBeforeDual].fd).has_value());
+    TEST_CHECK(dualBleConnRes.has_value() && !dualBleConnRes->has_value());
+
+    // 4b. Unpaired BLE connect WITHOUT calling pair -> connectDeviceAsync triggers startBleTransport while connected
+    // next on a fresh device
+    const auto fastPairPeer = *BdAddr::parse("F1:F2:F3:F4:F5:F6");
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Public,
+                    .address = fastPairPeer,
+                    .data = {2, 0x01, 0x06, 4, 0x09, 'F', 'P', '1'},
+                    .rssi = -40,
+                },
+            },
+        }
+    );
+    const std::string fpPath = deviceObjectPath("/org/bluez/hci0", fastPairPeer);
+    std::optional<Result<void>> fpConnRes;
+    mgr2.connectDeviceAsync(fpPath, [&](Result<void> r) { fpConnRes = r; });
+    const int fpAttFd = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(fpAttFd).has_value());
+    const int fpSmpFd = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(fpSmpFd).has_value());
+    backend.m_inboundPackets[fpAttFd].push_back({0x01U, 0x02U, 0U, 0U, 0x0AU});
+    backend.m_inboundPackets[fpAttFd].push_back({0x01U, 0x10U, 0U, 0U, 0x0AU});
+    TEST_CHECK(backend.processEvents(fpAttFd).has_value()); // Ready -> aclHandle still 0!
+    TEST_CHECK(fpConnRes.has_value() && fpConnRes->has_value());
+    // Now aclHandle == 0 AND attConnected == true AND smpConnected == true -> pairDeviceAsync hits startBleTransport
+    // fast-path + AskPasskey!
+    std::optional<Result<void>> fpPairRes;
+    mgr2.pairDeviceAsync(fpPath, ":1.40", [&](Result<void> r) { fpPairRes = r; });
+    backend.m_inboundPackets[fpSmpFd].push_back({0x02U, 0x00U, 0U, 0x05U, 16U, 0U, 0U});
+    TEST_CHECK(backend.processEvents(fpSmpFd).has_value());
+    backend.closeChannelFd(fpAttFd);
+    TEST_CHECK(backend.processEvents(fpAttFd).has_value());
+    TEST_CHECK(fpPairRes.has_value() && !fpPairRes->has_value());
+
+    // Blocked? Done. Now test connect -> NeedEncryption -> JustWorks SMP -> PairingSucceeded resuming wantConnect!
+    const auto jwNeedEncPeer = *BdAddr::parse("C1:C2:C3:C4:C5:C6");
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Public,
+                    .address = jwNeedEncPeer,
+                    .data = {2, 0x01, 0x06, 4, 0x09, 'J', 'W', '1'},
+                    .rssi = -44,
+                },
+            },
+        }
+    );
+    const std::string jwPath = deviceObjectPath("/org/bluez/hci0", jwNeedEncPeer);
+    std::optional<Result<void>> jwConnRes;
+    mgr2.connectDeviceAsync(jwPath, [&](Result<void> r) { jwConnRes = r; });
+    const int jwAttFd = backend.m_openedChannels.back().fd;
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0077U,
+            .peerAddressType = AddressType::Public,
+            .address = jwNeedEncPeer,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(jwAttFd).has_value());
+    const int jwSmpFd = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(jwSmpFd).has_value());
+    // Insufficient Auth triggers GattActionNeedEncryption -> starts SMP with wantConnect=true -> JustWorks SMP
+    // completes & resumes GATT!
+    backend.m_inboundPackets[jwAttFd].push_back({0x01U, 0x02U, 0U, 0U, 0x05U});
+    TEST_CHECK(backend.processEvents(jwAttFd).has_value());
+    TEST_CHECK(!backend.m_outboundPackets[jwSmpFd].empty());
+    const std::array<std::uint8_t, 7> jwPres = {0x02U, 0x03U, 0U, 0x09U, 16U, 0x00U, 0x00U};
+    backend.m_inboundPackets[jwSmpFd].emplace_back(jwPres.begin(), jwPres.end());
+    TEST_CHECK(backend.processEvents(jwSmpFd).has_value());
+    const auto& jwInitPk = backend.m_outboundPackets[jwSmpFd].back();
+    std::array<std::uint8_t, 32> jwInitX{};
+    std::array<std::uint8_t, 32> jwInitY{};
+    for (std::size_t i = 0U; i < 32U; ++i) {
+      jwInitX[i] = jwInitPk[32U - i];
+      jwInitY[i] = jwInitPk[64U - i];
+    }
+    std::vector<std::uint8_t> jwPeerPk(65U);
+    jwPeerPk[0] = 0x0CU;
+    for (std::size_t i = 0U; i < 32U; ++i) {
+      jwPeerPk[1U + i] = peerEc.publicX[31U - i];
+      jwPeerPk[33U + i] = peerEc.publicY[31U - i];
+    }
+    backend.m_inboundPackets[jwSmpFd].push_back(std::move(jwPeerPk));
+    TEST_CHECK(backend.processEvents(jwSmpFd).has_value());
+    std::array<std::uint8_t, 16> jwNb{};
+    jwNb.fill(0x31U);
+    const auto jwCb = ble::smpF4(peerEc.publicX, jwInitX, jwNb, 0U);
+    std::vector<std::uint8_t> jwCbPdu(17U);
+    jwCbPdu[0] = 0x03U;
+    std::ranges::reverse_copy(jwCb, jwCbPdu.begin() + 1);
+    backend.m_inboundPackets[jwSmpFd].push_back(std::move(jwCbPdu));
+    TEST_CHECK(backend.processEvents(jwSmpFd).has_value());
+    const auto& jwNaPkt = backend.m_outboundPackets[jwSmpFd].back();
+    std::array<std::uint8_t, 16> jwNa{};
+    std::ranges::reverse_copy(std::span<const std::uint8_t>(jwNaPkt).subspan(1U, 16U), jwNa.begin());
+    std::vector<std::uint8_t> jwNbPdu(17U);
+    jwNbPdu[0] = 0x04U;
+    std::ranges::reverse_copy(jwNb, jwNbPdu.begin() + 1);
+    backend.m_inboundPackets[jwSmpFd].push_back(std::move(jwNbPdu));
+    TEST_CHECK(backend.processEvents(jwSmpFd).has_value());
+    const auto jwDh = *ble::computeP256DhKey(peerEc.privateKey, jwInitX, jwInitY);
+    const auto jwF5 = ble::smpF5(jwDh, jwNa, jwNb, 0x00U, adapterAddr, 0x00U, jwNeedEncPeer);
+    const std::array<std::uint8_t, 3> jwIoB = {jwPres[3], jwPres[2], jwPres[1]};
+    const auto jwEb = ble::smpF6(jwF5.macKeyBe, jwNb, jwNa, kZero16, jwIoB, 0x00U, jwNeedEncPeer, 0x00U, adapterAddr);
+    std::vector<std::uint8_t> jwEbPdu(17U);
+    jwEbPdu[0] = 0x0DU;
+    std::ranges::reverse_copy(jwEb, jwEbPdu.begin() + 1);
+    backend.m_inboundPackets[jwSmpFd].push_back(std::move(jwEbPdu));
+    TEST_CHECK(backend.processEvents(jwSmpFd).has_value());
+    // EncryptionChange triggers distributeLocalKeysAndFinish -> SmpActionPairingSucceeded -> resumes wantConnect GATT!
+    mgr2.handleHciEvent("hci0", hci::EvtEncryptionChange{.status = 0U, .handle = 0x0077U, .enabled = 1U});
+    backend.m_inboundPackets[jwAttFd].push_back({0x03U, 247U, 0U});
+    backend.m_inboundPackets[jwAttFd].push_back({0x01U, 0x10U, 0U, 0U, 0x0AU});
+    TEST_CHECK(backend.processEvents(jwAttFd).has_value());
+    TEST_CHECK(jwConnRes.has_value() && jwConnRes->has_value());
+    backend.closeChannelFd(jwAttFd);
+    TEST_CHECK(backend.processEvents(jwAttFd).has_value());
+
+    // Classic Inquiry with Magic Mouse name updates icon without ClassOfDevice
+    const auto magicMouseAddr = *BdAddr::parse("22:33:44:55:66:88");
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtInquiryResult{
+            .entries = {hci::DiscoveryEntry{.address = magicMouseAddr, .deviceClass = 0x002580U, .rssi = -55}},
+        }
+    );
+    mgr2.handleHciEvent(
+        "hci0", hci::EvtRemoteNameComplete{.status = 0U, .address = magicMouseAddr, .name = "Magic Mouse 2"}
+    );
+    TEST_CHECK(mgr2.getDevice(deviceObjectPath("/org/bluez/hci0", magicMouseAddr))->icon == "input-mouse");
+
+    // Discovery filter rejection + unsolicited SMP Security Request 0x0B + DisplayOnly agent
+
+    // 4. BLE discovery filter rejection + unsolicited SMP Security Request 0x0B + DisplayOnly agent
+    DiscoveryFilter bredrFilter;
+    bredrFilter.transport = "bredr";
+    TEST_CHECK(mgr2.setDiscoveryFilter("/org/bluez/hci0", ":1.20", bredrFilter).has_value());
+    TEST_CHECK(mgr2.startDiscovery("/org/bluez/hci0", ":1.20").has_value());
+    const auto filteredBle = *BdAddr::parse("D1:D2:D3:D4:D5:D6");
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Random,
+                    .address = filteredBle,
+                    .data = {2, 0x01, 0x06, 4, 0x09, 'F', 'l', 't'},
+                    .rssi = -50,
+                },
+            },
+        }
+    );
+    TEST_CHECK(!mgr2.getDevice(deviceObjectPath("/org/bluez/hci0", filteredBle)).has_value());
+    TEST_CHECK(mgr2.stopDiscovery("/org/bluez/hci0", ":1.20").has_value());
+    mgr2.handleHciEvent("hci0", hci::EvtInquiryComplete{});
+    TEST_CHECK(mgr2.setDiscoveryFilter("/org/bluez/hci0", ":1.20", DiscoveryFilter{}).has_value());
+
+    TEST_CHECK(agents.registerAgent(":1.30", "/org/noctalia/DispAgent", "DisplayOnly").has_value());
+    const auto secReqBle = *BdAddr::parse("D7:D8:D9:DA:DB:DC");
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Public,
+                    .address = secReqBle,
+                    .data = {2, 0x01, 0x06, 3, 0x03, 0x12, 0x18, 4, 0x09, 'S', 'e', 'c'},
+                    .rssi = -42,
+                },
+            },
+        }
+    );
+    const std::string secPath = deviceObjectPath("/org/bluez/hci0", secReqBle);
+    std::optional<Result<void>> secConnRes;
+    mgr2.connectDeviceAsync(secPath, [&](Result<void> r) { secConnRes = r; });
+    const int secAttFd = backend.m_openedChannels.back().fd;
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0075U,
+            .peerAddressType = AddressType::Public,
+            .address = secReqBle,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(secAttFd).has_value());
+    const int secSmpFd = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(secSmpFd).has_value());
+    // Unsolicited Security Request (0x0B) on secSmpFd emplaces SMP without pairDeviceAsync
+    backend.m_inboundPackets[secSmpFd].push_back({0x0BU, 0x09U});
+    backend.m_inboundPackets[secSmpFd].push_back({0x02U, 0x02U, 0x00U, 0x05U, 16U, 0x01U, 0x01U});
+    TEST_CHECK(backend.processEvents(secSmpFd).has_value());
+    backend.closeChannelFd(secAttFd);
+    TEST_CHECK(backend.processEvents(secAttFd).has_value());
+    TEST_CHECK(secConnRes.has_value() && !secConnRes->has_value());
+
+    // 5. BLE discovery, TxPower/Name/Alias updates, unknown LE connection failure + socket EOF teardown
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Random,
+                    .address = peerBle,
+                    .data = {2, 0x01, 0x06, 2, 0x0A, 4, 3, 0x03, 0x12, 0x18, 5, 0x09, 'K', 'e', 'y', '1'},
+                    .rssi = -45,
+                },
+            },
+        }
+    );
+    const std::string blePath = deviceObjectPath("/org/bluez/hci0", peerBle);
+    std::optional<Result<void>> pairRes;
+    std::optional<Result<void>> connRes;
+    mgr2.pairDeviceAsync(blePath, ":1.20", [&](Result<void> r) { pairRes = r; });
+    mgr2.connectDeviceAsync(blePath, [&](Result<void> r) { connRes = r; });
+    // Discover newly added attFd; smpFd opens after ATT finishes connecting
+    TEST_CHECK(!backend.m_openedChannels.empty());
+    const int bleAttFd = backend.m_openedChannels.back().fd;
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0072U,
+            .peerAddressType = AddressType::Random,
+            .address = peerBle,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(bleAttFd).has_value());
+    const int bleSmpFd = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(bleSmpFd).has_value());
+    // Re-calling connectDeviceAsync while ATT/SMP already connected hits fast-path
+    std::optional<Result<void>> connFastRes;
+    mgr2.connectDeviceAsync(blePath, [&](Result<void> r) { connFastRes = r; });
+    TEST_CHECK(!connFastRes.has_value());
+    // Inject unsolicited SMP Pairing Failed -> settles both Pair & Connect with AuthenticationFailed
+    backend.m_inboundPackets[bleSmpFd].push_back({0x05U, 0x08U});
+    TEST_CHECK(backend.processEvents(bleSmpFd).has_value());
+    TEST_CHECK(pairRes.has_value() && !pairRes->has_value());
+    TEST_CHECK(connRes.has_value() && !connRes->has_value());
+    TEST_CHECK(connFastRes.has_value() && !connFastRes->has_value());
+
+    // Socket disconnect EOF on attFd tears down BLE session cleanly
+    backend.closeChannelFd(bleAttFd);
+    TEST_CHECK(backend.processEvents(bleAttFd).has_value());
+
+    // Non-zero LE connection complete status with active discovery restarts LE scan
+    TEST_CHECK(mgr2.startDiscovery("/org/bluez/hci0", ":1.20").has_value());
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0x08U,
+            .handle = 0U,
+            .peerAddressType = AddressType::Random,
+            .address = peerBle,
+        }
+    );
+
+    // Unknown peer LE connection creates new DeviceState, and leaving an active Classic HID session
+    // exercises ~BluetoothManager() teardown of open sockets and uinput devices.
+    const auto strayBle = *BdAddr::parse("AB:CD:EF:12:34:56");
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0073U,
+            .peerAddressType = AddressType::Public,
+            .address = strayBle,
+        }
+    );
+    TEST_CHECK(mgr2.getDevice(deviceObjectPath("/org/bluez/hci0", strayBle)).has_value());
+    backend.m_pendingAccepts[ctrlListen].push_back(peerClassic);
+    backend.m_pendingAccepts[intrListen].push_back(peerClassic);
+    TEST_CHECK(backend.processEvents(ctrlListen).has_value());
+    TEST_CHECK(backend.processEvents(intrListen).has_value());
+  }
+
+  void testHidAndBleCoverageExtras() {
+    test::MockAdapterBackend backend;
+    backend.m_enableListeners = true;
+    MemoryDeviceStore store;
+    AgentRegistry agents;
+    TEST_CHECK(agents.registerAgent(":1.20", "/org/noctalia/HidAgent", "DisplayYesNo").has_value());
+    test::MockAgentClient agentClient;
+    test::MockNotifier notifier;
+    const auto adapterAddr = *BdAddr::parse("B0:60:88:AE:1B:C1");
+    const auto peerBle = *BdAddr::parse("D4:3A:2C:1B:09:88");
+    const auto peerClassic = *BdAddr::parse("12:34:56:78:9A:BC");
+    const auto unknownClassic = *BdAddr::parse("FE:DC:BA:98:76:54");
+
+    backend.m_adapters.push_back(
+        AdapterInfo{
+            .id = "hci0",
+            .netgraphNode = "ubt0hci",
+            .address = adapterAddr,
+            .name = "flowx13",
+            .powered = true,
+        }
+    );
+
+    BluetoothManager mgr(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr.initialize(1000).has_value());
+    TEST_CHECK(mgr.startDiscovery("/org/bluez/hci0", ":1.20").has_value());
+
+    // 1. Incoming Classic HID PSM 0x0011 / 0x0013 wake-up connections (reject unknown, accept trusted+paired)
+    DeviceState trustedHid{};
+    trustedHid.adapterPath = "/org/bluez/hci0";
+    trustedHid.address = peerClassic;
+    trustedHid.path = deviceObjectPath("/org/bluez/hci0", peerClassic);
+    trustedHid.name = "Keychron K3";
+    trustedHid.alias = "Keychron K3";
+    trustedHid.paired = true;
+    trustedHid.trusted = true;
+    trustedHid.uuids = {"00001124-0000-1000-8000-00805f9b34fb"};
+    TEST_CHECK(store.saveDevice(adapterAddr, trustedHid).has_value());
+
+    BluetoothManager mgr2(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr2.initialize(1000).has_value());
+    int ctrlListen = -1;
+    int intrListen = -1;
+    for (const auto& [lfd, psm] : backend.m_listenerPsmByFd) {
+      if (psm == 0x0011U) {
+        ctrlListen = lfd;
+      } else if (psm == 0x0013U) {
+        intrListen = lfd;
+      }
+    }
+    TEST_CHECK(ctrlListen >= 0 && intrListen >= 0);
+    backend.m_pendingAccepts[ctrlListen].push_back(unknownClassic);
+    backend.m_pendingAccepts[ctrlListen].push_back(peerClassic);
+    backend.m_pendingAccepts[intrListen].push_back(peerClassic);
+    TEST_CHECK(backend.processEvents(ctrlListen).has_value());
+    TEST_CHECK(backend.processEvents(intrListen).has_value());
+    const auto wakeDev = mgr2.getDevice(trustedHid.path);
+    TEST_CHECK(wakeDev.has_value() && wakeDev->connected);
+    TEST_CHECK(mgr2.disconnectDevice(trustedHid.path).has_value());
+
+    // 2. Classic SDP continuation + HID record with Report Map + PnP record
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtConnectionComplete{
+            .status = 0U,
+            .handle = 0x0071U,
+            .address = peerClassic,
+            .linkType = hci::kLinkTypeAcl,
+            .encryptionEnabled = 1U,
+        }
+    );
+    const int sdpFd = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(sdpFd).has_value());
+    const std::vector<std::uint8_t> hidRecAttrs = {
+        0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x24, 0x09, 0x02, 0x06, 0x35, 0x09, 0x35,
+        0x07, 0x08, 0x22, 0x25, 0x03, 0x05, 0x01, 0xC0, 0x09, 0x02, 0x0E, 0x28, 0x01,
+    };
+    std::vector<std::uint8_t> fullAttrList = {
+        0x35,
+        static_cast<std::uint8_t>(2U + hidRecAttrs.size()),
+        0x35,
+        static_cast<std::uint8_t>(hidRecAttrs.size()),
+    };
+    fullAttrList.insert(fullAttrList.end(), hidRecAttrs.begin(), hidRecAttrs.end());
+    const std::size_t half = fullAttrList.size() / 2U;
+    std::vector<std::uint8_t> sdpChunk1 = {
+        0x07, 0x00, 0x01, 0x00, static_cast<std::uint8_t>(2U + half + 3U), 0x00, static_cast<std::uint8_t>(half),
+    };
+    sdpChunk1.insert(sdpChunk1.end(), fullAttrList.begin(), fullAttrList.begin() + static_cast<std::ptrdiff_t>(half));
+    sdpChunk1.push_back(0x02U);
+    sdpChunk1.push_back(0xAAU);
+    sdpChunk1.push_back(0xBBU);
+    backend.m_inboundPackets[sdpFd].push_back(sdpChunk1);
+    TEST_CHECK(backend.processEvents(sdpFd).has_value());
+    const std::size_t rem = fullAttrList.size() - half;
+    std::vector<std::uint8_t> sdpChunk2 = {
+        0x07, 0x00, 0x02, 0x00, static_cast<std::uint8_t>(2U + rem + 1U), 0x00, static_cast<std::uint8_t>(rem),
+    };
+    sdpChunk2.insert(sdpChunk2.end(), fullAttrList.begin() + static_cast<std::ptrdiff_t>(half), fullAttrList.end());
+    sdpChunk2.push_back(0x00U);
+    backend.m_inboundPackets[sdpFd].push_back(sdpChunk2);
+    TEST_CHECK(backend.processEvents(sdpFd).has_value());
+    const std::vector<std::uint8_t> pnpAttrs = {
+        0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x12, 0x00, 0x09, 0x02, 0x01, 0x09, 0x04, 0x6D, 0x09, 0x02,
+        0x02, 0x09, 0xB3, 0x19, 0x09, 0x02, 0x03, 0x09, 0x01, 0x02, 0x09, 0x02, 0x05, 0x09, 0x00, 0x02,
+    };
+    std::vector<std::uint8_t> sdpPnpRsp = {
+        0x07,
+        0x00,
+        0x03,
+        0x00,
+        static_cast<std::uint8_t>(7U + pnpAttrs.size()),
+        0x00,
+        static_cast<std::uint8_t>(4U + pnpAttrs.size()),
+        0x35,
+        static_cast<std::uint8_t>(2U + pnpAttrs.size()),
+        0x35,
+        static_cast<std::uint8_t>(pnpAttrs.size()),
+    };
+    sdpPnpRsp.insert(sdpPnpRsp.end(), pnpAttrs.begin(), pnpAttrs.end());
+    sdpPnpRsp.push_back(0x00U);
+    backend.m_inboundPackets[sdpFd].push_back(sdpPnpRsp);
+    TEST_CHECK(backend.processEvents(sdpFd).has_value());
+    TEST_CHECK(mgr2.getDevice(trustedHid.path)->hidBootDevice);
+
+    // 3. Full LESC DisplayYesNo SMP Pairing + RPA Auto-Reconnect
+    const auto smpPeer = *BdAddr::parse("C8:3E:A7:01:02:03");
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Public,
+                    .address = smpPeer,
+                    .data = {2, 0x01, 0x06, 3, 0x03, 0x12, 0x18, 6, 0x09, 'M', 'X', ' ', 'S', 'M'},
+                    .rssi = -40,
+                },
+            },
+        }
+    );
+    const std::string smpPath = deviceObjectPath("/org/bluez/hci0", smpPeer);
+    TEST_CHECK(mgr2.setDeviceProperty(smpPath, "Trusted", PropertyValue::fromBool(true)).has_value());
+    std::optional<Result<void>> smpPairRes;
+    mgr2.pairDeviceAsync(smpPath, ":1.20", [&](Result<void> r) { smpPairRes = r; });
+    const int smpAttFd = backend.m_openedChannels.back().fd;
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0074U,
+            .peerAddressType = AddressType::Public,
+            .address = smpPeer,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(smpAttFd).has_value());
+    const int smpSmpFd = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(smpSmpFd).has_value());
+    TEST_CHECK(!backend.m_outboundPackets[smpSmpFd].empty());
+    const auto& sentPreq = backend.m_outboundPackets[smpSmpFd].back();
+    TEST_CHECK(sentPreq.size() == 7U && sentPreq[0] == 0x01U);
+
+    std::array<std::uint8_t, 32> entPeer{};
+    entPeer.fill(0x55U);
+    const auto peerEc = ble::generateP256KeyPair(entPeer);
+    std::array<std::uint8_t, 7> pres = {0x02U, 0x01U, 0x00U, 0x0DU, 16U, 0x02U, 0x02U};
+    backend.m_inboundPackets[smpSmpFd].emplace_back(pres.begin(), pres.end());
+    TEST_CHECK(backend.processEvents(smpSmpFd).has_value());
+    const auto& sentInitPk = backend.m_outboundPackets[smpSmpFd].back();
+    std::array<std::uint8_t, 32> initXBe{};
+    std::array<std::uint8_t, 32> initYBe{};
+    for (std::size_t i = 0U; i < 32U; ++i) {
+      initXBe[i] = sentInitPk[32U - i];
+      initYBe[i] = sentInitPk[64U - i];
+    }
+    std::vector<std::uint8_t> peerPk(65U);
+    peerPk[0] = 0x0CU;
+    for (std::size_t i = 0U; i < 32U; ++i) {
+      peerPk[1U + i] = peerEc.publicX[31U - i];
+      peerPk[33U + i] = peerEc.publicY[31U - i];
+    }
+    backend.m_inboundPackets[smpSmpFd].push_back(std::move(peerPk));
+    TEST_CHECK(backend.processEvents(smpSmpFd).has_value());
+    std::array<std::uint8_t, 16> nbBe{};
+    nbBe.fill(0x66U);
+    const auto cbBe = ble::smpF4(peerEc.publicX, initXBe, nbBe, 0U);
+    std::vector<std::uint8_t> cbPdu(17U);
+    cbPdu[0] = 0x03U;
+    std::ranges::reverse_copy(cbBe, cbPdu.begin() + 1);
+    backend.m_inboundPackets[smpSmpFd].push_back(std::move(cbPdu));
+    TEST_CHECK(backend.processEvents(smpSmpFd).has_value());
+    const auto& sentNa = backend.m_outboundPackets[smpSmpFd].back();
+    std::array<std::uint8_t, 16> naBe{};
+    std::ranges::reverse_copy(std::span<const std::uint8_t>(sentNa).subspan(1U, 16U), naBe.begin());
+    std::vector<std::uint8_t> nbPdu(17U);
+    nbPdu[0] = 0x04U;
+    std::ranges::reverse_copy(nbBe, nbPdu.begin() + 1);
+    backend.m_inboundPackets[smpSmpFd].push_back(std::move(nbPdu));
+    TEST_CHECK(backend.processEvents(smpSmpFd).has_value());
+    const auto dh = *ble::computeP256DhKey(peerEc.privateKey, initXBe, initYBe);
+    const auto f5 = ble::smpF5(dh, naBe, nbBe, 0x00U, adapterAddr, 0x00U, smpPeer);
+    static constexpr std::array<std::uint8_t, 16> kZero16{};
+    const std::array<std::uint8_t, 3> ioB = {pres[3], pres[2], pres[1]};
+    const auto ebBe = ble::smpF6(f5.macKeyBe, nbBe, naBe, kZero16, ioB, 0x00U, smpPeer, 0x00U, adapterAddr);
+    std::vector<std::uint8_t> ebPdu(17U);
+    ebPdu[0] = 0x0DU;
+    std::ranges::reverse_copy(ebBe, ebPdu.begin() + 1);
+    backend.m_inboundPackets[smpSmpFd].push_back(std::move(ebPdu));
+    TEST_CHECK(backend.processEvents(smpSmpFd).has_value());
+    backend.m_outboundPackets[smpSmpFd].clear();
+    mgr2.handleHciEvent("hci0", hci::EvtEncryptionChange{.status = 0U, .handle = 0x0074U, .enabled = 1U});
+    std::array<std::uint8_t, 16> peerIrkBe{};
+    peerIrkBe.fill(0x2AU);
+    std::vector<std::uint8_t> idInfo(17U);
+    idInfo[0] = 0x08U;
+    std::ranges::reverse_copy(peerIrkBe, idInfo.begin() + 1);
+    backend.m_inboundPackets[smpSmpFd].push_back(std::move(idInfo));
+    std::vector<std::uint8_t> idAddr = {0x09U, 0x00U};
+    const auto smpPeerLe = smpPeer.toLittleEndian();
+    idAddr.insert(idAddr.end(), smpPeerLe.begin(), smpPeerLe.end());
+    backend.m_inboundPackets[smpSmpFd].push_back(std::move(idAddr));
+    TEST_CHECK(backend.processEvents(smpSmpFd).has_value());
+    TEST_CHECK(smpPairRes.has_value() && smpPairRes->has_value());
+    bool sentNonZeroLocalIrk = false;
+    for (const auto& pkt : backend.m_outboundPackets[smpSmpFd]) {
+      if (pkt.size() == 17U && pkt[0] == 0x08U) {
+        for (std::size_t k = 1U; k < 17U; ++k) {
+          if (pkt[k] != 0U) {
+            sentNonZeroLocalIrk = true;
+            break;
+          }
+        }
+      }
+    }
+    TEST_CHECK(sentNonZeroLocalIrk);
+
+    std::optional<Result<void>> smpConnRes;
+    mgr2.connectDeviceAsync(smpPath, [&](Result<void> r) { smpConnRes = r; });
+    backend.m_inboundPackets[smpAttFd].push_back({0x03U, 247U, 0U});
+    backend.m_inboundPackets[smpAttFd].push_back({0x11U, 6U, 0x01U, 0x00U, 0x10U, 0x00U, 0x12U, 0x18U});
+    backend.m_inboundPackets[smpAttFd].push_back({0x01U, 0x10U, 0U, 0U, 0x0AU});
+    backend.m_inboundPackets[smpAttFd].push_back(
+        {0x09U, 7U, 0x02U, 0U, 0x02U, 0x03U, 0U, 0x00U, 0x2AU, 0x04U, 0U, 0x02U, 0x05U, 0U, 0x01U, 0x2AU}
+    );
+    backend.m_inboundPackets[smpAttFd].push_back(
+        {0x09U, 7U, 0x06U, 0U, 0x02U, 0x07U, 0U, 0x50U, 0x2AU, 0x08U, 0U, 0x02U, 0x09U, 0U, 0x4BU, 0x2AU}
+    );
+    backend.m_inboundPackets[smpAttFd].push_back({0x01U, 0x08U, 0U, 0U, 0x0AU});
+    backend.m_inboundPackets[smpAttFd].push_back({0x0BU, 'M', 'X', ' ', 'M', 'a', 's', 't', 'e', 'r', ' ', '3'});
+    backend.m_inboundPackets[smpAttFd].push_back({0x0BU, 0xC2U, 0x03U});
+    backend.m_inboundPackets[smpAttFd].push_back({0x0BU, 0x02U, 0x6DU, 0x04U, 0x23U, 0xB0U, 0x01U, 0x00U});
+    backend.m_inboundPackets[smpAttFd].push_back({0x01U, 0x0AU, 0U, 0U, 0x0AU});
+    TEST_CHECK(backend.processEvents(smpAttFd).has_value());
+    TEST_CHECK(smpConnRes.has_value() && smpConnRes->has_value());
+    backend.closeChannelFd(smpAttFd);
+    TEST_CHECK(backend.processEvents(smpAttFd).has_value());
+    mgr2.handleHciEvent("hci0", hci::EvtDisconnectionComplete{.status = 0U, .handle = 0x0074U, .reason = 0x13U});
+
+    const std::array<std::uint8_t, 3> prand = {0x60U, 0x11U, 0x22U};
+    const auto ah = ble::smpAh(peerIrkBe, prand);
+    const BdAddr smpRpa{.bytes = {prand[0], prand[1], prand[2], ah[0], ah[1], ah[2]}};
+    const std::size_t chansBeforeRpa = backend.m_openedChannels.size();
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Random,
+                    .address = smpRpa,
+                    .data = {2, 0x01, 0x06},
+                    .rssi = -38,
+                },
+            },
+        }
+    );
+    TEST_CHECK(backend.m_openedChannels.size() == chansBeforeRpa + 1U);
+    const int failAttFd = backend.m_openedChannels[chansBeforeRpa].fd;
+    mgr2.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Random,
+                    .address = smpRpa,
+                    .data = {2, 0x01, 0x06},
+                    .rssi = -39,
+                },
+            },
+        }
+    );
+    backend.m_channelConnectErrors[failAttFd] = "conn refused";
+    TEST_CHECK(backend.processWriteEvents(failAttFd).has_value());
+
+    testBleLtkAndAgentCoverage(
+        backend, agents, mgr2, adapterAddr, smpPath, smpPeer, peerBle, peerClassic, ctrlListen, intrListen
+    );
+  }
+
+  void testBleSessionTimeoutCancelAndSecurityReq() {
+    using namespace bsdbluezd;
+    test::MockAdapterBackend backend;
+    MemoryDeviceStore store;
+    AgentRegistry agents;
+    TEST_CHECK(agents.registerAgent(":1.90", "/org/test/Agent", "NoInputNoOutput").has_value());
+    test::MockAgentClient agentClient;
+    test::MockNotifier notifier;
+    const auto adapterAddr = *BdAddr::parse("B0:60:88:AE:1B:C1");
+    backend.m_adapters.push_back(
+        AdapterInfo{.id = "hci0", .netgraphNode = "ubt0hci", .address = adapterAddr, .powered = true}
+    );
+
+    BluetoothManager mgr(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr.initialize(1000U).has_value());
+    backend.m_sentCommands.clear();
+
+    const auto randMouse = *BdAddr::parse("D4:36:14:C8:66:2B");
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Random,
+                    .address = randMouse,
+                    .data = {2, 0x01, 0x06, 3, 0x03, 0x12, 0x18, 9, 0x09, 'L', 'o', 'g', 'i', ' ', 'M', '6', '5'},
+                    .rssi = -52,
+                },
+            },
+        }
+    );
+    const std::string mousePath = deviceObjectPath("/org/bluez/hci0", randMouse);
+
+    // 1. Pair timeout tears down unconnected BLE session and allows clean retry
+    std::optional<Result<void>> pairTimeoutRes;
+    mgr.setNowMs(2000U);
+    mgr.pairDeviceAsync(mousePath, ":1.90", [&](Result<void> r) { pairTimeoutRes = r; });
+    const std::size_t chCount1 = backend.m_openedChannels.size();
+    TEST_CHECK(chCount1 == 1U);
+    mgr.tick(2000U + 45000U);
+    TEST_CHECK(pairTimeoutRes.has_value() && !pairTimeoutRes->has_value());
+    TEST_CHECK(backend.m_canceledConnects.size() == 1U && backend.m_canceledConnects[0] == randMouse);
+
+    // 2. Retrying opens fresh ATT->SMP channels, handles LE_Create_Connection CmdStatus failure & ATT peer req
+    std::optional<Result<void>> retryPairRes;
+    mgr.setNowMs(50000U);
+    mgr.pairDeviceAsync(mousePath, ":1.90", [&](Result<void> r) { retryPairRes = r; });
+    TEST_CHECK(backend.m_openedChannels.size() == 2U);
+    mgr.handleHciEvent(
+        "hci0", hci::EvtCommandStatus{.status = 0x0CU, .numCmdPackets = 1U, .opcode = hci::kOpLeCreateConnection}
+    );
+    mgr.tick(50200U);
+    TEST_CHECK(backend.m_openedChannels.size() == 3U);
+    const int attFd = backend.m_openedChannels[2].fd;
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0081U,
+            .peerAddressType = AddressType::Random,
+            .address = randMouse,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(attFd).has_value());
+    TEST_CHECK(backend.m_openedChannels.size() == 4U);
+    const int smpFd = backend.m_openedChannels[3].fd;
+    TEST_CHECK(backend.processWriteEvents(smpFd).has_value());
+    backend.m_outboundPackets.clear();
+    backend.m_inboundPackets[attFd].push_back({0x02U, 0x80U, 0x00U});
+    TEST_CHECK(backend.processEvents(attFd).has_value());
+    TEST_CHECK(
+        backend.m_outboundPackets.contains(attFd)
+        && backend.m_outboundPackets[attFd].back() == (std::vector<std::uint8_t>{0x03U, 0xF7U, 0x00U})
+    );
+    // BLE EvtEncryptionChange must not query Classic SDP, and spurious BR/EDR Connection_Complete error
+    // during an active BLE session must not fail pending Pair().
+    backend.m_sdpUuids = {"0000110b-0000-1000-8000-00805f9b34fb"};
+    mgr.handleHciEvent("hci0", hci::EvtEncryptionChange{.status = 0U, .handle = 0x0081U, .enabled = 1U});
+    const auto midBle = mgr.getDevice(mousePath);
+    TEST_CHECK(midBle.has_value() && !midBle->servicesResolved && !midBle->audio.present());
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtConnectionComplete{
+            .status = 0x04U,
+            .handle = 0x0FFFU,
+            .address = randMouse,
+            .linkType = hci::kLinkTypeAcl,
+        }
+    );
+    TEST_CHECK(!retryPairRes.has_value());
+    backend.m_sdpUuids.clear();
+    TEST_CHECK(mgr.cancelPairing(mousePath).has_value());
+    TEST_CHECK(retryPairRes.has_value() && retryPairRes->error().code == BluezError::AuthenticationCanceled);
+    TEST_CHECK(!backend.m_disconnectedHandles.empty() && backend.m_disconnectedHandles.back() == 0x0081U);
+
+    // Also test SMP channel open failure when ATT completes while L2CAP open fails
+    std::optional<Result<void>> smpOpenFailRes;
+    mgr.setNowMs(52000U);
+    mgr.pairDeviceAsync(mousePath, ":1.90", [&](Result<void> r) { smpOpenFailRes = r; });
+    const int fAttFd = backend.m_openedChannels.back().fd;
+    backend.m_failL2capChannel = true;
+    TEST_CHECK(backend.processWriteEvents(fAttFd).has_value());
+    backend.m_failL2capChannel = false;
+    TEST_CHECK(smpOpenFailRes.has_value() && !smpOpenFailRes->has_value());
+
+    // 3. Bonded BLE reconnect receiving Security Request (0x0B) encrypts with saved LTK + EncryptionChange error fails
+    const auto bondedAddr = *BdAddr::parse("EE:33:44:55:66:77");
+    DeviceState bonded{};
+    bonded.adapterPath = "/org/bluez/hci0";
+    bonded.address = bondedAddr;
+    bonded.path = deviceObjectPath("/org/bluez/hci0", bondedAddr);
+    bonded.addressType = AddressType::Random;
+    bonded.transport = DeviceTransport::Le;
+    bonded.uuids = {"00001812-0000-1000-8000-00805f9b34fb"};
+    bonded.paired = true;
+    bonded.bonded = true;
+    bonded.hasLtk = true;
+    bonded.ltk.fill(0x5AU);
+    bonded.ltkEdiv = 0x1122U;
+    bonded.ltkRand = 0x33445566778899AAULL;
+    TEST_CHECK(store.saveDevice(adapterAddr, bonded).has_value());
+
+    BluetoothManager mgrBonded(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgrBonded.initialize(51000U).has_value());
+
+    std::optional<Result<void>> bondedConnRes;
+    mgrBonded.connectDeviceAsync(bonded.path, [&](Result<void> r) { bondedConnRes = r; });
+    const int bAttFd = backend.m_openedChannels.back().fd;
+    mgrBonded.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0082U,
+            .peerAddressType = AddressType::Random,
+            .address = bondedAddr,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(bAttFd).has_value());
+    const int bSmpFd = backend.m_openedChannels.back().fd;
+    backend.m_inboundPackets[bSmpFd].push_back({0x0BU, 0x01U});
+    TEST_CHECK(backend.processWriteEvents(bSmpFd).has_value());
+    TEST_CHECK(backend.processEvents(bSmpFd).has_value());
+    mgrBonded.handleHciEvent("hci0", hci::EvtEncryptionChange{.status = 0x06U, .handle = 0x0082U, .enabled = 0U});
+    TEST_CHECK(bondedConnRes.has_value() && !bondedConnRes->has_value());
+    TEST_CHECK(!backend.m_disconnectedHandles.empty() && backend.m_disconnectedHandles.back() == 0x0082U);
+  }
+
+  void testBleConnectSerializationAndPostPairRetry() {
+    using namespace bsdbluezd;
+    test::MockAdapterBackend backend;
+    MemoryDeviceStore store;
+    AgentRegistry agents;
+    TEST_CHECK(agents.registerAgent(":1.91", "/org/test/Agent91", "NoInputNoOutput").has_value());
+    test::MockAgentClient agentClient;
+    test::MockNotifier notifier;
+    const auto adapterAddr = *BdAddr::parse("B0:60:88:AE:1B:C1");
+    backend.m_adapters.push_back(
+        AdapterInfo{.id = "hci0", .netgraphNode = "ubt0hci", .address = adapterAddr, .powered = true}
+    );
+
+    const auto addrBonded = *BdAddr::parse("D4:36:14:C8:66:01");
+    DeviceState bonded{};
+    bonded.adapterPath = "/org/bluez/hci0";
+    bonded.address = addrBonded;
+    bonded.path = deviceObjectPath("/org/bluez/hci0", addrBonded);
+    bonded.addressType = AddressType::Random;
+    bonded.transport = DeviceTransport::Le;
+    bonded.uuids = {"00001812-0000-1000-8000-00805f9b34fb"};
+    bonded.paired = true;
+    bonded.bonded = true;
+    bonded.trusted = true;
+    bonded.hasLtk = true;
+    bonded.ltk.fill(0x22U);
+    bonded.ltkKeySize = 16U;
+    TEST_CHECK(store.saveDevice(adapterAddr, bonded).has_value());
+
+    BluetoothManager mgr(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr.initialize(1000U).has_value());
+    mgr.setNowMs(1000U);
+
+    const auto addrA = *BdAddr::parse("D4:36:14:C8:66:2B");
+    const auto addrB = *BdAddr::parse("D4:36:14:C8:66:2C");
+    const auto addrC = *BdAddr::parse("C8:D9:26:14:BD:E2");
+    for (const auto& [addr, name] : std::vector<std::pair<BdAddr, std::string>>{
+             {addrA, "A"},
+             {addrB, "Logi M650"},
+             {addrC, "Keychron K3 Max"},
+         }) {
+      std::vector<std::uint8_t> data = {2U, 0x01U, 0x06U, 3U, 0x03U, 0x12U, 0x18U};
+      data.push_back(static_cast<std::uint8_t>(1U + name.size()));
+      data.push_back(0x09U);
+      data.insert(data.end(), name.begin(), name.end());
+      mgr.handleHciEvent(
+          "hci0",
+          hci::EvtLeAdvertisingReport{
+              .reports = {
+                  hci::LeAdvertisingReportItem{
+                      .eventType = 0x00U,
+                      .addressType = AddressType::Random,
+                      .address = addr,
+                      .data = std::move(data),
+                      .rssi = -50,
+                  },
+              },
+          }
+      );
+    }
+    const std::string pathA = deviceObjectPath("/org/bluez/hci0", addrA);
+    const std::string pathB = deviceObjectPath("/org/bluez/hci0", addrB);
+    const std::string pathC = deviceObjectPath("/org/bluez/hci0", addrC);
+
+    // 1. Concurrent pre-ACL pairDeviceAsync(A) and pairDeviceAsync(B) serialize strictly one ATT open at a time.
+    std::optional<Result<void>> pairResA;
+    std::optional<Result<void>> pairResB;
+    mgr.pairDeviceAsync(pathA, ":1.91", [&](Result<void> r) { pairResA = r; });
+    TEST_CHECK(backend.m_openedChannels.size() == 1U);
+    TEST_CHECK(backend.m_openedChannels[0].remoteAddr == addrA);
+
+    mgr.pairDeviceAsync(pathB, ":1.91", [&](Result<void> r) { pairResB = r; });
+    TEST_CHECK(backend.m_openedChannels.size() == 1U);
+
+    // Canceling A sets leCancelPending until controller finishes cancel, then B launches automatically.
+    TEST_CHECK(mgr.cancelPairing(pathA).has_value());
+    TEST_CHECK(pairResA.has_value() && pairResA->error().code == BluezError::AuthenticationCanceled);
+    TEST_CHECK(backend.m_openedChannels.size() == 1U);
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0x02U,
+            .handle = 0U,
+            .peerAddressType = AddressType::Random,
+            .address = addrA,
+        }
+    );
+    TEST_CHECK(backend.m_openedChannels.size() == 2U);
+    TEST_CHECK(backend.m_openedChannels[1].remoteAddr == addrB);
+
+    // 2. Canceling B while C is queued unblocks via EvtCommandComplete(0x200E, status=0x0C) if controller lost state.
+    std::optional<Result<void>> pairResC;
+    mgr.pairDeviceAsync(pathC, ":1.91", [&](Result<void> r) { pairResC = r; });
+    TEST_CHECK(backend.m_openedChannels.size() == 2U);
+    TEST_CHECK(mgr.cancelPairing(pathB).has_value());
+    TEST_CHECK(pairResB.has_value() && pairResB->error().code == BluezError::AuthenticationCanceled);
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtCommandComplete{.numCmdPackets = 1U, .opcode = hci::kOpLeCreateConnectionCancel, .status = 0x0CU}
+    );
+    TEST_CHECK(backend.m_openedChannels.size() == 3U);
+    TEST_CHECK(backend.m_openedChannels[2].remoteAddr == addrC);
+
+    // Cancel C to leave pre-ACL queue clean
+    TEST_CHECK(mgr.cancelPairing(pathC).has_value());
+    TEST_CHECK(pairResC.has_value() && pairResC->error().code == BluezError::AuthenticationCanceled);
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0x02U,
+            .handle = 0U,
+            .peerAddressType = AddressType::Random,
+            .address = addrC,
+        }
+    );
+
+    // 3. Background bleAutoReconnect pre-ACL session is preempted when user initiates connect on B.
+    mgr.setNowMs(2000U);
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x00U,
+                    .addressType = AddressType::Random,
+                    .address = addrBonded,
+                    .data = {2U, 0x01U, 0x06U, 3U, 0x03U, 0x12U, 0x18U},
+                    .rssi = -55,
+                },
+            },
+        }
+    );
+    TEST_CHECK(backend.m_openedChannels.size() == 4U);
+    TEST_CHECK(backend.m_openedChannels[3].remoteAddr == addrBonded);
+
+    std::optional<Result<void>> preemptPairResB;
+    mgr.pairDeviceAsync(pathB, ":1.91", [&](Result<void> r) { preemptPairResB = r; });
+    TEST_CHECK(backend.m_canceledConnects.back() == addrBonded);
+    TEST_CHECK(backend.m_openedChannels.size() == 4U); // waits for bonded cancel completion
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0x02U,
+            .handle = 0U,
+            .peerAddressType = AddressType::Random,
+            .address = addrBonded,
+        }
+    );
+    TEST_CHECK(backend.m_openedChannels.size() == 5U);
+    TEST_CHECK(backend.m_openedChannels[4].remoteAddr == addrB);
+
+    // 4. SMP pairing success starts GATT immediately, and post-pair disconnect retries Connect once transparently.
+    const int attB = backend.m_openedChannels[4].fd;
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0091U,
+            .peerAddressType = AddressType::Random,
+            .address = addrB,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(attB).has_value());
+    TEST_CHECK(backend.m_openedChannels.size() == 6U);
+    const int smpB = backend.m_openedChannels[5].fd;
+    TEST_CHECK(backend.processWriteEvents(smpB).has_value());
+
+    // Complete Legacy JustWorks SMP pairing
+    TEST_CHECK(backend.m_outboundPackets.contains(smpB) && !backend.m_outboundPackets[smpB].empty());
+    const auto preq = backend.m_outboundPackets[smpB].back();
+    TEST_CHECK(preq.size() == 7U && preq[0] == 0x01U);
+    const std::array<std::uint8_t, 7> pres = {0x02U, 0x03U, 0x00U, 0x01U, 16U, 0x01U, 0x00U};
+    backend.m_inboundPackets[smpB].emplace_back(pres.begin(), pres.end());
+    TEST_CHECK(backend.processEvents(smpB).has_value());
+    const auto pcInit = backend.m_outboundPackets[smpB].back();
+    TEST_CHECK(pcInit.size() == 17U && pcInit[0] == 0x03U);
+    std::array<std::uint8_t, 16> zeroTk{};
+    std::array<std::uint8_t, 16> nbBe{};
+    nbBe.fill(0x33U);
+    const auto cbBe = ble::smpC1(
+        zeroTk, nbBe, std::span<const std::uint8_t, 7>(preq.data(), 7U), pres, 0x00U, adapterAddr, 0x01U, addrB
+    );
+    std::vector<std::uint8_t> cbPdu(17U);
+    cbPdu[0] = 0x03U;
+    std::ranges::reverse_copy(cbBe, cbPdu.begin() + 1);
+    backend.m_inboundPackets[smpB].push_back(std::move(cbPdu));
+    TEST_CHECK(backend.processEvents(smpB).has_value());
+    std::vector<std::uint8_t> rbPdu(17U);
+    rbPdu[0] = 0x04U;
+    std::ranges::reverse_copy(nbBe, rbPdu.begin() + 1);
+    backend.m_inboundPackets[smpB].push_back(std::move(rbPdu));
+    TEST_CHECK(backend.processEvents(smpB).has_value());
+    backend.m_outboundPackets[attB].clear();
+    mgr.handleHciEvent("hci0", hci::EvtEncryptionChange{.status = 0U, .handle = 0x0091U, .enabled = 1U});
+    TEST_CHECK(preemptPairResB.has_value() && preemptPairResB->has_value());
+    // GATT MTU Exchange started immediately on attB upon SMP success without waiting for Connect()
+    TEST_CHECK(
+        backend.m_outboundPackets.contains(attB)
+        && backend.m_outboundPackets[attB].front() == (std::vector<std::uint8_t>{0x02U, 0xF7U, 0x00U})
+    );
+
+    // Applet calls Connect() and peripheral drops pairing link (reason=0x13) before Connected=true -> 1-shot retry!
+    std::optional<Result<void>> postPairConnRes;
+    mgr.connectDeviceAsync(pathB, [&](Result<void> r) { postPairConnRes = r; });
+    TEST_CHECK(!postPairConnRes.has_value());
+    mgr.handleHciEvent("hci0", hci::EvtDisconnectionComplete{.status = 0U, .handle = 0x0091U, .reason = 0x13U});
+    TEST_CHECK(!postPairConnRes.has_value());
+    mgr.tick(2250U);
+    TEST_CHECK(backend.m_openedChannels.size() == 7U);
+    const int attB2 = backend.m_openedChannels[6].fd;
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x0092U,
+            .peerAddressType = AddressType::Random,
+            .address = addrB,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(attB2).has_value());
+    mgr.handleHciEvent("hci0", hci::EvtEncryptionChange{.status = 0U, .handle = 0x0092U, .enabled = 1U});
+    backend.m_inboundPackets[attB2].push_back({0x03U, 247U, 0U});
+    backend.m_inboundPackets[attB2].push_back({0x01U, 0x10U, 0U, 0U, 0x0AU});
+    TEST_CHECK(backend.processEvents(attB2).has_value());
+    TEST_CHECK(postPairConnRes.has_value() && postPairConnRes->has_value());
+  }
+
+  void testBleQueueEdgeCases() {
+    using namespace bsdbluezd;
+    test::MockAdapterBackend backend;
+    MemoryDeviceStore store;
+    AgentRegistry agents;
+    test::MockAgentClient agentClient;
+    test::MockNotifier notifier;
+    const auto adapterAddr = *BdAddr::parse("B0:60:88:AE:1B:C1");
+    backend.m_adapters.push_back(
+        AdapterInfo{.id = "hci0", .netgraphNode = "ubt0hci", .address = adapterAddr, .name = "flowx13", .powered = true}
+    );
+    BluetoothManager mgr(backend, store, agents, agentClient, notifier);
+    TEST_CHECK(mgr.initialize(1000U).has_value());
+
+    const auto addr1 = *BdAddr::parse("E1:11:22:33:44:01");
+    const auto addr2 = *BdAddr::parse("E1:11:22:33:44:02");
+    const auto addrBonded = *BdAddr::parse("E1:11:22:33:44:03");
+
+    DeviceState bonded{};
+    bonded.adapterPath = "/org/bluez/hci0";
+    bonded.address = addrBonded;
+    bonded.path = deviceObjectPath("/org/bluez/hci0", addrBonded);
+    bonded.addressType = AddressType::Random;
+    bonded.transport = DeviceTransport::Le;
+    bonded.uuids = {"00001812-0000-1000-8000-00805f9b34fb"};
+    bonded.paired = true;
+    bonded.trusted = true;
+    bonded.hasLtk = true;
+    bonded.ltk.fill(0x42U);
+    TEST_CHECK(store.saveDevice(adapterAddr, bonded).has_value());
+    TEST_CHECK(mgr.syncAdapters(1000U).has_value());
+
+    for (const auto& [addr, name] : std::vector<std::pair<BdAddr, std::string>>{
+             {addr1, "Edge Mouse 1"},
+             {addr2, "Edge Mouse 2"},
+         }) {
+      std::vector<std::uint8_t> data = {2U, 0x01U, 0x06U, 3U, 0x03U, 0x12U, 0x18U};
+      data.push_back(static_cast<std::uint8_t>(1U + name.size()));
+      data.push_back(0x09U);
+      data.insert(data.end(), name.begin(), name.end());
+      mgr.handleHciEvent(
+          "hci0",
+          hci::EvtLeAdvertisingReport{
+              .reports = {
+                  hci::LeAdvertisingReportItem{
+                      .eventType = 0x00U,
+                      .addressType = AddressType::Random,
+                      .address = addr,
+                      .data = std::move(data),
+                      .rssi = -45,
+                  },
+              },
+          }
+      );
+    }
+    const std::string path1 = deviceObjectPath("/org/bluez/hci0", addr1);
+    const std::string path2 = deviceObjectPath("/org/bluez/hci0", addr2);
+
+    // 1. Coalesce pairDeviceAsync onto queued connectDeviceAsync on deferred addr2, sync connectDevice behind
+    // addr1, and tick() while addr1 is still pre-ACL (exercising collectReadyDeferredConnectsLocked bleCreateBusy).
+    std::optional<Result<void>> pair1Res;
+    std::optional<Result<void>> conn2Res;
+    std::optional<Result<void>> pair2Res;
+    mgr.setNowMs(1500U);
+    mgr.pairDeviceAsync(path1, ":1.92", [&](Result<void> r) { pair1Res = r; });
+    mgr.connectDeviceAsync(path2, [&](Result<void> r) { conn2Res = r; });
+    mgr.pairDeviceAsync(path2, ":1.92", [&](Result<void> r) { pair2Res = r; });
+    const std::size_t opened1 = backend.m_openedChannels.size();
+    TEST_CHECK(opened1 == 1U);
+    mgr.tick(1600U);
+    TEST_CHECK(backend.m_openedChannels.size() == opened1);
+
+    // Bonded HID advertisement is suppressed while addr1 has pending ops / pre-ACL session
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeAdvertisingReport{
+            .reports = {
+                hci::LeAdvertisingReportItem{
+                    .eventType = 0x04U,
+                    .addressType = AddressType::Random,
+                    .address = addrBonded,
+                    .data = {2U, 0x01U, 0x06U, 3U, 0x03U, 0x12U, 0x18U},
+                    .rssi = -50,
+                },
+            },
+        }
+    );
+    TEST_CHECK(backend.m_openedChannels.size() == opened1);
+
+    // Sync connectDevice for addrBonded defers behind addr1
+    const auto syncRes = mgr.connectDevice("/org/bluez/hci0", addrBonded, AddressType::Random);
+    TEST_CHECK(syncRes.has_value() && *syncRes == bonded.path);
+    TEST_CHECK(backend.m_openedChannels.size() == opened1);
+
+    // Cancel addr1 -> leCancelPending deadline expires after +250ms in tick(), launching addr2 while addrBonded stays
+    // queued!
+    TEST_CHECK(mgr.cancelPairing(path1).has_value());
+    TEST_CHECK(pair1Res.has_value() && pair1Res->error().code == BluezError::AuthenticationCanceled);
+    mgr.tick(1900U);
+    TEST_CHECK(backend.m_openedChannels.size() == opened1 + 1U);
+    TEST_CHECK(backend.m_openedChannels.back().remoteAddr == addr2);
+
+    // Simulate writable failure on addr2 with handle set -> disconnects half-open handle and settles both pair2 &
+    // conn2!
+    const int att2 = backend.m_openedChannels.back().fd;
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x00A1U,
+            .peerAddressType = AddressType::Random,
+            .address = addr2,
+        }
+    );
+    backend.m_channelConnectErrors[att2] = "mock connect failed";
+    TEST_CHECK(backend.processWriteEvents(att2).has_value());
+    TEST_CHECK(pair2Res.has_value() && !pair2Res->has_value());
+    TEST_CHECK(conn2Res.has_value() && !conn2Res->has_value());
+    TEST_CHECK(!backend.m_disconnectedHandles.empty() && backend.m_disconnectedHandles.back() == 0x00A1U);
+
+    // Now addrBonded launched via writeReadyConnects when addr2 failed; simulate Security Request (0x0B) on SMP
+    // channel!
+    TEST_CHECK(backend.m_openedChannels.size() >= 3U);
+    TEST_CHECK(backend.m_openedChannels.back().remoteAddr == addrBonded);
+    const int attBonded = backend.m_openedChannels.back().fd;
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x00A2U,
+            .peerAddressType = AddressType::Random,
+            .address = addrBonded,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(attBonded).has_value());
+    const int smpBonded = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(smpBonded).has_value());
+    backend.m_sentCommands.clear();
+    backend.m_inboundPackets[smpBonded].push_back({0x0BU, 0x01U});
+    TEST_CHECK(backend.processEvents(smpBonded).has_value());
+    // EvtLeConnectionComplete already sent buildLeEnableEncryptionCmd (triedSavedLtk = true), or disconnect cleanly:
+    mgr.handleHciEvent("hci0", hci::EvtDisconnectionComplete{.status = 0U, .handle = 0x00A2U, .reason = 0x13U});
+
+    // Coalesce pairDeviceAsync onto an active ATT+SMP connectDeviceAsync + test openL2capChannel failure
+    std::optional<Result<void>> conn1Res;
+    std::optional<Result<void>> pairCoalesceRes;
+    mgr.connectDeviceAsync(path1, [&](Result<void> r) { conn1Res = r; });
+    const int att1Coalesce = backend.m_openedChannels.back().fd;
+    mgr.handleHciEvent(
+        "hci0",
+        hci::EvtLeConnectionComplete{
+            .status = 0U,
+            .handle = 0x00A3U,
+            .peerAddressType = AddressType::Random,
+            .address = addr1,
+        }
+    );
+    TEST_CHECK(backend.processWriteEvents(att1Coalesce).has_value());
+    const int smp1Coalesce = backend.m_openedChannels.back().fd;
+    TEST_CHECK(backend.processWriteEvents(smp1Coalesce).has_value());
+    mgr.pairDeviceAsync(path1, ":1.92", [&](Result<void> r) { pairCoalesceRes = r; });
+    backend.closeChannelFd(att1Coalesce);
+    TEST_CHECK(backend.processEvents(att1Coalesce).has_value());
+    TEST_CHECK(conn1Res.has_value() && !conn1Res->has_value());
+    TEST_CHECK(pairCoalesceRes.has_value() && !pairCoalesceRes->has_value());
+
+    backend.m_failL2capChannel = true;
+    std::optional<Result<void>> failChanRes;
+    mgr.connectDeviceAsync(path2, [&](Result<void> r) { failChanRes = r; });
+    TEST_CHECK(failChanRes.has_value() && !failChanRes->has_value());
+    backend.m_failL2capChannel = false;
+
+    // Exercise audio profile / codec / connectProfileAsync validation & error paths
+    std::optional<Result<void>> profErr;
+    mgr.connectProfileAsync(
+        "/org/bluez/hci0/dev_FF_FF_FF_FF_FF_FF", "0000110b-0000-1000-8000-00805f9b34fb",
+        [&](Result<void> r) { profErr = r; }
+    );
+    TEST_CHECK(profErr.has_value() && !profErr->has_value());
+    TEST_CHECK(!mgr.setAudioProfile("/org/bluez/hci0/dev_FF_FF_FF_FF_FF_FF", "off").has_value());
+    TEST_CHECK(!mgr.setAudioProfile(path2, "a2dp_sink").has_value());
+    TEST_CHECK(!mgr.setAudioCodec(path2, "bogus", "high").has_value());
+    TEST_CHECK(!mgr.setAudioCodec("/org/bluez/hci0/dev_FF_FF_FF_FF_FF_FF", "aac", "high").has_value());
+    TEST_CHECK(!mgr.disconnectProfile("/org/bluez/hci0/dev_FF_FF_FF_FF_FF_FF", "0000110b-0000-1000-8000-00805f9b34fb")
+                    .has_value());
+    TEST_CHECK(!mgr.disconnectProfile(path2, "0000110b-0000-1000-8000-00805f9b34fb").has_value());
   }
 
 } // namespace
@@ -3330,5 +4934,11 @@ int main(int argc, char** argv) {
   testManagerConnectionReliability();
   testManagerDeadlinesAndErrorFallbacks();
   testManagerTeardownDispatchesEventsBeforeStopAudio();
+  testNetgraphBackendHidChannels();
+  testHidAndBleWorkflows();
+  testHidAndBleCoverageExtras();
+  testBleSessionTimeoutCancelAndSecurityReq();
+  testBleConnectSerializationAndPostPairRetry();
+  testBleQueueEdgeCases();
   return 0;
 }

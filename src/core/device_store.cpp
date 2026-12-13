@@ -41,17 +41,49 @@ namespace bsdbluezd {
       }
     };
 
-    [[nodiscard]] std::string formatKeyHex(std::span<const std::uint8_t, 16> key) {
+    [[nodiscard]] std::string formatBytesHex(std::span<const std::uint8_t> bytes) {
       static constexpr std::array<char, 16> kHex = {'0', '1', '2', '3', '4', '5', '6', '7',
                                                     '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
       std::string out;
-      out.reserve(32U);
-      for (const std::uint8_t b : key) {
+      out.reserve(bytes.size() * 2U);
+      for (const std::uint8_t b : bytes) {
         out.push_back(kHex[(static_cast<unsigned>(b) >> 4U) & 0x0FU]);
         out.push_back(kHex[static_cast<unsigned>(b) & 0x0FU]);
       }
       return out;
     }
+
+    [[nodiscard]] bool parseVarBytesHex(std::string_view hex, std::vector<std::uint8_t>& out, std::size_t maxBytes) {
+      if (hex.empty() || (hex.size() % 2U) != 0U || (hex.size() / 2U) > maxBytes) {
+        return false;
+      }
+      auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') {
+          return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+          return 10 + (c - 'a');
+        }
+        if (c >= 'A' && c <= 'F') {
+          return 10 + (c - 'A');
+        }
+        return -1;
+      };
+      std::vector<std::uint8_t> parsed;
+      parsed.reserve(hex.size() / 2U);
+      for (std::size_t i = 0U; i < hex.size(); i += 2U) {
+        const int hi = nib(hex[i]);
+        const int lo = nib(hex[i + 1U]);
+        if (hi < 0 || lo < 0) {
+          return false;
+        }
+        parsed.push_back(static_cast<std::uint8_t>((static_cast<unsigned>(hi) << 4U) | static_cast<unsigned>(lo)));
+      }
+      out = std::move(parsed);
+      return true;
+    }
+
+    [[nodiscard]] std::string formatKeyHex(std::span<const std::uint8_t, 16> key) { return formatBytesHex(key); }
 
     [[nodiscard]] bool parseKeyHex(std::string_view hex, std::array<std::uint8_t, 16>& out) noexcept {
       if (hex.size() != 32U) {
@@ -108,12 +140,41 @@ namespace bsdbluezd {
       out += "blocked=" + std::string(d.blocked ? "1" : "0") + "\n";
       out += "wake_allowed=" + std::string(d.wakeAllowed ? "1" : "0") + "\n";
       out += "legacy_pairing=" + std::string(d.legacyPairing ? "1" : "0") + "\n";
+      out += "transport=" + std::string(deviceTransportToString(d.transport)) + "\n";
+      if (d.vendorId != 0U) {
+        out += "vendor_id_source=" + std::to_string(d.vendorIdSource) + "\n";
+        out += "vendor_id=" + std::to_string(d.vendorId) + "\n";
+        out += "product_id=" + std::to_string(d.productId) + "\n";
+        out += "product_version=" + std::to_string(d.productVersion) + "\n";
+      }
+      if (d.hidControlPsm != 0x0011U) {
+        out += "hid_control_psm=" + std::to_string(d.hidControlPsm) + "\n";
+      }
+      if (d.hidInterruptPsm != 0x0013U) {
+        out += "hid_interrupt_psm=" + std::to_string(d.hidInterruptPsm) + "\n";
+      }
+      if (d.hidBootDevice) {
+        out += "hid_boot_device=1\n";
+      }
+      if (!d.hidReportMap.empty()) {
+        out += "hid_report_map=" + formatBytesHex(d.hidReportMap) + "\n";
+      }
       for (const auto& u : d.uuids) {
         out += "uuid=" + u + "\n";
       }
       if (d.hasLinkKey) {
         out += "link_key=" + formatKeyHex(d.linkKey) + "\n";
         out += "link_key_type=" + std::to_string(d.linkKeyType) + "\n";
+      }
+      if (d.hasLtk) {
+        out += "ltk=" + formatKeyHex(d.ltk) + "\n";
+        out += "ltk_ediv=" + std::to_string(d.ltkEdiv) + "\n";
+        out += "ltk_rand=" + std::to_string(d.ltkRand) + "\n";
+        out += "ltk_authenticated=" + std::string(d.ltkAuthenticated ? "1" : "0") + "\n";
+        out += "ltk_key_size=" + std::to_string(d.ltkKeySize) + "\n";
+      }
+      if (d.hasIrk) {
+        out += "irk=" + formatKeyHex(d.irk) + "\n";
       }
       if (d.audio.hasProfileOverride || d.audio.activeProfile != AudioProfile::Off) {
         out += "audio_profile=" + std::string(audioProfileToString(d.audio.activeProfile)) + "\n";
@@ -210,6 +271,65 @@ namespace bsdbluezd {
           if (const auto q = parseAudioQuality(v)) {
             d.audio.quality = *q;
           }
+        } else if (k == "transport") {
+          if (const auto tr = parseDeviceTransport(v)) {
+            d.transport = *tr;
+          }
+        } else if (k == "vendor_id_source") {
+          std::uint16_t tmp = 0U;
+          if (std::from_chars(v.data(), v.data() + v.size(), tmp).ec == std::errc{}) {
+            d.vendorIdSource = tmp;
+          }
+        } else if (k == "vendor_id") {
+          std::uint16_t tmp = 0U;
+          if (std::from_chars(v.data(), v.data() + v.size(), tmp).ec == std::errc{}) {
+            d.vendorId = tmp;
+          }
+        } else if (k == "product_id") {
+          std::uint16_t tmp = 0U;
+          if (std::from_chars(v.data(), v.data() + v.size(), tmp).ec == std::errc{}) {
+            d.productId = tmp;
+          }
+        } else if (k == "product_version") {
+          std::uint16_t tmp = 0U;
+          if (std::from_chars(v.data(), v.data() + v.size(), tmp).ec == std::errc{}) {
+            d.productVersion = tmp;
+          }
+        } else if (k == "hid_control_psm") {
+          std::uint16_t tmp = 0U;
+          if (std::from_chars(v.data(), v.data() + v.size(), tmp).ec == std::errc{} && tmp != 0U) {
+            d.hidControlPsm = tmp;
+          }
+        } else if (k == "hid_interrupt_psm") {
+          std::uint16_t tmp = 0U;
+          if (std::from_chars(v.data(), v.data() + v.size(), tmp).ec == std::errc{} && tmp != 0U) {
+            d.hidInterruptPsm = tmp;
+          }
+        } else if (k == "hid_boot_device") {
+          d.hidBootDevice = (v == "1");
+        } else if (k == "hid_report_map") {
+          (void)parseVarBytesHex(v, d.hidReportMap, 4096U);
+        } else if (k == "ltk") {
+          d.hasLtk = parseKeyHex(v, d.ltk);
+        } else if (k == "ltk_ediv") {
+          std::uint16_t tmp = 0U;
+          if (std::from_chars(v.data(), v.data() + v.size(), tmp).ec == std::errc{}) {
+            d.ltkEdiv = tmp;
+          }
+        } else if (k == "ltk_rand") {
+          std::uint64_t tmp = 0U;
+          if (std::from_chars(v.data(), v.data() + v.size(), tmp).ec == std::errc{}) {
+            d.ltkRand = tmp;
+          }
+        } else if (k == "ltk_authenticated") {
+          d.ltkAuthenticated = (v == "1");
+        } else if (k == "ltk_key_size") {
+          std::uint8_t tmp = 16U;
+          if (std::from_chars(v.data(), v.data() + v.size(), tmp).ec == std::errc{} && tmp >= 7U && tmp <= 16U) {
+            d.ltkKeySize = tmp;
+          }
+        } else if (k == "irk") {
+          d.hasIrk = parseKeyHex(v, d.irk);
         }
       }
       if (d.address.isZero()) {
@@ -543,7 +663,25 @@ namespace bsdbluezd {
   std::vector<HcsecdKeyEntry> FileDeviceStore::loadLegacyKeys() {
     auto keys = parseHcsecdKeysText(readPlainFileIfPresent(m_hcsecdKeysPath));
     auto conf = parseHcsecdConfigText(readPlainFileIfPresent(m_hcsecdConfPath));
+    static constexpr std::array<std::uint8_t, 16> kStockSampleKey{
+        0x00U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0x77U, 0x88U, 0x99U, 0xAAU, 0xBBU, 0xCCU, 0xDDU, 0xEEU, 0xFFU,
+    };
+    auto isStockSampleDummy = [](const HcsecdKeyEntry& entry) {
+      const std::string addrStr = entry.address.toString();
+      if (addrStr == "00:01:02:03:04:05") {
+        return !entry.hasKey && entry.name == "Dummy";
+      }
+      if (addrStr == "00:11:22:33:44:55") {
+        const bool isSampleName = entry.name.empty() || entry.name == "Dummy";
+        const bool isSampleKey = !entry.hasKey || (entry.key == kStockSampleKey);
+        return isSampleName && isSampleKey;
+      }
+      return false;
+    };
     for (const auto& c : conf) {
+      if (isStockSampleDummy(c)) {
+        continue;
+      }
       bool merged = false;
       for (auto& k : keys) {
         if (k.address == c.address) {
@@ -562,6 +700,7 @@ namespace bsdbluezd {
         keys.push_back(c);
       }
     }
+    std::erase_if(keys, isStockSampleDummy);
     return keys;
   }
 

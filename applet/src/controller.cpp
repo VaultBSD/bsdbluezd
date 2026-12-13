@@ -44,6 +44,12 @@ namespace bsdbluez::applet {
             m_model->setDaemonAvailable(true);
             m_model->setAdapters(std::move(adapters));
             m_model->setDevices(std::move(devices));
+            if (m_window != nullptr && !m_window->connectingDevicePath().isEmpty()) {
+              const auto dev = m_model->findDevice(m_window->connectingDevicePath().toStdString());
+              if (!dev.has_value() || dev->connected) {
+                m_window->setConnectingDevicePath({});
+              }
+            }
             syncViews();
           }
       );
@@ -57,20 +63,54 @@ namespace bsdbluez::applet {
         syncViews();
       });
       connect(m_client, &IBluetoothClient::deviceUpdated, this, [this](DeviceSnapshot dev) {
+        if ((dev.paired || dev.bonded) && !m_displayPromptDevicePath.empty() && dev.path == m_displayPromptDevicePath) {
+          m_displayPromptDevicePath.clear();
+          if (m_window != nullptr) {
+            m_window->dismissPairingPrompt();
+          }
+        }
+        if (m_window != nullptr && dev.connected && dev.path == m_window->connectingDevicePath().toStdString()) {
+          m_window->setConnectingDevicePath({});
+        }
         m_model->upsertDevice(std::move(dev));
         syncViews();
       });
       connect(m_client, &IBluetoothClient::deviceRemoved, this, [this](const QString& path) {
+        if (!m_displayPromptDevicePath.empty() && path.toStdString() == m_displayPromptDevicePath) {
+          m_displayPromptDevicePath.clear();
+          if (m_window != nullptr) {
+            m_window->dismissPairingPrompt();
+          }
+        }
+        if (m_window != nullptr && path == m_window->connectingDevicePath()) {
+          m_window->setConnectingDevicePath({});
+        }
         m_model->removeDevice(path.toStdString());
         syncViews();
       });
       connect(m_client, &IBluetoothClient::operationFailed, this, [this](const QString& msg) {
+        if (!m_displayPromptDevicePath.empty()) {
+          m_displayPromptDevicePath.clear();
+          if (m_window != nullptr) {
+            m_window->dismissPairingPrompt();
+          }
+        }
+        if (m_window != nullptr) {
+          m_window->setConnectingDevicePath({});
+        }
         m_model->setStatusBanner(msg.toStdString(), true);
         if (m_window != nullptr) {
           m_window->showBanner(msg, true);
         }
       });
       connect(m_client, &IBluetoothClient::operationSucceeded, this, [this](const QString& msg) {
+        if (m_window != nullptr && !m_window->connectingDevicePath().isEmpty()) {
+          if (msg == QString::fromUtf8("Device connected.")) {
+            m_window->setConnectingDevicePath({});
+          } else if (msg == QString::fromUtf8("Bluetooth scan stopped.")) {
+            return;
+          }
+        }
         m_model->setStatusBanner(msg.toStdString(), false);
         if (m_window != nullptr) {
           m_window->showBanner(msg, false);
@@ -80,13 +120,22 @@ namespace bsdbluez::applet {
 
     if (m_agent != nullptr && m_window != nullptr) {
       connect(m_agent, &BluezAgent::pairingPromptRequested, this, [this](PairingPrompt prompt) {
+        if (prompt.kind == PairingKind::DisplayPasskey || prompt.kind == PairingKind::DisplayPinCode) {
+          m_displayPromptDevicePath = prompt.devicePath;
+        } else {
+          m_displayPromptDevicePath.clear();
+        }
         if (const auto dev = m_model->findDevice(prompt.devicePath)) {
           prompt.deviceLabel = displayNameForDevice(*dev);
         }
         m_window->presentPairingPrompt(prompt);
       });
-      connect(m_agent, &BluezAgent::pairingPromptCanceled, this, [this] { m_window->dismissPairingPrompt(); });
+      connect(m_agent, &BluezAgent::pairingPromptCanceled, this, [this] {
+        m_displayPromptDevicePath.clear();
+        m_window->dismissPairingPrompt();
+      });
       connect(m_window, &MainWindow::pairingDecisionReady, this, [this](bool accepted, const QString& secret) {
+        m_displayPromptDevicePath.clear();
         if (m_agent != nullptr) {
           m_agent->respondToPendingPrompt(accepted, secret);
         }
@@ -136,9 +185,7 @@ namespace bsdbluez::applet {
         }
       });
       connect(m_window, &MainWindow::connectDeviceRequested, this, [this](const QString& path) {
-        if (m_client != nullptr) {
-          m_client->connectDevice(path);
-        }
+        beginConnectDevice(path);
       });
       connect(m_window, &MainWindow::disconnectDeviceRequested, this, [this](const QString& path) {
         if (m_client != nullptr) {
@@ -167,6 +214,8 @@ namespace bsdbluez::applet {
           }
       );
       connect(m_window, &MainWindow::quitRequested, this, &AppletController::quitRequested);
+      // Quit and Hide To Tray both hide (or exit) the window: never leave inquiry running behind them.
+      connect(m_window, &MainWindow::windowHidden, this, [this] { stopDiscoveryForAllScanningAdapters(); });
     }
   }
 
@@ -258,9 +307,7 @@ namespace bsdbluez::applet {
       }
       break;
     case MenuActionKind::ConnectDevice:
-      if (m_client != nullptr && !targetPath.isEmpty()) {
-        m_client->connectDevice(targetPath);
-      }
+      beginConnectDevice(targetPath);
       break;
     case MenuActionKind::DisconnectDevice:
       if (m_client != nullptr && !targetPath.isEmpty()) {
@@ -299,6 +346,35 @@ namespace bsdbluez::applet {
     case MenuActionKind::Quit:
       Q_EMIT quitRequested();
       break;
+    }
+  }
+
+  void AppletController::beginConnectDevice(const QString& devicePath) {
+    if (m_client == nullptr || devicePath.isEmpty()) {
+      return;
+    }
+    stopDiscoveryForAllScanningAdapters();
+    if (m_window != nullptr) {
+      m_window->setConnectingDevicePath(devicePath);
+      QString label = devicePath;
+      if (const auto dev = m_model->findDevice(devicePath.toStdString())) {
+        label = QString::fromStdString(displayNameForDevice(*dev));
+      }
+      const QString msg = QString::fromUtf8("Connecting to ") + label + QString::fromUtf8("...");
+      m_model->setStatusBanner(msg.toStdString(), false);
+      m_window->showBanner(msg, false);
+    }
+    m_client->connectDevice(devicePath);
+  }
+
+  void AppletController::stopDiscoveryForAllScanningAdapters() {
+    if (m_client == nullptr) {
+      return;
+    }
+    for (const auto& adapter : m_model->adapters()) {
+      if (adapter.discovering) {
+        m_client->stopDiscovery(QString::fromStdString(adapter.path));
+      }
     }
   }
 

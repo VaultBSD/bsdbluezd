@@ -43,6 +43,7 @@ int main() {
       while (!stop.load(std::memory_order_relaxed)) {
         const auto s = mgr.snapshot();
         TEST_CHECK(s.adapters.size() == 1U);
+        std::this_thread::yield();
       }
     });
   }

@@ -39,6 +39,8 @@ SOURCES=(
   "${ROOT_DIR}/src/core/types.cpp"
   "${ROOT_DIR}/src/core/hci_protocol.cpp"
   "${ROOT_DIR}/src/core/hcsecd_keys.cpp"
+  "${ROOT_DIR}/src/core/hid_report.cpp"
+  "${ROOT_DIR}/src/core/ble_protocol.cpp"
   "${ROOT_DIR}/src/core/config.cpp"
   "${ROOT_DIR}/src/core/device_store.cpp"
   "${ROOT_DIR}/src/core/agent_registry.cpp"

@@ -306,9 +306,169 @@ namespace bsdbluezd::test {
       return m_l2capHolds.contains(addr.toString());
     }
 
-    std::vector<int> eventFileDescriptors() const override { return {}; }
-    Result<void> processEvents(int /*fd*/) override { return {}; }
+    std::vector<int> eventFileDescriptors() const override {
+      const std::scoped_lock lock(m_mutex);
+      std::vector<int> fds;
+      for (const auto& [fd, wantW] : m_watchedFds) {
+        (void)wantW;
+        fds.push_back(fd);
+      }
+      return fds;
+    }
+
+    std::vector<int> writeEventFileDescriptors() const override {
+      const std::scoped_lock lock(m_mutex);
+      std::vector<int> fds;
+      for (const auto& [fd, wantW] : m_watchedFds) {
+        if (wantW) {
+          fds.push_back(fd);
+        }
+      }
+      return fds;
+    }
+
+    Result<void> processEvents(int fd) override {
+      ChannelEventCallback cb;
+      {
+        const std::scoped_lock lock(m_mutex);
+        cb = m_channelCallback;
+      }
+      if (cb) {
+        cb(fd, true, false);
+      }
+      return {};
+    }
+
+    Result<void> processWriteEvents(int fd) override {
+      ChannelEventCallback cb;
+      {
+        const std::scoped_lock lock(m_mutex);
+        cb = m_channelCallback;
+      }
+      if (cb) {
+        cb(fd, false, true);
+      }
+      return {};
+    }
+
     void setEventCallback(HciEventCallback callback) override { m_callback = std::move(callback); }
+    void setChannelEventCallback(ChannelEventCallback callback) override {
+      const std::scoped_lock lock(m_mutex);
+      m_channelCallback = std::move(callback);
+    }
+
+    Result<int> openL2capChannel(
+        std::string_view /*adapterId*/, const BdAddr& remoteAddr, AddressType addressType, bool isBle,
+        std::uint16_t psm, std::uint16_t cid
+    ) override {
+      const std::scoped_lock lock(m_mutex);
+      if (m_failL2capChannel) {
+        return makeError(BluezError::NotSupported, "mock L2CAP channel disabled");
+      }
+      const int fd = m_nextMockFd++;
+      m_openedChannels.push_back(
+          MockChannelOpen{
+              .fd = fd,
+              .remoteAddr = remoteAddr,
+              .addressType = addressType,
+              .isBle = isBle,
+              .psm = psm,
+              .cid = cid,
+          }
+      );
+      return fd;
+    }
+
+    Result<int> openL2capPsmListener(std::uint16_t psm) override {
+      const std::scoped_lock lock(m_mutex);
+      if (!m_enableListeners) {
+        return makeError(BluezError::NotSupported, "mock listener disabled");
+      }
+      const int fd = m_nextMockFd++;
+      m_listenerPsmByFd[fd] = psm;
+      return fd;
+    }
+
+    Result<int> acceptL2capClient(int listenFd, BdAddr& outRemoteAddr) override {
+      const std::scoped_lock lock(m_mutex);
+      const auto it = m_pendingAccepts.find(listenFd);
+      if (it == m_pendingAccepts.end() || it->second.empty()) {
+        return -1;
+      }
+      const auto addr = it->second.front();
+      it->second.erase(it->second.begin());
+      outRemoteAddr = addr;
+      return m_nextMockFd++;
+    }
+
+    Result<bool> checkL2capConnected(int fd) override {
+      const std::scoped_lock lock(m_mutex);
+      if (const auto it = m_channelConnectErrors.find(fd); it != m_channelConnectErrors.end()) {
+        return makeError(BluezError::ConnectionAttemptFailed, it->second);
+      }
+      if (m_pendingConnectFds.contains(fd)) {
+        return false;
+      }
+      return true;
+    }
+
+    Result<std::vector<std::uint8_t>> recvL2capPacket(int fd) override {
+      const std::scoped_lock lock(m_mutex);
+      if (m_closedFds.contains(fd)) {
+        return makeError(BluezError::DoesNotExist, "mock fd closed");
+      }
+      auto it = m_inboundPackets.find(fd);
+      if (it == m_inboundPackets.end() || it->second.empty()) {
+        return std::vector<std::uint8_t>{};
+      }
+      auto pkt = std::move(it->second.front());
+      it->second.erase(it->second.begin());
+      return pkt;
+    }
+
+    Result<void> sendL2capPacket(int fd, std::span<const std::uint8_t> data) override {
+      const std::scoped_lock lock(m_mutex);
+      m_outboundPackets[fd].emplace_back(data.begin(), data.end());
+      return {};
+    }
+
+    void closeChannelFd(int fd) override {
+      const std::scoped_lock lock(m_mutex);
+      m_closedFds.insert(fd);
+      m_watchedFds.erase(fd);
+    }
+
+    Result<int> openUinputDevice(const UinputDeviceConfig& cfg) override {
+      const std::scoped_lock lock(m_mutex);
+      if (m_failUinput) {
+        return makeError(BluezError::Failed, "mock uinput failed");
+      }
+      const int fd = m_nextUinputFd++;
+      m_uinputConfigs[fd] = cfg;
+      return fd;
+    }
+
+    Result<void> writeUinputEvents(int fd, std::span<const hid::EvdevEvent> events) override {
+      const std::scoped_lock lock(m_mutex);
+      auto& vec = m_uinputEvents[fd];
+      vec.insert(vec.end(), events.begin(), events.end());
+      return {};
+    }
+
+    void closeUinputDevice(int fd) override {
+      const std::scoped_lock lock(m_mutex);
+      m_closedUinputs.insert(fd);
+    }
+
+    void watchChannelFd(int fd, bool wantWrite) override {
+      const std::scoped_lock lock(m_mutex);
+      m_watchedFds[fd] = wantWrite;
+    }
+
+    void unwatchChannelFd(int fd) override {
+      const std::scoped_lock lock(m_mutex);
+      m_watchedFds.erase(fd);
+    }
 
     mutable std::mutex m_mutex;
     std::vector<AdapterInfo> m_adapters;
@@ -337,7 +497,35 @@ namespace bsdbluezd::test {
     std::map<std::string, AudioRuntimeStatus> m_audioStatusByAdapter;
     std::map<std::string, bool> m_l2capHolds;
     std::vector<std::string> m_callSequence;
+    struct MockChannelOpen {
+      int fd = -1;
+      BdAddr remoteAddr{};
+      AddressType addressType = AddressType::Public;
+      bool isBle = false;
+      std::uint16_t psm = 0;
+      std::uint16_t cid = 0;
+    };
+
     HciEventCallback m_callback;
+    ChannelEventCallback m_channelCallback;
+    bool m_failL2capChannel = false;
+    bool m_enableListeners = false;
+    bool m_failUinput = false;
+    int m_nextMockFd = 100;
+    int m_nextUinputFd = 5000;
+    std::vector<MockChannelOpen> m_openedChannels;
+    std::map<std::uint16_t, int> m_listenerFdByPsm;
+    std::map<int, std::uint16_t> m_listenerPsmByFd;
+    std::map<int, std::vector<BdAddr>> m_pendingAccepts;
+    std::map<int, std::string> m_channelConnectErrors;
+    std::set<int> m_pendingConnectFds;
+    std::map<int, std::vector<std::vector<std::uint8_t>>> m_inboundPackets;
+    std::map<int, std::vector<std::vector<std::uint8_t>>> m_outboundPackets;
+    std::map<int, bool> m_watchedFds;
+    std::set<int> m_closedFds;
+    std::map<int, UinputDeviceConfig> m_uinputConfigs;
+    std::map<int, std::vector<hid::EvdevEvent>> m_uinputEvents;
+    std::set<int> m_closedUinputs;
   };
 
 } // namespace bsdbluezd::test

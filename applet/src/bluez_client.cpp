@@ -22,6 +22,8 @@ module;
 #include <QVariantMap>
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -49,6 +51,29 @@ namespace bsdbluez::applet {
         return err.name();
       }
       return fallback;
+    }
+
+    [[nodiscard]] bool appletDebugEnabled() noexcept {
+      const char* val = std::getenv("BSDBLUEZ_APPLET_DEBUG");
+      return val != nullptr && val[0] != '\0' && val[0] != '0';
+    }
+
+    void logDbusDebug(const char* op, const QString& path, const QDBusError* err = nullptr) {
+      if (!appletDebugEnabled()) {
+        return;
+      }
+      const QByteArray pathUtf = path.toUtf8();
+      if (err != nullptr && err->isValid()) {
+        const QByteArray nameUtf = err->name().toUtf8();
+        const QByteArray msgUtf = err->message().toUtf8();
+        (void)std::fprintf(
+            stderr, "bsdbluez-applet: %s(%s) error: %s (%s)\n", op, pathUtf.constData(), nameUtf.constData(),
+            msgUtf.constData()
+        );
+      } else {
+        (void)std::fprintf(stderr, "bsdbluez-applet: %s(%s) ok\n", op, pathUtf.constData());
+      }
+      (void)std::fflush(stderr);
     }
 
   } // namespace
@@ -96,19 +121,25 @@ namespace bsdbluez::applet {
   void BluezDbusClient::launchVoidCall(
       const QDBusMessage& msg, int timeoutMs, const QString& errPrefix, const QString& okMsg, bool refreshOnError
   ) {
-    launchCall(m_bus.asyncCall(msg, timeoutMs), [this, errPrefix, okMsg, refreshOnError](QDBusPendingCallWatcher* w) {
-      const QDBusPendingReply<> reply(*w);
-      if (reply.isError()) {
-        Q_EMIT operationFailed(friendlyDbusError(reply.error(), errPrefix));
-        if (refreshOnError) {
-          refreshAll();
+    launchCall(
+        m_bus.asyncCall(msg, timeoutMs), [this, msg, errPrefix, okMsg, refreshOnError](QDBusPendingCallWatcher* w) {
+          const QDBusPendingReply<> reply(*w);
+          const QByteArray memUtf = msg.member().toUtf8();
+          if (reply.isError()) {
+            const QDBusError err = reply.error();
+            logDbusDebug(memUtf.constData(), msg.path(), &err);
+            Q_EMIT operationFailed(friendlyDbusError(err, errPrefix));
+            if (refreshOnError) {
+              refreshAll();
+            }
+            return;
+          }
+          logDbusDebug(memUtf.constData(), msg.path());
+          if (!okMsg.isEmpty()) {
+            Q_EMIT operationSucceeded(okMsg);
+          }
         }
-        return;
-      }
-      if (!okMsg.isEmpty()) {
-        Q_EMIT operationSucceeded(okMsg);
-      }
-    });
+    );
   }
 
   bool BluezDbusClient::isDaemonOnline() const {
@@ -146,10 +177,13 @@ namespace bsdbluez::applet {
       }
     }
     snap.address = sanitizeDisplayText(devProps.value(QString::fromUtf8("Address")).toString().toStdString(), 32U);
+    snap.addressType =
+        sanitizeDisplayText(devProps.value(QString::fromUtf8("AddressType")).toString().toStdString(), 16U);
     snap.name = sanitizeDisplayText(devProps.value(QString::fromUtf8("Name")).toString().toStdString());
     snap.alias = sanitizeDisplayText(devProps.value(QString::fromUtf8("Alias")).toString().toStdString());
     snap.icon = sanitizeDisplayText(devProps.value(QString::fromUtf8("Icon")).toString().toStdString(), 64U);
     snap.deviceClass = devProps.value(QString::fromUtf8("Class")).toUInt();
+    snap.appearance = static_cast<std::uint16_t>(devProps.value(QString::fromUtf8("Appearance")).toUInt() & 0xFFFFU);
     snap.paired = devProps.value(QString::fromUtf8("Paired")).toBool();
     snap.bonded = devProps.value(QString::fromUtf8("Bonded")).toBool();
     snap.trusted = devProps.value(QString::fromUtf8("Trusted")).toBool();
@@ -330,28 +364,48 @@ namespace bsdbluez::applet {
       Q_EMIT operationFailed(QString::fromUtf8("Invalid Bluetooth device D-Bus object path"));
       return;
     }
-    const QDBusObjectPath objPath(devicePath);
     const QString dIface = QString::fromUtf8(kDeviceIface);
+    if (!m_activeConnectPath.isEmpty() && m_activeConnectPath != devicePath) {
+      QDBusMessage cancelMsg = QDBusMessage::createMethodCall(
+          QString::fromUtf8(kBluezService), m_activeConnectPath, dIface, QString::fromUtf8("CancelPairing")
+      );
+      auto* watcher = new QDBusPendingCallWatcher(m_bus.asyncCall(cancelMsg, 3000), this);
+      connect(watcher, &QDBusPendingCallWatcher::finished, watcher, &QObject::deleteLater);
+    }
+    const std::uint64_t gen = ++m_connectGeneration;
+    m_activeConnectPath = devicePath;
+
+    const QDBusObjectPath objPath(devicePath);
     const bool alreadyPaired = m_cachedObjects.value(objPath).value(dIface).value(QString::fromUtf8("Paired")).toBool();
+    logDbusDebug(alreadyPaired ? "connectDevice.paired" : "connectDevice.pair", devicePath);
     if (alreadyPaired) {
-      callDeviceConnect(devicePath);
+      callDeviceConnect(devicePath, gen);
       return;
     }
 
     QDBusMessage pairMsg =
         QDBusMessage::createMethodCall(QString::fromUtf8(kBluezService), devicePath, dIface, QString::fromUtf8("Pair"));
-    launchCall(m_bus.asyncCall(pairMsg, 35000), [this, devicePath](QDBusPendingCallWatcher* w) {
+    launchCall(m_bus.asyncCall(pairMsg, 60000), [this, devicePath, gen](QDBusPendingCallWatcher* w) {
+      if (gen != m_connectGeneration) {
+        return;
+      }
       const QDBusPendingReply<> reply(*w);
-      if (reply.isError() && reply.error().name() != QString::fromUtf8("org.bluez.Error.AlreadyExists")) {
-        Q_EMIT operationFailed(friendlyDbusError(reply.error(), QString::fromUtf8("Pairing failed")));
+      const QDBusError err = reply.error();
+      const QString errName = err.name();
+      logDbusDebug("Pair", devicePath, reply.isError() ? &err : nullptr);
+      if (reply.isError()
+          && errName != QString::fromUtf8("org.bluez.Error.AlreadyExists")
+          && errName != QString::fromUtf8("org.bluez.Error.NotSupported")) {
+        m_activeConnectPath.clear();
+        Q_EMIT operationFailed(friendlyDbusError(err, QString::fromUtf8("Pairing failed")));
         refreshAll();
         return;
       }
-      setDeviceTrustedAndConnect(devicePath);
+      setDeviceTrustedAndConnect(devicePath, gen);
     });
   }
 
-  void BluezDbusClient::setDeviceTrustedAndConnect(const QString& devicePath) {
+  void BluezDbusClient::setDeviceTrustedAndConnect(const QString& devicePath, std::uint64_t generation) {
     QDBusMessage trustMsg = QDBusMessage::createMethodCall(
         QString::fromUtf8(kBluezService), devicePath, QString::fromUtf8(kPropertiesIface), QString::fromUtf8("Set")
     );
@@ -359,24 +413,47 @@ namespace bsdbluez::applet {
         << QString::fromUtf8(kDeviceIface)
         << QString::fromUtf8("Trusted")
         << QVariant::fromValue(QDBusVariant(true));
-    launchCall(m_bus.asyncCall(trustMsg, 4000), [this, devicePath](QDBusPendingCallWatcher* /*w*/) {
-      callDeviceConnect(devicePath);
+    launchCall(m_bus.asyncCall(trustMsg, 4000), [this, devicePath, generation](QDBusPendingCallWatcher* w) {
+      if (generation != m_connectGeneration) {
+        return;
+      }
+      const QDBusPendingReply<> reply(*w);
+      const QDBusError err = reply.error();
+      logDbusDebug("SetTrusted", devicePath, reply.isError() ? &err : nullptr);
+      callDeviceConnect(devicePath, generation);
     });
   }
 
-  void BluezDbusClient::callDeviceConnect(const QString& devicePath) {
+  void BluezDbusClient::callDeviceConnect(const QString& devicePath, std::uint64_t generation) {
     QDBusMessage connMsg = QDBusMessage::createMethodCall(
         QString::fromUtf8(kBluezService), devicePath, QString::fromUtf8(kDeviceIface), QString::fromUtf8("Connect")
     );
-    launchVoidCall(
-        connMsg, 25000, QString::fromUtf8("Device connection failed"), QString::fromUtf8("Device connected."), true
-    );
+    launchCall(m_bus.asyncCall(connMsg, 25000), [this, devicePath, generation](QDBusPendingCallWatcher* w) {
+      if (generation != m_connectGeneration) {
+        return;
+      }
+      m_activeConnectPath.clear();
+      const QDBusPendingReply<> reply(*w);
+      if (reply.isError()) {
+        const QDBusError err = reply.error();
+        logDbusDebug("Connect", devicePath, &err);
+        Q_EMIT operationFailed(friendlyDbusError(err, QString::fromUtf8("Device connection failed")));
+        refreshAll();
+        return;
+      }
+      logDbusDebug("Connect", devicePath);
+      Q_EMIT operationSucceeded(QString::fromUtf8("Device connected."));
+    });
   }
 
   void BluezDbusClient::disconnectDevice(const QString& devicePath) {
     if (!isValidObjectPath(devicePath.toStdString())) {
       Q_EMIT operationFailed(QString::fromUtf8("Invalid Bluetooth device D-Bus object path"));
       return;
+    }
+    if (m_activeConnectPath == devicePath) {
+      m_activeConnectPath.clear();
+      ++m_connectGeneration;
     }
     QDBusMessage msg = QDBusMessage::createMethodCall(
         QString::fromUtf8(kBluezService), devicePath, QString::fromUtf8(kDeviceIface), QString::fromUtf8("Disconnect")
@@ -401,6 +478,10 @@ namespace bsdbluez::applet {
     if (!isValidObjectPath(devicePath.toStdString())) {
       Q_EMIT operationFailed(QString::fromUtf8("Invalid Bluetooth device D-Bus object path"));
       return;
+    }
+    if (m_activeConnectPath == devicePath) {
+      m_activeConnectPath.clear();
+      ++m_connectGeneration;
     }
     QDBusMessage msg = QDBusMessage::createMethodCall(
         QString::fromUtf8(kBluezService), devicePath, QString::fromUtf8(kDeviceIface),

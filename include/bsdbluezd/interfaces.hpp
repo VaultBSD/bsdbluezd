@@ -3,6 +3,7 @@
 
 #include "bsdbluezd/hci_protocol.hpp"
 #include "bsdbluezd/hcsecd_keys.hpp"
+#include "bsdbluezd/hid_report.hpp"
 #include "bsdbluezd/types.hpp"
 
 #include <cstdint>
@@ -71,9 +72,22 @@ namespace bsdbluezd {
     bool operator==(const AudioRuntimeStatus&) const = default;
   };
 
+  struct UinputDeviceConfig {
+    std::string name;
+    std::string phys;
+    std::string uniq;
+    std::uint16_t vendorId = 0;
+    std::uint16_t productId = 0;
+    std::uint16_t version = 0;
+    bool hasPointer = false;
+    std::vector<std::uint16_t> keyCodes;
+    std::vector<std::uint16_t> relCodes;
+  };
+
   class IAdapterBackend {
   public:
     using HciEventCallback = std::function<void(std::string_view adapterId, const hci::DecodedHciEvent&)>;
+    using ChannelEventCallback = std::function<void(int fd, bool readable, bool writable)>;
 
     virtual ~IAdapterBackend() = default;
 
@@ -131,10 +145,67 @@ namespace bsdbluezd {
     [[nodiscard]] virtual bool hasL2capHold(std::string_view /*adapterId*/, const BdAddr& /*addr*/) const noexcept {
       return false;
     }
+
+    /// @brief Open a non-blocking L2CAP SEQPACKET channel (Classic PSM or BLE Fixed CID).
+    [[nodiscard]] virtual Result<int> openL2capChannel(
+        std::string_view /*adapterId*/, const BdAddr& /*remoteAddr*/, AddressType /*addressType*/, bool /*isBle*/,
+        std::uint16_t /*psm*/, std::uint16_t /*cid*/
+    ) {
+      return makeError(BluezError::NotSupported, "L2CAP channel not supported");
+    }
+
+    /// @brief Open a non-blocking listening L2CAP SEQPACKET socket on a Classic PSM.
+    [[nodiscard]] virtual Result<int> openL2capPsmListener(std::uint16_t /*psm*/) {
+      return makeError(BluezError::NotSupported, "L2CAP PSM listener not supported");
+    }
+
+    /// @brief Accept a pending incoming L2CAP client connection (-1 if none queued).
+    [[nodiscard]] virtual Result<int> acceptL2capClient(int /*listenFd*/, BdAddr& /*outRemoteAddr*/) {
+      return makeError(BluezError::NotSupported, "L2CAP accept not supported");
+    }
+
+    /// @brief Check whether a non-blocking L2CAP connect() completed successfully.
+    [[nodiscard]] virtual Result<bool> checkL2capConnected(int /*fd*/) { return true; }
+
+    /// @brief Receive a single L2CAP SEQPACKET frame (empty vector on EAGAIN).
+    [[nodiscard]] virtual Result<std::vector<std::uint8_t>> recvL2capPacket(int /*fd*/) {
+      return makeError(BluezError::NotSupported, "L2CAP recv not supported");
+    }
+
+    /// @brief Send a single L2CAP SEQPACKET frame.
+    [[nodiscard]] virtual Result<void> sendL2capPacket(int /*fd*/, std::span<const std::uint8_t> /*data*/) {
+      return makeError(BluezError::NotSupported, "L2CAP send not supported");
+    }
+
+    /// @brief Close a channel or listener file descriptor opened via this backend.
+    virtual void closeChannelFd(int /*fd*/) {}
+
+    /// @brief Create a virtual evdev input device via /dev/uinput.
+    [[nodiscard]] virtual Result<int> openUinputDevice(const UinputDeviceConfig& /*cfg*/) {
+      return makeError(BluezError::NotSupported, "uinput not supported");
+    }
+
+    /// @brief Inject evdev input events into an opened virtual uinput device.
+    [[nodiscard]] virtual Result<void> writeUinputEvents(int /*fd*/, std::span<const hid::EvdevEvent> /*events*/) {
+      return {};
+    }
+
+    /// @brief Destroy and close an opened virtual uinput device.
+    virtual void closeUinputDevice(int /*fd*/) {}
+
+    /// @brief Register an active channel/listener fd for read (and optional write) polling.
+    virtual void watchChannelFd(int /*fd*/, bool /*wantWrite*/) {}
+
+    /// @brief Remove a channel/listener fd from polling.
+    virtual void unwatchChannelFd(int /*fd*/) {}
+
     [[nodiscard]] virtual std::vector<int> eventFileDescriptors() const = 0;
+    [[nodiscard]] virtual std::vector<int> writeEventFileDescriptors() const { return {}; }
     [[nodiscard]] virtual Result<void> processEvents(int fd) = 0;
+    [[nodiscard]] virtual Result<void> processWriteEvents(int /*fd*/) { return {}; }
 
     virtual void setEventCallback(HciEventCallback callback) = 0;
+    virtual void setChannelEventCallback(ChannelEventCallback /*callback*/) {}
   };
 
   class IDeviceStore {
