@@ -250,6 +250,19 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
+          anyvm_src=/var/cache/vm-images/anyvm/freebsd-15.1-2.2.9-amd64-v3/freebsd/v2.2.9
+          if [ -d "$anyvm_src" ]; then
+            actions_root="$(cd "$GITHUB_WORKSPACE/../.." && pwd)/_actions"
+            for dst in \
+              "$actions_root/_vmcache/freebsd-15.1-2.2.9-amd64-v3/freebsd/v2.2.9" \
+              "$actions_root/vmactions/freebsd-vm/811efaaac0668df8bfb8308c3ec997b5ab50037b/output/freebsd/v2.2.9"
+            do
+              mkdir -p "$dst"
+              cp -pf "$anyvm_src"/freebsd-15.1-host.id_rsa "$anyvm_src"/freebsd-15.1-id_rsa.pub "$dst/"
+              [ -f "$anyvm_src/freebsd-15.1.profile.json" ] && cp -pf "$anyvm_src/freebsd-15.1.profile.json" "$dst/" || true
+              chmod 0600 "$dst/freebsd-15.1-host.id_rsa"
+            done
+          fi
       - name: Build and test on FreeBSD (${{ matrix.target }})
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1
         with:

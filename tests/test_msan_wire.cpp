@@ -1605,6 +1605,7 @@ namespace {
     TEST_CHECK(!ble::computeP256DhKey(zero32, ff32, ff32).has_value());
     const auto fallbackKp = ble::generateP256KeyPair(zero32);
     TEST_CHECK(ble::isValidP256PublicKey(fallbackKp.publicX, fallbackKp.publicY));
+    TEST_CHECK(!ble::computeP256DhKey(zero32, fallbackKp.publicX, fallbackKp.publicY).has_value());
 
     // GATT skipping uninteresting service (0x1801), empty/short/unknown ATT PDUs
     ble::GattHogpClient gattEdge;
@@ -1664,6 +1665,169 @@ namespace {
     badEb[0] = 0x0DU;
     smpBadEb.onPdu(badEb);
     TEST_CHECK(smpBadEb.isFinished());
+
+    // Boot mouse, boot keyboard (including modifier/rollover/release), empty, and unknown reportId edge cases.
+    {
+      const auto bootMouseMap = hid::createBootMouseReportMap();
+      hid::HidReportSession mouseSess(bootMouseMap);
+      TEST_CHECK(mouseSess.decodeInputReport({}, false).empty());
+      const std::array<std::uint8_t, 4> mousePkt = {0x01U, 0x05U, 0xFFU, 0x01U};
+      const auto mouseEvs = mouseSess.decodeInputReport(mousePkt, false);
+      TEST_CHECK(!mouseEvs.empty());
+      const auto mouseRel = mouseSess.releaseAllPressedKeys();
+      TEST_CHECK(mouseRel.size() == 2U);
+      TEST_CHECK(mouseSess.releaseAllPressedKeys().empty());
+
+      const auto bootKbdMap = hid::createBootKeyboardReportMap();
+      hid::HidReportSession kbdSess(bootKbdMap);
+      const std::array<std::uint8_t, 8> rollPkt = {0x02U, 0x00U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U, 0x01U};
+      const auto rollEvs = kbdSess.decodeInputReport(rollPkt, false);
+      TEST_CHECK(!rollEvs.empty());
+      const std::array<std::uint8_t, 8> keyPkt = {0x02U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+      const auto keyEvs = kbdSess.decodeInputReport(keyPkt, false);
+      TEST_CHECK(!keyEvs.empty());
+      const std::array<std::uint8_t, 8> relPkt = {0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
+      const auto relEvs = kbdSess.decodeInputReport(relPkt, false);
+      TEST_CHECK(relEvs.size() >= 3U);
+      (void)kbdSess.decodeInputReport(keyPkt, false);
+      TEST_CHECK(kbdSess.releaseAllPressedKeys().size() >= 3U);
+
+      std::uint16_t evT = 0U;
+      TEST_CHECK(!hid::mapHidUsageToEvdevCode(0xFFFFU, 1U, &evT).has_value());
+      TEST_CHECK(!hid::mapHidUsageToEvdevCode(hid::kUsagePageGenericDesktop, 0x99U, &evT).has_value());
+      TEST_CHECK(!hid::mapHidUsageToEvdevCode(hid::kUsagePageButton, 0U, &evT).has_value());
+      TEST_CHECK(!hid::mapHidUsageToEvdevCode(hid::kUsagePageKeyboard, 0xFFFFU, &evT).has_value());
+      TEST_CHECK(!hid::mapHidUsageToEvdevCode(hid::kUsagePageConsumer, 0x9999U, &evT).has_value());
+
+      // Complete HID SDP record with ProtocolDescriptorList (0x0004), AdditionalProtocol (0x000D),
+      // HIDDescriptorList (0x0206), and HIDBootDevice (0x020E), plus continuation request.
+      const auto reqCont =
+          hid::buildSdpServiceSearchAttrRequest(7U, 0x1124U, std::array<std::uint8_t, 2>{0xAAU, 0xBBU});
+      TEST_CHECK(reqCont.size() > 16U);
+      const std::vector<std::uint8_t> recBuf = {
+          // 0x0004: seq(12){ uint8(0), seq(8){ uuid32(0x00000100), uint16(0x0011) } }
+          0x09U,
+          0x00U,
+          0x04U,
+          0x35U,
+          0x0CU,
+          0x08U,
+          0x00U,
+          0x35U,
+          0x08U,
+          0x1AU,
+          0x00U,
+          0x00U,
+          0x01U,
+          0x00U,
+          0x09U,
+          0x00U,
+          0x11U,
+          // 0x000D: seq(10){ seq(8){ seq(6){ uuid16(0x0100), uint16(0x0013) } } }
+          0x09U,
+          0x00U,
+          0x0DU,
+          0x35U,
+          0x0AU,
+          0x35U,
+          0x08U,
+          0x35U,
+          0x06U,
+          0x19U,
+          0x01U,
+          0x00U,
+          0x09U,
+          0x00U,
+          0x13U,
+          // 0x0201 with non-uint type (UUID16 -> readSdpUint default)
+          0x09U,
+          0x02U,
+          0x01U,
+          0x19U,
+          0x12U,
+          0x00U,
+          // 0x0205: HIDReconnectInitiate bool(true)
+          0x09U,
+          0x02U,
+          0x05U,
+          0x28U,
+          0x01U,
+          // 0x0206: seq(10){ seq(8){ uint8(0x22), str(4){05,01,09,02} } }
+          0x09U,
+          0x02U,
+          0x06U,
+          0x35U,
+          0x0AU,
+          0x35U,
+          0x08U,
+          0x08U,
+          0x22U,
+          0x25U,
+          0x04U,
+          0x05U,
+          0x01U,
+          0x09U,
+          0x02U,
+          // 0x020E: bool(true)
+          0x09U,
+          0x02U,
+          0x0EU,
+          0x28U,
+          0x01U,
+      };
+      std::vector<std::uint8_t> hidOuter = {
+          0x35U,
+          static_cast<std::uint8_t>(2U + recBuf.size()),
+          0x35U,
+          static_cast<std::uint8_t>(recBuf.size()),
+      };
+      hidOuter.insert(hidOuter.end(), recBuf.begin(), recBuf.end());
+      hid::SdpHidInfo hidParsed;
+      hid::parseSdpHidAttributeList(hidOuter, hidParsed);
+      TEST_CHECK(hidParsed.hasHidRecord && hidParsed.controlPsm == 0x0011U && hidParsed.interruptPsm == 0x0013U);
+      TEST_CHECK(hidParsed.reconnectInitiate && hidParsed.bootDevice && hidParsed.reportDescriptor.size() == 4U);
+
+      // Truncated SDP containers and HID descriptors + fallback decode paths.
+      hid::SdpHidInfo truncHidParsed;
+      hid::parseSdpHidAttributeList(std::array<std::uint8_t, 5>{0x35U, 0x03U, 0x35U, 0x05U, 0x08U}, truncHidParsed);
+      TEST_CHECK(hid::parseHidReportDescriptor(std::array<std::uint8_t, 2>{0xFEU, 0x02U}).inputReports.empty());
+      TEST_CHECK(hid::parseHidReportDescriptor(std::array<std::uint8_t, 1>{0x05U}).inputReports.empty());
+      TEST_CHECK(hid::parseHidReportDescriptor(std::array<std::uint8_t, 2>{0x34U, 0x38U}).inputReports.empty());
+
+      const auto noUsageAndUnmappedMap = hid::parseHidReportDescriptor(
+          std::array<std::uint8_t, 16>{
+              0x75U,
+              0x08U,
+              0x95U,
+              0x01U,
+              0x81U,
+              0x02U, // Variable input without Usage -> usages.empty()
+              0x05U,
+              0x01U,
+              0x09U,
+              0x99U,
+              0x75U,
+              0x08U,
+              0x95U,
+              0x01U,
+              0x81U,
+              0x02U, // Unmapped usage
+          }
+      );
+      hid::HidReportSession noUsageSess(noUsageAndUnmappedMap);
+      TEST_CHECK(noUsageSess.decodeInputReport(std::array<std::uint8_t, 3>{0x05U, 0x01U, 0x02U}, true).empty());
+      hid::HidReportSession emptySess(hid::HidReportMap{});
+      TEST_CHECK(emptySess.decodeInputReport(std::array<std::uint8_t, 2>{0x01U, 0x02U}, false).empty());
+
+      hid::HidReportMap repIdMap;
+      repIdMap.usesReportIds = true;
+      hid::HidInputReportLayout repLayout;
+      repLayout.reportId = 2U;
+      repIdMap.inputReports.push_back(std::move(repLayout));
+      hid::HidReportSession repIdSess(std::move(repIdMap));
+      const std::array<std::uint8_t, 2> unknownIdPkt = {0x7FU, 0x00U};
+      TEST_CHECK(repIdSess.decodeInputReport(unknownIdPkt, true).empty());
+    }
   }
 
 } // namespace

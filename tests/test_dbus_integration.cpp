@@ -1137,6 +1137,20 @@ namespace {
       DbusAgentClient& agentClient, DBusConnection* cliConn, DBusConnection* srvConn, const std::string& dbusAddr,
       AgentHandlerState& agentSt
   ) {
+    // Null D-Bus connection guard paths on DbusAgentClient.
+    {
+      DbusAgentClient nullClient(nullptr);
+      const AgentRegistration dummyReg{.ownerBusName = ":1.0", .objectPath = "/org/test/Null"};
+      bool gotFail = false;
+      nullClient.request(
+          dummyReg, PairingRequest{.kind = PairingKind::Confirmation, .devicePath = "/org/bluez/hci0/dev_1"},
+          [&](const PairingReply& rep) { gotFail = !rep.accepted; }
+      );
+      TEST_CHECK(gotFail);
+      nullClient.cancel(dummyReg);
+      nullClient.release(dummyReg);
+    }
+
     const char* cliBusName = ::dbus_bus_get_unique_name(cliConn);
     TEST_CHECK(cliBusName != nullptr);
     const AgentRegistration reg{

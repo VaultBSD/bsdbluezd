@@ -219,8 +219,36 @@ namespace {
     CHECK(iconNameForDevice("", 0U, 0x0040U) == "phone");
     CHECK(iconNameForDevice("", 0U, 0x0080U) == "computer");
     CHECK(iconNameForDevice("", 0U, 0x0841U) == "audio-headphones");
+    CHECK(iconNameForDevice("", 0U, static_cast<std::uint16_t>(0x25U << 6U)) == "audio-headphones");
     CHECK(iconNameForDevice("", 0U, 0U, {"00001812-0000-1000-8000-00805f9b34fb"}) == "input-keyboard");
     CHECK(iconNameForDevice("", 0U, 0U, {"0000110b-0000-1000-8000-00805f9b34fb"}) == "audio-headphones");
+
+    CHECK(audioProfileLabel("a2dp_sink") == "Headphones (A2DP)");
+    CHECK(audioProfileLabel("hfp_hf") == "Handsfree (HFP)");
+    CHECK(audioProfileLabel("off") == "Off");
+    CHECK(audioProfileLabel("custom") == "custom");
+
+    CHECK(audioCodecLabel("aac", "high") == "AAC (High)");
+    CHECK(audioCodecLabel("aac", "medium") == "AAC (Medium)");
+    CHECK(audioCodecLabel("aac", "low") == "AAC (Low)");
+    CHECK(audioCodecLabel("sbc", "high") == "SBC (High)");
+    CHECK(audioCodecLabel("sbc", "medium") == "SBC (Medium)");
+    CHECK(audioCodecLabel("sbc", "low") == "SBC (Low)");
+    CHECK(audioCodecLabel("msbc") == "mSBC (16 kHz)");
+    CHECK(audioCodecLabel("cvsd") == "CVSD (8 kHz)");
+    CHECK(audioCodecLabel("opus") == "opus");
+
+    DeviceSnapshot audioCapDev;
+    CHECK(!isAudioCapableDevice(audioCapDev));
+    audioCapDev.uuids = {"0000110e-0000-1000-8000-00805f9b34fb"};
+    CHECK(isAudioCapableDevice(audioCapDev));
+    audioCapDev.uuids = {"0000110d-0000-1000-8000-00805f9b34fb"};
+    CHECK(isAudioCapableDevice(audioCapDev));
+    audioCapDev.uuids = {"00001108-0000-1000-8000-00805f9b34fb"};
+    CHECK(isAudioCapableDevice(audioCapDev));
+    audioCapDev.uuids.clear();
+    audioCapDev.availableAudioProfiles = {"a2dp_sink"};
+    CHECK(isAudioCapableDevice(audioCapDev));
 
     CHECK(trayIconName(TrayVisualState::Unavailable) == "bluetooth-offline");
     CHECK(trayIconName(TrayVisualState::Disabled) == "bluetooth-disabled");

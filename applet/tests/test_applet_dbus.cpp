@@ -1322,6 +1322,26 @@ namespace {
     CHECK(waitUntil([&] { return connectedCount == 1; }));
     CHECK(failedCount == 0);
 
+    // Invalid path guard checks and active-connect cancel/disconnect branches.
+    const int errBefore = failedCount;
+    client.setPowered(QString(), true);
+    client.setDiscoverable(QString(), true);
+    client.startDiscovery(QString());
+    client.stopDiscovery(QString());
+    client.connectDevice(QString());
+    client.disconnectDevice(QString());
+    client.removeDevice(QString(), pathA);
+    client.cancelPairing(QString());
+    client.setAudioProfile(QString(), QString::fromUtf8("off"));
+    CHECK(failedCount == errBefore + 9);
+
+    const QString pathC = QString::fromUtf8("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
+    client.connectDevice(pathC);
+    client.cancelPairing(pathC);
+    client.connectDevice(pathC);
+    client.disconnectDevice(pathC);
+    QCoreApplication::processEvents();
+
     pump.stop();
     svc.detach();
     ::dbus_connection_close(raw);
