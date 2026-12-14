@@ -4,8 +4,10 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDBusConnection>
+#include <QGuiApplication>
 #include <QObject>
 #include <QString>
+#include <QStyleHints>
 #include <cstdio>
 #include <exception>
 #include <span>
@@ -54,14 +56,28 @@ int main(int argc, char** argv) noexcept {
     ThemeSync themeSync(sessionBus);
     themeSync.applyInitialTheme();
 
+    const TrayIconStyle initialIconStyle = cfg->iconStyleOverride.value_or(loadTrayIconStyleSetting());
+
     AppletStateModel model;
+    model.setTrayIconStyle(initialIconStyle);
     BluezDbusClient client(bluezBus);
     BluezAgent agent(bluezBus);
     SniService sni(&model, sessionBus);
+    sni.setDarkTheme(isDarkPalette(QApplication::palette()));
+    sni.setIconStyle(initialIconStyle);
     DbusMenuService menu(&model, sessionBus);
     MainWindow window(false);
     window.setAppletMode(cfg->appletMode);
+    window.setTrayIconStyle(initialIconStyle);
     AppletController controller(&model, &client, &agent, &sni, &menu, &window, sessionBus);
+    controller.setTrayIconStylePersister([](TrayIconStyle st) { saveTrayIconStyleSetting(st); });
+
+    QObject::connect(&themeSync, &ThemeSync::themeChanged, &sni, &SniService::setDarkTheme);
+    if (auto* hints = QGuiApplication::styleHints(); hints != nullptr) {
+      QObject::connect(hints, &QStyleHints::colorSchemeChanged, &sni, [&sni](Qt::ColorScheme) {
+        sni.setDarkTheme(isDarkPalette(QApplication::palette()));
+      });
+    }
 
     QObject::connect(&controller, &AppletController::quitRequested, &app, &QCoreApplication::quit);
     controller.start(cfg->startWindow);

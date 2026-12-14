@@ -151,6 +151,31 @@ namespace {
       CHECK(cfg->appletMode);
       CHECK(cfg->trayOnly);
       CHECK(!cfg->startWindow);
+      CHECK(!cfg->iconStyleOverride.has_value());
+    }
+    {
+      const std::array<const char*, 2> args{"bsdbluez-applet", "--monochrome-icon"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->iconStyleOverride == TrayIconStyle::Monochrome);
+    }
+    {
+      const std::array<const char*, 3> args{"bsdbluez-applet", "--icon-style", "monochrome-light"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->iconStyleOverride == TrayIconStyle::MonochromeLight);
+    }
+    {
+      const std::array<const char*, 2> args{"bsdbluez-applet", "--icon-style=color"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(cfg.has_value());
+      CHECK(cfg->iconStyleOverride == TrayIconStyle::Color);
+    }
+    {
+      const std::array<const char*, 2> args{"bsdbluez-applet", "--icon-style=invalid"};
+      const auto cfg = parseAppletArgs(args);
+      CHECK(!cfg.has_value());
+      CHECK(cfg.error().message.contains("invalid --icon-style"));
     }
     {
       const std::array<const char*, 2> args{"bsdbluez-applet", "--unknown-flag"};
@@ -255,6 +280,42 @@ namespace {
     CHECK(trayIconName(TrayVisualState::Ready) == "bluetooth-active");
     CHECK(trayIconName(TrayVisualState::Discovering) == "bluetooth-active");
     CHECK(trayIconName(TrayVisualState::Connected) == "bluetooth-active");
+
+    CHECK(parseTrayIconStyle("auto") == TrayIconStyle::Auto);
+    CHECK(parseTrayIconStyle("MONO") == TrayIconStyle::Monochrome);
+    CHECK(parseTrayIconStyle("monochrome-light") == TrayIconStyle::MonochromeLight);
+    CHECK(parseTrayIconStyle("DARK") == TrayIconStyle::MonochromeDark);
+    CHECK(parseTrayIconStyle("Color") == TrayIconStyle::Color);
+    CHECK(!parseTrayIconStyle("bogus").has_value());
+
+    CHECK(trayIconStyleId(TrayIconStyle::Auto) == "auto");
+    CHECK(trayIconStyleId(TrayIconStyle::Monochrome) == "monochrome");
+    CHECK(trayIconStyleId(TrayIconStyle::MonochromeLight) == "monochrome-light");
+    CHECK(trayIconStyleId(TrayIconStyle::MonochromeDark) == "monochrome-dark");
+    CHECK(trayIconStyleId(TrayIconStyle::Color) == "color");
+    CHECK(trayIconStyleId(static_cast<TrayIconStyle>(99)) == "auto");
+
+    CHECK(trayIconStyleLabel(TrayIconStyle::Auto) == "Auto (Desktop)");
+    CHECK(trayIconStyleLabel(TrayIconStyle::Monochrome) == "Monochrome (Auto)");
+    CHECK(trayIconStyleLabel(TrayIconStyle::MonochromeLight) == "Monochrome (Light)");
+    CHECK(trayIconStyleLabel(TrayIconStyle::MonochromeDark) == "Monochrome (Dark)");
+    CHECK(trayIconStyleLabel(TrayIconStyle::Color) == "Color");
+    CHECK(trayIconStyleLabel(static_cast<TrayIconStyle>(99)) == "Auto (Desktop)");
+
+    for (const TrayVisualState st : {
+             TrayVisualState::Unavailable,
+             TrayVisualState::Disabled,
+             TrayVisualState::Ready,
+             TrayVisualState::Discovering,
+             TrayVisualState::Connected,
+             static_cast<TrayVisualState>(99),
+         }) {
+      const auto cands = traySymbolicIconCandidates(st);
+      CHECK(!cands.empty());
+      for (const auto cand : cands) {
+        CHECK(cand.contains("symbolic"));
+      }
+    }
 
     CHECK(trayStatusString(TrayVisualState::Unavailable) == "Passive");
     CHECK(trayStatusString(TrayVisualState::Disabled) == "Passive");
@@ -604,12 +665,115 @@ namespace {
     CHECK(availSorted[3].path == rawMacLowerDev.path);
   }
 
+  void testAppendOrderAndTrayStyleMenu() {
+    AdapterSnapshot hci10{
+        .path = "/org/bluez/hci10",
+        .address = "AA:BB:CC:DD:EE:00",
+        .alias = "hci10",
+        .powered = true,
+    };
+    AppletStateModel sortModel;
+    sortModel.setDaemonAvailable(true);
+    sortModel.setAdapters({hci10});
+    DeviceSnapshot rawMacDev{
+        .path = "/org/bluez/hci10/dev_40_28_45_AD_69_1B",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "40:28:45:AD:69:1B",
+        .name = "40:28:45:AD:69:1B",
+        .alias = "40:28:45:AD:69:1B",
+    };
+    DeviceSnapshot rawMacLowerDev{
+        .path = "/org/bluez/hci10/dev_AA_BB_CC_DD_EE_01",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "AA:BB:CC:DD:EE:01",
+        .name = "aa:bb:cc:dd:ee:01",
+        .alias = "aa:bb:cc:dd:ee:01",
+    };
+    DeviceSnapshot namedDev{
+        .path = "/org/bluez/hci10/dev_D4_36_14_C8_66_2C",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "D4:36:14:C8:66:2C",
+        .name = "Logi M650",
+        .alias = "Logi M650",
+    };
+    DeviceSnapshot pairedRawDev{
+        .path = "/org/bluez/hci10/dev_11_22_33_44_55_99",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "11:22:33:44:55:99",
+        .name = "11:22:33:44:55:99",
+        .alias = "11:22:33:44:55:99",
+        .paired = true,
+    };
+    sortModel.setDevices({rawMacDev, rawMacLowerDev, namedDev, pairedRawDev});
+
+    // Requirement 2: newly discovered devices via upsertDevice or refreshAll setDevices
+    // must always append to the bottom without reordering existing items.
+    DeviceSnapshot lateAlphaNamed{
+        .path = "/org/bluez/hci10/dev_00_11_22_33_44_00",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "00:11:22:33:44:00",
+        .name = "AAA First Alphabetically",
+        .alias = "AAA First Alphabetically",
+    };
+    sortModel.upsertDevice(lateAlphaNamed);
+    // Updating existing device properties in place must also keep order fixed.
+    rawMacDev.name = "000 Renamed Mid-Scan";
+    rawMacDev.alias = "000 Renamed Mid-Scan";
+    sortModel.upsertDevice(rawMacDev);
+
+    const auto afterUpserts = sortModel.availableDevices();
+    CHECK(afterUpserts.size() == 5U);
+    CHECK(afterUpserts[0].path == pairedRawDev.path);
+    CHECK(afterUpserts[1].path == namedDev.path);
+    CHECK(afterUpserts[2].path == rawMacDev.path);
+    CHECK(afterUpserts[3].path == rawMacLowerDev.path);
+    CHECK(afterUpserts[4].path == lateAlphaNamed.path);
+
+    // Subsequent full snapshot refreshAll appends unseen devices at the bottom without re-sorting existing rows.
+    DeviceSnapshot secondLateDev{
+        .path = "/org/bluez/hci10/dev_00_11_22_33_44_01",
+        .adapterPath = "/org/bluez/hci10",
+        .address = "00:11:22:33:44:01",
+        .name = "BBB Second Late",
+        .alias = "BBB Second Late",
+    };
+    sortModel.setDevices({secondLateDev, lateAlphaNamed, rawMacLowerDev, namedDev, pairedRawDev, rawMacDev});
+    const auto afterRefresh = sortModel.availableDevices();
+    CHECK(afterRefresh.size() == 6U);
+    CHECK(afterRefresh[0].path == pairedRawDev.path);
+    CHECK(afterRefresh[1].path == namedDev.path);
+    CHECK(afterRefresh[2].path == rawMacDev.path);
+    CHECK(afterRefresh[3].path == rawMacLowerDev.path);
+    CHECK(afterRefresh[4].path == lateAlphaNamed.path);
+    CHECK(afterRefresh[5].path == secondLateDev.path);
+
+    // Tray icon style radio menu submenu & resolveMenuAction.
+    sortModel.setTrayIconStyle(TrayIconStyle::MonochromeLight);
+    CHECK(sortModel.trayIconStyle() == TrayIconStyle::MonochromeLight);
+    const MenuNode* styleMenu = nullptr;
+    for (const auto& ch : sortModel.menuTree().children) {
+      if (ch.label == "Tray Icon Style") {
+        styleMenu = &ch;
+        break;
+      }
+    }
+    CHECK(styleMenu != nullptr);
+    CHECK(styleMenu->children.size() == 5U);
+    CHECK(styleMenu->children[2].toggleType == "radio");
+    CHECK(styleMenu->children[2].toggleState == 1);
+    const auto resolvedStyleAct = sortModel.resolveMenuAction(styleMenu->children[1].id);
+    CHECK(resolvedStyleAct.has_value());
+    CHECK(resolvedStyleAct->kind == MenuActionKind::SetTrayIconStyle);
+    CHECK(resolvedStyleAct->actionArg == "monochrome");
+  }
+
 } // namespace
 
 int main() {
   testCliParsing();
   testValidationAndFormatting();
   testStateModelAndStableMenu();
+  testAppendOrderAndTrayStyleMenu();
   (void)std::printf("test_applet_model: ALL PASSED\n");
   return 0;
 }

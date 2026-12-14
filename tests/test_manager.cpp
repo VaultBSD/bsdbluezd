@@ -4723,6 +4723,19 @@ namespace {
     TEST_CHECK(!mgr.disconnectProfile("/org/bluez/hci0/dev_FF_FF_FF_FF_FF_FF", "0000110b-0000-1000-8000-00805f9b34fb")
                     .has_value());
     TEST_CHECK(!mgr.disconnectProfile(path2, "0000110b-0000-1000-8000-00805f9b34fb").has_value());
+
+    // disconnectDevice and cancelPairing both abort an in-flight paired connectDeviceAsync cleanly.
+    std::optional<Result<void>> cancelViaDisconnectRes;
+    mgr.connectDeviceAsync(path2, [&](Result<void> r) { cancelViaDisconnectRes = r; });
+    TEST_CHECK(mgr.disconnectDevice(path2).has_value());
+    TEST_CHECK(cancelViaDisconnectRes.has_value() && !cancelViaDisconnectRes->has_value());
+    TEST_CHECK(cancelViaDisconnectRes->error().code == BluezError::AuthenticationCanceled);
+
+    std::optional<Result<void>> cancelViaMethodRes;
+    mgr.connectDeviceAsync(path2, [&](Result<void> r) { cancelViaMethodRes = r; });
+    TEST_CHECK(mgr.cancelPairing(path2).has_value());
+    TEST_CHECK(cancelViaMethodRes.has_value() && !cancelViaMethodRes->has_value());
+    TEST_CHECK(cancelViaMethodRes->error().code == BluezError::AuthenticationCanceled);
   }
 
 } // namespace

@@ -176,6 +176,7 @@ namespace bsdbluezd {
       std::map<std::string, int> l2capHoldFds;
       std::map<std::uint16_t, std::string> handleToAddr;
       std::vector<std::string> pendingLeConnects;
+      std::vector<std::string> pendingClassicConnects;
     };
 
     struct AudioSessionImpl;

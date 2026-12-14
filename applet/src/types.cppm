@@ -2,6 +2,7 @@
 module;
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <expected>
@@ -22,6 +23,15 @@ namespace bsdbluez::applet {
     Ready,           ///< Adapter is powered on with no active connections.
     Discovering,     ///< Adapter is actively scanning for nearby devices.
     Connected,       ///< One or more Bluetooth devices are currently connected.
+  };
+
+  /// @brief System tray icon rendering style preference.
+  export enum class TrayIconStyle : std::uint8_t {
+    Auto = 0,        ///< Follow desktop environment symbolic tray icons with theme-aware monochrome fallback.
+    Monochrome,      ///< Force built-in monochrome tray icon contrasted automatically for dark/light desktop theme.
+    MonochromeLight, ///< Force light monochrome tray icon (suited for dark panels).
+    MonochromeDark,  ///< Force dark monochrome tray icon (suited for light panels).
+    Color,           ///< Classic colored Bluetooth tray icon with colored status indicator.
   };
 
   /// @brief Outbound BlueZ org.bluez.Agent1 pairing interaction variant.
@@ -46,6 +56,7 @@ namespace bsdbluez::applet {
     ForgetDevice,       ///< Remove/unpair the targeted device from the adapter.
     SetAudioProfile,    ///< Switch active Bluetooth audio profile (a2dp_sink, hfp_hf, off).
     SetAudioCodec,      ///< Switch active Bluetooth audio codec and quality.
+    SetTrayIconStyle,   ///< Switch system tray icon rendering style preference.
     OpenWindow,         ///< Show and raise the Bluetooth Manager window.
     Quit,               ///< Gracefully exit the tray applet process.
   };
@@ -139,12 +150,13 @@ namespace bsdbluez::applet {
 
   /// @brief Parsed CLI configuration for the tray applet.
   export struct AppletConfig {
-    BusMode bluezBus = BusMode::System; ///< Bus where org.bluez lives.
-    bool startWindow = false;           ///< Open manager window immediately on launch.
-    bool trayOnly = false;              ///< Start minimized to tray without initial window.
-    bool appletMode = false;            ///< Run in persistent tray applet mode (Quit button hides to tray).
-    bool showHelp = false;              ///< Print help text and exit cleanly.
-    bool showVersion = false;           ///< Print version string and exit cleanly.
+    BusMode bluezBus = BusMode::System;             ///< Bus where org.bluez lives.
+    bool startWindow = false;                       ///< Open manager window immediately on launch.
+    bool trayOnly = false;                          ///< Start minimized to tray without initial window.
+    bool appletMode = false;                        ///< Run in persistent tray applet mode (Quit button hides to tray).
+    bool showHelp = false;                          ///< Print help text and exit cleanly.
+    bool showVersion = false;                       ///< Print version string and exit cleanly.
+    std::optional<TrayIconStyle> iconStyleOverride; ///< Optional CLI override for tray icon style.
 
     /// @brief Defaulted equality comparison.
     [[nodiscard]] bool operator==(const AppletConfig&) const = default;
@@ -453,6 +465,129 @@ namespace bsdbluez::applet {
       }
       return "bluetooth";
     }
+  }
+
+  /// @brief Parse a tray icon style string ("auto", "monochrome", "monochrome-light", "monochrome-dark", "color").
+  /// @param text Input style identifier (case-insensitive).
+  /// @return Matching TrayIconStyle on success, or std::nullopt when unrecognized.
+  export [[nodiscard]] constexpr std::optional<TrayIconStyle> parseTrayIconStyle(std::string_view text) noexcept {
+    constexpr auto eqIgnoreCase = [](std::string_view a, std::string_view b) noexcept {
+      if (a.size() != b.size()) {
+        return false;
+      }
+      for (std::size_t i = 0U; i < a.size(); ++i) {
+        const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + ('a' - 'A')) : a[i];
+        if (ca != b[i]) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (eqIgnoreCase(text, "auto")) {
+      return TrayIconStyle::Auto;
+    }
+    if (eqIgnoreCase(text, "monochrome") || eqIgnoreCase(text, "mono")) {
+      return TrayIconStyle::Monochrome;
+    }
+    if (eqIgnoreCase(text, "monochrome-light") || eqIgnoreCase(text, "light")) {
+      return TrayIconStyle::MonochromeLight;
+    }
+    if (eqIgnoreCase(text, "monochrome-dark") || eqIgnoreCase(text, "dark")) {
+      return TrayIconStyle::MonochromeDark;
+    }
+    if (eqIgnoreCase(text, "color")) {
+      return TrayIconStyle::Color;
+    }
+    return std::nullopt;
+  }
+
+  /// @brief Return canonical serialized identifier for a TrayIconStyle value.
+  /// @param style Tray icon style enum value.
+  /// @return Canonical lowercase identifier ("auto", "monochrome", "monochrome-light", "monochrome-dark", or "color").
+  export [[nodiscard]] constexpr std::string_view trayIconStyleId(TrayIconStyle style) noexcept {
+    switch (style) {
+    case TrayIconStyle::Auto:
+      return "auto";
+    case TrayIconStyle::Monochrome:
+      return "monochrome";
+    case TrayIconStyle::MonochromeLight:
+      return "monochrome-light";
+    case TrayIconStyle::MonochromeDark:
+      return "monochrome-dark";
+    case TrayIconStyle::Color:
+      return "color";
+    }
+    return "auto";
+  }
+
+  /// @brief Return human-readable UI label for a TrayIconStyle option.
+  /// @param style Tray icon style enum value.
+  /// @return Concise label suitable for combo boxes and tray menus.
+  export [[nodiscard]] constexpr std::string_view trayIconStyleLabel(TrayIconStyle style) noexcept {
+    switch (style) {
+    case TrayIconStyle::Auto:
+      return "Auto (Desktop)";
+    case TrayIconStyle::Monochrome:
+      return "Monochrome (Auto)";
+    case TrayIconStyle::MonochromeLight:
+      return "Monochrome (Light)";
+    case TrayIconStyle::MonochromeDark:
+      return "Monochrome (Dark)";
+    case TrayIconStyle::Color:
+      return "Color";
+    }
+    return "Auto (Desktop)";
+  }
+
+  /// @brief Ordered monochrome/symbolic freedesktop icon theme candidates matching KDE Breeze and Adwaita/Papirus.
+  /// @param state Current applet visual state.
+  /// @return Span of symbolic icon theme names in priority order.
+  export [[nodiscard]] constexpr std::span<const std::string_view>
+  traySymbolicIconCandidates(TrayVisualState state) noexcept {
+    static constexpr std::array<std::string_view, 5> kConnected = {
+        "network-bluetooth-activated-symbolic",
+        "bluetooth-active-symbolic",
+        "preferences-system-bluetooth-activated-symbolic",
+        "network-bluetooth-symbolic",
+        "bluetooth-symbolic",
+    };
+    static constexpr std::array<std::string_view, 6> kDiscovering = {
+        "bluetooth-acquiring-symbolic", "network-bluetooth-activated-symbolic",
+        "bluetooth-active-symbolic",    "preferences-system-bluetooth-activated-symbolic",
+        "network-bluetooth-symbolic",   "bluetooth-symbolic",
+    };
+    static constexpr std::array<std::string_view, 4> kReady = {
+        "network-bluetooth-symbolic",
+        "bluetooth-active-symbolic",
+        "preferences-system-bluetooth-symbolic",
+        "bluetooth-symbolic",
+    };
+    static constexpr std::array<std::string_view, 4> kDisabled = {
+        "network-bluetooth-inactive-symbolic",
+        "bluetooth-disabled-symbolic",
+        "preferences-system-bluetooth-inactive-symbolic",
+        "bluetooth-hardware-disabled-symbolic",
+    };
+    static constexpr std::array<std::string_view, 5> kUnavailable = {
+        "network-bluetooth-inactive-symbolic",
+        "bluetooth-hardware-disabled-symbolic",
+        "bluetooth-disconnected-symbolic",
+        "bluetooth-disabled-symbolic",
+        "preferences-system-bluetooth-inactive-symbolic",
+    };
+    switch (state) {
+    case TrayVisualState::Connected:
+      return kConnected;
+    case TrayVisualState::Discovering:
+      return kDiscovering;
+    case TrayVisualState::Ready:
+      return kReady;
+    case TrayVisualState::Disabled:
+      return kDisabled;
+    case TrayVisualState::Unavailable:
+      return kUnavailable;
+    }
+    return kReady;
   }
 
   /// @brief Map TrayVisualState to the StatusNotifierItem IconName.

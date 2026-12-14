@@ -2,6 +2,7 @@
 module;
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -9,6 +10,7 @@ module;
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -102,17 +104,48 @@ namespace bsdbluez::applet {
 
     /// @brief Replace all tracked devices with a fresh ManagedObjects snapshot.
     /// @param devices New device list.
+    /// @note Sorts initially when empty so paired devices start at top; on subsequent refreshes,
+    ///       preserves existing device row order and appends newly discovered devices at the bottom.
     void setDevices(std::vector<DeviceSnapshot> devices) {
-      auto sorted = std::move(devices);
-      sortDeviceVec(sorted);
-      if (sorted == m_devices) {
+      std::vector<DeviceSnapshot> next;
+      if (m_devices.empty()) {
+        next = std::move(devices);
+        sortDeviceVec(next);
+      } else {
+        std::unordered_map<std::string, DeviceSnapshot> incomingByPath;
+        incomingByPath.reserve(devices.size());
+        std::vector<std::string> incomingOrder;
+        incomingOrder.reserve(devices.size());
+        for (auto& d : devices) {
+          incomingOrder.push_back(d.path);
+          incomingByPath.insert_or_assign(d.path, std::move(d));
+        }
+        next.reserve(incomingByPath.size());
+        std::unordered_set<std::string> placed;
+        placed.reserve(incomingByPath.size());
+        for (const auto& existing : m_devices) {
+          if (const auto it = incomingByPath.find(existing.path); it != incomingByPath.end()) {
+            next.push_back(std::move(it->second));
+            placed.insert(existing.path);
+          }
+        }
+        for (const auto& path : incomingOrder) {
+          if (!placed.contains(path)) {
+            if (const auto it = incomingByPath.find(path); it != incomingByPath.end()) {
+              next.push_back(std::move(it->second));
+              placed.insert(path);
+            }
+          }
+        }
+      }
+      if (next == m_devices) {
         return;
       }
-      m_devices = std::move(sorted);
+      m_devices = std::move(next);
       rebuildMenuCache();
     }
 
-    /// @brief Insert or update a single device snapshot.
+    /// @brief Insert or update a single device snapshot without shifting existing device order.
     /// @param device Updated device state.
     void upsertDevice(DeviceSnapshot device) {
       const auto it =
@@ -125,7 +158,6 @@ namespace bsdbluez::applet {
       } else {
         m_devices.push_back(std::move(device));
       }
-      sortDeviceVec(m_devices);
       rebuildMenuCache();
     }
 
@@ -151,6 +183,19 @@ namespace bsdbluez::applet {
       m_activeAdapterPath = std::string(adapterPath);
       rebuildMenuCache();
     }
+
+    /// @brief Update selected tray icon rendering style and refresh DBusMenu state.
+    /// @param style New tray icon style preference.
+    void setTrayIconStyle(TrayIconStyle style) {
+      if (m_trayIconStyle == style) {
+        return;
+      }
+      m_trayIconStyle = style;
+      rebuildMenuCache();
+    }
+
+    /// @brief Return currently active tray icon rendering style preference.
+    [[nodiscard]] TrayIconStyle trayIconStyle() const noexcept { return m_trayIconStyle; }
 
     /// @brief Record the most recent status or error notice for banner display.
     /// @param message Human-readable status text.
@@ -315,6 +360,12 @@ namespace bsdbluez::applet {
     static constexpr std::int32_t kIdSepBottom = 8;
     static constexpr std::int32_t kIdOpenManager = 9;
     static constexpr std::int32_t kIdQuit = 10;
+    static constexpr std::int32_t kIdTrayIconStyleMenu = 11;
+    static constexpr std::int32_t kIdTrayIconStyleAuto = 12;
+    static constexpr std::int32_t kIdTrayIconStyleMonochrome = 13;
+    static constexpr std::int32_t kIdTrayIconStyleMonoLight = 14;
+    static constexpr std::int32_t kIdTrayIconStyleMonoDark = 15;
+    static constexpr std::int32_t kIdTrayIconStyleColor = 16;
     static constexpr std::int32_t kIdDynamicStart = 100;
 
     [[nodiscard]] bool matchesActiveAdapter(const DeviceSnapshot& dev) const {
@@ -663,6 +714,41 @@ namespace bsdbluez::applet {
       }
 
       addAction(MenuNode{.id = kIdSepBottom, .type = "separator"});
+      {
+        std::vector<MenuNode> styleChildren;
+        const std::array<std::pair<TrayIconStyle, std::int32_t>, 5> styleOptions = {{
+            {TrayIconStyle::Auto, kIdTrayIconStyleAuto},
+            {TrayIconStyle::Monochrome, kIdTrayIconStyleMonochrome},
+            {TrayIconStyle::MonochromeLight, kIdTrayIconStyleMonoLight},
+            {TrayIconStyle::MonochromeDark, kIdTrayIconStyleMonoDark},
+            {TrayIconStyle::Color, kIdTrayIconStyleColor},
+        }};
+        for (const auto& [optStyle, optId] : styleOptions) {
+          MenuNode item{
+              .id = optId,
+              .label = std::string(trayIconStyleLabel(optStyle)),
+              .toggleType = "radio",
+              .toggleState = (m_trayIconStyle == optStyle) ? 1 : 0,
+              .actionKind = MenuActionKind::SetTrayIconStyle,
+              .actionArg = std::string(trayIconStyleId(optStyle)),
+          };
+          m_actionsById[optId] = ResolvedMenuAction{
+              .kind = MenuActionKind::SetTrayIconStyle,
+              .targetPath = {},
+              .actionArg = item.actionArg,
+          };
+          styleChildren.push_back(std::move(item));
+        }
+        m_menuRoot.children.push_back(
+            MenuNode{
+                .id = kIdTrayIconStyleMenu,
+                .label = "Tray Icon Style",
+                .iconName = "preferences-desktop-icons",
+                .childrenDisplay = "submenu",
+                .children = std::move(styleChildren),
+            }
+        );
+      }
       addAction(
           MenuNode{
               .id = kIdOpenManager,
@@ -695,6 +781,7 @@ namespace bsdbluez::applet {
     }
 
     bool m_daemonAvailable = false;
+    TrayIconStyle m_trayIconStyle = TrayIconStyle::Auto;
     std::vector<AdapterSnapshot> m_adapters;
     std::vector<DeviceSnapshot> m_devices;
     std::string m_activeAdapterPath;

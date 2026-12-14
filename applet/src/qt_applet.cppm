@@ -34,8 +34,10 @@ module;
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QVariant>
 #include <QVariantMap>
@@ -84,20 +86,40 @@ namespace bsdbluez::applet {
   export [[nodiscard]] SniPixmap imageToSniPixmap(const QImage& img);
 
   /// @brief Render a crisp vector Bluetooth glyph at an arbitrary square pixel size.
-  /// @param state Visual Bluetooth state controlling color & status badge.
+  /// @param state Visual Bluetooth state controlling badge / disabled styling.
   /// @param size Square pixel dimension (e.g. 22, 48).
+  /// @param style Tray icon color/monochrome rendering preference.
+  /// @param darkTheme True when the active desktop panel/theme is dark (used to contrast monochrome glyphs).
   /// @return Transparent-background QImage in Format_ARGB32.
-  export [[nodiscard]] QImage renderBluetoothImage(TrayVisualState state, int size);
+  export [[nodiscard]] QImage renderBluetoothImage(
+      TrayVisualState state, int size, TrayIconStyle style = TrayIconStyle::Auto, bool darkTheme = true
+  );
 
   /// @brief Render standard 22px and 48px StatusNotifierItem pixmaps for reliable Noctalia & KDE display.
   /// @param state Visual Bluetooth state.
+  /// @param style Tray icon color/monochrome rendering preference.
+  /// @param darkTheme True when the active desktop panel/theme is dark.
   /// @return SniPixmapList containing 22x22 and 48x48 network-byte-order pixmaps.
-  export [[nodiscard]] SniPixmapList renderTraySniPixmaps(TrayVisualState state);
+  export [[nodiscard]] SniPixmapList
+  renderTraySniPixmaps(TrayVisualState state, TrayIconStyle style = TrayIconStyle::Auto, bool darkTheme = true);
 
   /// @brief Build a multi-resolution QIcon for window/titlebar decoration.
   /// @param state Visual Bluetooth state.
+  /// @param style Tray icon color/monochrome rendering preference.
+  /// @param darkTheme True when the active desktop panel/theme is dark.
   /// @return QIcon backed by theme fallback or generated pixmaps.
-  export [[nodiscard]] QIcon buildWindowIcon(TrayVisualState state);
+  export [[nodiscard]] QIcon
+  buildWindowIcon(TrayVisualState state, TrayIconStyle style = TrayIconStyle::Color, bool darkTheme = true);
+
+  /// @brief Load persisted tray icon style preference from QSettings (INI format).
+  /// @param customIniPath Optional INI path override (for unit tests; empty uses standard XDG config location).
+  /// @return Persisted TrayIconStyle, defaulting to TrayIconStyle::Auto when unset or invalid.
+  export [[nodiscard]] TrayIconStyle loadTrayIconStyleSetting(const QString& customIniPath = {});
+
+  /// @brief Persist tray icon style preference via QSettings (INI format).
+  /// @param style Tray icon style preference to store.
+  /// @param customIniPath Optional INI path override (for unit tests; empty uses standard XDG config location).
+  export void saveTrayIconStyleSetting(TrayIconStyle style, const QString& customIniPath = {});
 
   /// @brief System color-scheme preference matching org.freedesktop.appearance color-scheme values.
   export enum class SystemColorScheme : std::uint8_t {
@@ -256,6 +278,10 @@ namespace bsdbluez::applet {
     /// @param devicePath Target device D-Bus object path.
     virtual void cancelPairing(const QString& devicePath) = 0;
 
+    /// @brief Cancel an in-flight pairing or connection attempt for the specified device.
+    /// @param devicePath Target device D-Bus object path.
+    virtual void cancelConnect(const QString& devicePath) = 0;
+
     /// @brief Call org.vaultbsd.bsdbluezd.Audio1.SetProfile asynchronously.
     /// @param devicePath Target device D-Bus object path.
     /// @param profile Desired profile ("a2dp_sink", "hfp_hf", or "off").
@@ -342,6 +368,9 @@ namespace bsdbluez::applet {
 
     /// @copydoc IBluetoothClient::cancelPairing
     void cancelPairing(const QString& devicePath) override;
+
+    /// @copydoc IBluetoothClient::cancelConnect
+    void cancelConnect(const QString& devicePath) override;
 
     /// @copydoc IBluetoothClient::setAudioProfile
     void setAudioProfile(const QString& devicePath, const QString& profile) override;
@@ -662,6 +691,20 @@ namespace bsdbluez::applet {
     /// @brief Refresh cached icon/tooltip/status and emit SNI property change signals.
     void syncFromModel();
 
+    /// @brief Update tray icon rendering style (auto desktop symbolic vs forced monochrome/color).
+    /// @param style Desired tray icon style.
+    void setIconStyle(TrayIconStyle style);
+
+    /// @brief Return currently configured tray icon style.
+    [[nodiscard]] TrayIconStyle iconStyle() const noexcept { return m_iconStyle; }
+
+    /// @brief Update whether desktop environment uses dark panel/theme colors for monochrome contrast.
+    /// @param darkTheme True for light monochrome glyph on dark panels; false for dark glyph on light panels.
+    void setDarkTheme(bool darkTheme);
+
+    /// @brief Return whether SniService renders monochrome pixmaps for a dark theme.
+    [[nodiscard]] bool isDarkTheme() const noexcept { return m_darkTheme; }
+
     /// @brief Register current service name with org.kde.StatusNotifierWatcher if online.
     void registerWithWatcher();
 
@@ -764,6 +807,8 @@ namespace bsdbluez::applet {
     QString m_serviceName;
     std::unique_ptr<QDBusServiceWatcher> m_watcher;
     bool m_started = false;
+    TrayIconStyle m_iconStyle = TrayIconStyle::Auto;
+    bool m_darkTheme = true;
     TrayVisualState m_lastState = TrayVisualState::Unavailable;
     QString m_lastTitle;
     QString m_lastTooltipDesc;
@@ -824,6 +869,9 @@ namespace bsdbluez::applet {
   Q_SIGNALS:
     /// @brief Emitted when Connect is clicked on a disconnected/new device.
     void connectRequested(const QString& devicePath);
+
+    /// @brief Emitted when Cancel is clicked while a device connection attempt is in progress.
+    void cancelConnectRequested(const QString& devicePath);
 
     /// @brief Emitted when Disconnect is clicked on a connected device.
     void disconnectRequested(const QString& devicePath);
@@ -955,6 +1003,16 @@ namespace bsdbluez::applet {
     /// @brief Trigger Scan / Stop Scan button click programmatically.
     void triggerScanToggle();
 
+    /// @brief Select and display the tray icon rendering style in the settings combo box.
+    /// @param style Tray icon style preference to display.
+    void setTrayIconStyle(TrayIconStyle style);
+
+    /// @brief Return the tray icon rendering style currently selected in the window.
+    [[nodiscard]] TrayIconStyle trayIconStyle() const;
+
+    /// @brief Return whether the manager window is open and un-minimized so periodic scanning should run.
+    [[nodiscard]] bool isScanWindowActive() const noexcept;
+
   Q_SIGNALS:
     /// @brief Emitted when user selects a different adapter.
     void adapterSelected(const QString& adapterPath);
@@ -971,6 +1029,9 @@ namespace bsdbluez::applet {
     /// @brief Emitted when user clicks Connect on a device row.
     void connectDeviceRequested(const QString& devicePath);
 
+    /// @brief Emitted when user clicks Cancel on a connecting device row.
+    void cancelConnectDeviceRequested(const QString& devicePath);
+
     /// @brief Emitted when user clicks Disconnect on a connected device row.
     void disconnectDeviceRequested(const QString& devicePath);
 
@@ -983,6 +1044,9 @@ namespace bsdbluez::applet {
     /// @brief Emitted when user selects an audio codec/quality on a connected device row.
     void audioCodecRequested(const QString& devicePath, const QString& codec, const QString& quality);
 
+    /// @brief Emitted when user changes the tray icon rendering style preference.
+    void trayIconStyleChanged(bsdbluez::applet::TrayIconStyle style);
+
     /// @brief Emitted when user accepts or rejects an interactive PairingDialog.
     void pairingDecisionReady(bool accepted, const QString& secret);
 
@@ -993,7 +1057,14 @@ namespace bsdbluez::applet {
     /// window close, or tray toggle) so callers can stop ongoing discovery.
     void windowHidden();
 
+    /// @brief Emitted whenever the window enters or leaves active open state (shown vs minimized/hidden/quit).
+    void windowScanActiveChanged(bool active);
+
   protected:
+    /// @brief Update active-window scan state when the window becomes visible.
+    /// @param event Incoming Qt show event.
+    void showEvent(QShowEvent* event) override;
+
     /// @brief Hide to tray instead of terminating unless quit-on-close is set.
     void closeEvent(QCloseEvent* event) override;
 
@@ -1001,7 +1072,7 @@ namespace bsdbluez::applet {
     /// @param event Incoming Qt hide event.
     void hideEvent(QHideEvent* event) override;
 
-    /// @brief Refresh banner and child device row styling when system palette or theme changes.
+    /// @brief Refresh banner/row styling on theme changes and update scan state on minimize/restore.
     /// @param event Incoming Qt change event.
     void changeEvent(QEvent* event) override;
 
@@ -1010,16 +1081,19 @@ namespace bsdbluez::applet {
     void reconcileSectionLayout(QVBoxLayout* layout, const std::vector<DeviceSnapshot>& items, bool isConnectedSection);
     void refreshBannerStyle();
     void refreshThemeStyles();
+    void updateWindowScanActiveState();
 
     bool m_quitOnClose = false;
     bool m_appletMode = false;
     bool m_updatingControls = false;
     bool m_isDiscovering = false;
     bool m_bannerIsError = false;
+    bool m_scanWindowActive = false;
     QString m_activeAdapterPath;
     QString m_connectingDevicePath;
 
     QComboBox* m_adapterCombo = nullptr;
+    QComboBox* m_iconStyleCombo = nullptr;
     QCheckBox* m_powerCheck = nullptr;
     QCheckBox* m_discoverableCheck = nullptr;
     QPushButton* m_scanButton = nullptr;
@@ -1083,6 +1157,19 @@ namespace bsdbluez::applet {
     /// @brief Read-only access to the underlying state model.
     [[nodiscard]] const AppletStateModel& model() const noexcept { return *m_model; }
 
+    /// @brief Configure the periodic discovery interval while the manager window stays open.
+    /// @param intervalMs Interval in milliseconds (clamped to >= 20 ms).
+    void setPeriodicScanIntervalMs(int intervalMs);
+
+    /// @brief Install optional persistence callback invoked when the user changes tray icon style.
+    /// @param persister Callback accepting the newly selected TrayIconStyle.
+    void setTrayIconStylePersister(std::function<void(TrayIconStyle)> persister);
+
+    /// @brief Apply a tray icon style to model, SNI, menu, and window, optionally persisting it.
+    /// @param style Tray icon style preference to apply.
+    /// @param persist True to invoke the registered persistence callback.
+    void applyTrayIconStyle(TrayIconStyle style, bool persist = true);
+
   Q_SIGNALS:
     /// @brief Emitted when user activates Quit from menu or footer.
     void quitRequested();
@@ -1091,6 +1178,9 @@ namespace bsdbluez::applet {
     void activateAudioRouterService();
     void syncViews();
     void beginConnectDevice(const QString& devicePath);
+    void cancelConnectDevice(const QString& devicePath);
+    void clearConnectingStateAndResumeScan();
+    void reconcileAutoScan(bool startImmediately);
     void stopDiscoveryForAllScanningAdapters();
     [[nodiscard]] QString resolveAdapterPathForDevice(const QString& devicePath) const;
 
@@ -1101,7 +1191,14 @@ namespace bsdbluez::applet {
     DbusMenuService* m_menu = nullptr;
     MainWindow* m_window = nullptr;
     QDBusConnection m_sessionBus;
+    QTimer m_periodicScanTimer;
+    int m_periodicScanIntervalMs = 5000;
+    bool m_windowScanActive = false;
+    bool m_userPausedScan = false;
+    bool m_suppressAutoScanBanner = false;
+    QString m_connectingDevicePath;
     std::string m_displayPromptDevicePath;
+    std::function<void(TrayIconStyle)> m_iconStylePersister;
   };
 
 } // namespace bsdbluez::applet

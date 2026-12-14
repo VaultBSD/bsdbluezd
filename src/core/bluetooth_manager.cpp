@@ -1304,12 +1304,31 @@ namespace bsdbluezd {
     std::uint16_t aclHandle = 0U;
     SessionActions sessActions;
     {
-      const std::scoped_lock lock(m_mutex);
+      std::unique_lock lock(m_mutex);
       const auto dit = m_devicesByPath.find(std::string(devicePath));
       if (dit == m_devicesByPath.end()) {
         return makeError(BluezError::DoesNotExist, "device not found");
       }
       if (!dit->second.connected) {
+        const std::string dpath(devicePath);
+        const bool hasPendingConnect = (m_pendingOps.contains(dpath) && !m_pendingOps.at(dpath).empty())
+            || m_sessionsByPath.contains(dpath)
+            || dit->second.aclHandle != 0U
+            ||
+            [&] {
+              const auto ait = m_adaptersByPath.find(dit->second.adapterPath);
+              if (ait == m_adaptersByPath.end()) {
+                return false;
+              }
+              return std::ranges::any_of(ait->second.deferredConnects, [&](const DeferredConnect& dc) {
+                return dc.devicePath == dpath;
+              });
+            }();
+        if (hasPendingConnect) {
+          // BlueZ Device1.Disconnect also cancels an in-flight Connect attempt before Connected=true.
+          lock.unlock();
+          return cancelPairing(devicePath);
+        }
         return makeError(BluezError::NotConnected, "device is not connected");
       }
       const auto ait = m_adaptersByPath.find(dit->second.adapterPath);
@@ -1779,7 +1798,7 @@ namespace bsdbluezd {
           }
         }
         teardownDeviceSessionLocked(dpath, sessActions);
-        if (dit->second.aclHandle != 0U && isBleDevice(dit->second)) {
+        if (dit->second.aclHandle != 0U) {
           sessActions.disconnectHandles.emplace_back(adapterId, dit->second.aclHandle);
           dit->second.aclHandle = 0U;
         }

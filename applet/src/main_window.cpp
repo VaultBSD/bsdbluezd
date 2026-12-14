@@ -415,7 +415,9 @@ namespace bsdbluez::applet {
 
     connect(m_primaryBtn, &QPushButton::clicked, this, [this] {
       const QString devPath = m_devicePath;
-      if (m_connected) {
+      if (m_connecting) {
+        Q_EMIT cancelConnectRequested(devPath);
+      } else if (m_connected) {
         Q_EMIT disconnectRequested(devPath);
       } else {
         Q_EMIT connectRequested(devPath);
@@ -564,13 +566,17 @@ namespace bsdbluez::applet {
 
     if (m_primaryBtn != nullptr) {
       QString btnText = m_connected ? QString::fromUtf8("Disconnect") : QString::fromUtf8("Connect");
+      QString btnTip = m_connected ? QString::fromUtf8("Disconnect this Bluetooth device")
+                                   : QString::fromUtf8("Connect (and pair if needed) to this device");
       if (m_connecting) {
-        btnText = QString::fromUtf8("Connecting...");
+        btnText = QString::fromUtf8("Cancel");
+        btnTip = QString::fromUtf8("Cancel ongoing connection attempt");
       }
       if (m_primaryBtn->text() != btnText) {
         m_primaryBtn->setText(btnText);
       }
-      m_primaryBtn->setEnabled(!m_connecting);
+      m_primaryBtn->setToolTip(btnTip);
+      m_primaryBtn->setEnabled(true);
     }
     if (iconChanged || (m_iconLabel != nullptr && m_iconLabel->pixmap().isNull())) {
       refreshTheme();
@@ -847,6 +853,33 @@ namespace bsdbluez::applet {
     root->addWidget(scroll, 1);
 
     auto* footer = new QHBoxLayout();
+    auto* iconStyleLabel = new QLabel(QString::fromUtf8("Tray Icon:"), central);
+    iconStyleLabel->setTextFormat(Qt::PlainText);
+    footer->addWidget(iconStyleLabel);
+
+    m_iconStyleCombo = new QComboBox(central);
+    m_iconStyleCombo->setToolTip(QString::fromUtf8("Choose system tray icon rendering style"));
+    for (const TrayIconStyle st : {
+             TrayIconStyle::Auto,
+             TrayIconStyle::Monochrome,
+             TrayIconStyle::MonochromeLight,
+             TrayIconStyle::MonochromeDark,
+             TrayIconStyle::Color,
+         }) {
+      const std::string_view label = trayIconStyleLabel(st);
+      m_iconStyleCombo->addItem(
+          QString::fromUtf8(label.data(), static_cast<qsizetype>(label.size())), static_cast<int>(st)
+      );
+    }
+    connect(m_iconStyleCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+      if (m_updatingControls || m_iconStyleCombo == nullptr || idx < 0) {
+        return;
+      }
+      const auto style = static_cast<TrayIconStyle>(m_iconStyleCombo->itemData(idx).toInt());
+      Q_EMIT trayIconStyleChanged(style);
+    });
+    footer->addWidget(m_iconStyleCombo);
+
     footer->addStretch(1);
     auto* hideBtn = new QPushButton(QString::fromUtf8("Hide to Tray"), central);
     connect(hideBtn, &QPushButton::clicked, this, &QWidget::hide);
@@ -857,6 +890,7 @@ namespace bsdbluez::applet {
       if (m_appletMode) {
         hide();
       } else {
+        m_scanWindowActive = false;
         Q_EMIT quitRequested();
       }
     });
@@ -903,6 +937,12 @@ namespace bsdbluez::applet {
     m_scanButton->setEnabled(m_adapterPowered);
     m_scanButton->setText(m_isDiscovering ? QString::fromUtf8("Stop Scan") : QString::fromUtf8("Scan"));
     m_scanProgress->setVisible(m_isDiscovering);
+    if (m_iconStyleCombo != nullptr) {
+      const int styleIdx = m_iconStyleCombo->findData(static_cast<int>(model.trayIconStyle()));
+      if (styleIdx >= 0 && m_iconStyleCombo->currentIndex() != styleIdx) {
+        m_iconStyleCombo->setCurrentIndex(styleIdx);
+      }
+    }
 
     m_updatingControls = false;
 
@@ -986,6 +1026,7 @@ namespace bsdbluez::applet {
       } else {
         auto* row = new DeviceRowWidget(d, rowParent);
         connect(row, &DeviceRowWidget::connectRequested, this, &MainWindow::connectDeviceRequested);
+        connect(row, &DeviceRowWidget::cancelConnectRequested, this, &MainWindow::cancelConnectDeviceRequested);
         connect(row, &DeviceRowWidget::disconnectRequested, this, &MainWindow::disconnectDeviceRequested);
         connect(row, &DeviceRowWidget::forgetRequested, this, &MainWindow::forgetDeviceRequested);
         connect(row, &DeviceRowWidget::audioProfileRequested, this, &MainWindow::audioProfileRequested);
@@ -1155,8 +1196,46 @@ namespace bsdbluez::applet {
     }
   }
 
+  void MainWindow::setTrayIconStyle(TrayIconStyle style) {
+    if (m_iconStyleCombo == nullptr) {
+      return;
+    }
+    const int idx = m_iconStyleCombo->findData(static_cast<int>(style));
+    if (idx < 0 || m_iconStyleCombo->currentIndex() == idx) {
+      return;
+    }
+    const bool prevUpdating = m_updatingControls;
+    m_updatingControls = true;
+    m_iconStyleCombo->setCurrentIndex(idx);
+    m_updatingControls = prevUpdating;
+  }
+
+  TrayIconStyle MainWindow::trayIconStyle() const {
+    if (m_iconStyleCombo == nullptr || m_iconStyleCombo->currentIndex() < 0) {
+      return TrayIconStyle::Auto;
+    }
+    return static_cast<TrayIconStyle>(m_iconStyleCombo->currentData().toInt());
+  }
+
+  bool MainWindow::isScanWindowActive() const noexcept { return isVisible() && !isMinimized(); }
+
+  void MainWindow::updateWindowScanActiveState() {
+    const bool nextActive = isScanWindowActive();
+    if (nextActive == m_scanWindowActive) {
+      return;
+    }
+    m_scanWindowActive = nextActive;
+    Q_EMIT windowScanActiveChanged(nextActive);
+  }
+
+  void MainWindow::showEvent(QShowEvent* event) {
+    QMainWindow::showEvent(event);
+    updateWindowScanActiveState();
+  }
+
   void MainWindow::closeEvent(QCloseEvent* event) {
     if (!m_appletMode && m_quitOnClose) {
+      m_scanWindowActive = false;
       Q_EMIT quitRequested();
       event->accept();
       return;
@@ -1167,6 +1246,7 @@ namespace bsdbluez::applet {
 
   void MainWindow::hideEvent(QHideEvent* event) {
     QMainWindow::hideEvent(event);
+    updateWindowScanActiveState();
     // Inquiry must not outlive the visible window: every hide path (Hide to Tray, applet-mode Quit,
     // close, tray toggle) funnels through here so the controller can stop active discovery.
     Q_EMIT windowHidden();
@@ -1181,6 +1261,8 @@ namespace bsdbluez::applet {
           || t == QEvent::ThemeChange
           || t == QEvent::StyleChange) {
         refreshThemeStyles();
+      } else if (t == QEvent::WindowStateChange || t == QEvent::ActivationChange) {
+        updateWindowScanActiveState();
       }
     }
   }

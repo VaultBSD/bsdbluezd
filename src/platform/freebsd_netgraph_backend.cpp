@@ -2527,7 +2527,12 @@ namespace bsdbluezd {
       }
       return std::unexpected(l2.error());
     }
-    return m_sys.writeHciPacket(ad.fd, hci::buildCreateConnectionCmd(addr, 0x01U));
+    const Result<void> writeRes = m_sys.writeHciPacket(ad.fd, hci::buildCreateConnectionCmd(addr, 0x01U));
+    if (writeRes.has_value()
+        && std::ranges::find(ad.pendingClassicConnects, addrKey) == ad.pendingClassicConnects.end()) {
+      ad.pendingClassicConnects.push_back(addrKey);
+    }
+    return writeRes;
   }
 
   void FreeBsdNetgraphBackend::cancelConnect(std::string_view adapterId, const BdAddr& addr) {
@@ -2537,6 +2542,9 @@ namespace bsdbluezd {
     }
     const std::string addrKey = addr.toString();
     releaseL2capHold(it->second, addrKey);
+    if (std::erase(it->second.pendingClassicConnects, addrKey) > 0U && it->second.fd >= 0) {
+      std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildBdAddrOnlyCmd(hci::kOpCreateConnectionCancel, addr));
+    }
     if (std::erase(it->second.pendingLeConnects, addrKey) > 0U && it->second.fd >= 0) {
       std::ignore = m_sys.writeHciPacket(it->second.fd, hci::buildSimpleCmd(hci::kOpLeCreateConnectionCancel));
       if (m_verbose) {
@@ -3260,6 +3268,7 @@ namespace bsdbluezd {
             cc != nullptr && cc->linkType == hci::kLinkTypeAcl) {
           if (const auto ait = m_openAdapters.find(adapterId); ait != m_openAdapters.end()) {
             const std::string addrKey = cc->address.toString();
+            std::erase(ait->second.pendingClassicConnects, addrKey);
             if (cc->status == 0U) {
               ait->second.handleToAddr[cc->handle] = addrKey;
             } else if (const auto fit = ait->second.l2capHoldFds.find(addrKey); fit != ait->second.l2capHoldFds.end()) {

@@ -299,6 +299,10 @@ namespace {
         bsdbluez::applet::dbusObjectPathString(map.value(QString::fromUtf8("Menu"))) == QString::fromUtf8("/MenuBar")
     );
     CHECK(!sni.iconPixmap().isEmpty());
+    sni.setIconStyle(TrayIconStyle::Monochrome);
+    sni.setDarkTheme(!sni.isDarkTheme());
+    sni.setIconStyle(TrayIconStyle::Auto);
+    QCoreApplication::processEvents();
 
     int actCount = 0;
     int secCount = 0;
@@ -1332,14 +1336,17 @@ namespace {
     client.disconnectDevice(QString());
     client.removeDevice(QString(), pathA);
     client.cancelPairing(QString());
+    client.cancelConnect(QString());
     client.setAudioProfile(QString(), QString::fromUtf8("off"));
-    CHECK(failedCount == errBefore + 9);
+    CHECK(failedCount == errBefore + 10);
 
     const QString pathC = QString::fromUtf8("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF");
     client.connectDevice(pathC);
     client.cancelPairing(pathC);
     client.connectDevice(pathC);
     client.disconnectDevice(pathC);
+    client.connectDevice(pathC);
+    client.cancelConnect(pathC);
     QCoreApplication::processEvents();
 
     pump.stop();

@@ -22,6 +22,7 @@ namespace bsdbluezd::hci {
   inline constexpr std::uint16_t kOpInquiryCancel = 0x0402;
   inline constexpr std::uint16_t kOpCreateConnection = 0x0405;
   inline constexpr std::uint16_t kOpDisconnect = 0x0406;
+  inline constexpr std::uint16_t kOpCreateConnectionCancel = 0x0408;
   inline constexpr std::uint16_t kOpLinkKeyRequestReply = 0x040B;
   inline constexpr std::uint16_t kOpLinkKeyRequestNegReply = 0x040C;
   inline constexpr std::uint16_t kOpPinCodeRequestReply = 0x040D;

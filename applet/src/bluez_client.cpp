@@ -356,7 +356,25 @@ namespace bsdbluez::applet {
         QString::fromUtf8(kBluezService), adapterPath, QString::fromUtf8(kAdapterIface),
         QString::fromUtf8("StopDiscovery")
     );
-    launchVoidCall(msg, 5000, QString::fromUtf8("StopDiscovery failed"), QString::fromUtf8("Bluetooth scan stopped."));
+    launchCall(m_bus.asyncCall(msg, 5000), [this, adapterPath](QDBusPendingCallWatcher* w) {
+      const QDBusPendingReply<> reply(*w);
+      if (reply.isError()) {
+        const QDBusError err = reply.error();
+        const QString errMsg = err.message();
+        // Benign race if natural inquiry cycle already finished right before StopDiscovery was processed.
+        if (errMsg.contains(QString::fromUtf8("No discovery started"), Qt::CaseInsensitive)
+            || err.name() == QString::fromUtf8("org.bluez.Error.NotReady")) {
+          logDbusDebug("StopDiscovery", adapterPath);
+          return;
+        }
+        logDbusDebug("StopDiscovery", adapterPath, &err);
+        Q_EMIT operationFailed(friendlyDbusError(err, QString::fromUtf8("StopDiscovery failed")));
+        refreshAll();
+        return;
+      }
+      logDbusDebug("StopDiscovery", adapterPath);
+      Q_EMIT operationSucceeded(QString::fromUtf8("Bluetooth scan stopped."));
+    });
   }
 
   void BluezDbusClient::connectDevice(const QString& devicePath) {
@@ -488,6 +506,32 @@ namespace bsdbluez::applet {
         QString::fromUtf8("CancelPairing")
     );
     launchVoidCall(msg, 5000, QString::fromUtf8("CancelPairing failed"));
+  }
+
+  void BluezDbusClient::cancelConnect(const QString& devicePath) {
+    if (!isValidObjectPath(devicePath.toStdString())) {
+      Q_EMIT operationFailed(QString::fromUtf8("Invalid Bluetooth device D-Bus object path"));
+      return;
+    }
+    ++m_connectGeneration;
+    if (m_activeConnectPath == devicePath) {
+      m_activeConnectPath.clear();
+    }
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QString::fromUtf8(kBluezService), devicePath, QString::fromUtf8(kDeviceIface),
+        QString::fromUtf8("CancelPairing")
+    );
+    launchCall(m_bus.asyncCall(msg, 3000), [this, devicePath](QDBusPendingCallWatcher* w) {
+      const QDBusPendingReply<> reply(*w);
+      if (reply.isError()) {
+        const QDBusError err = reply.error();
+        logDbusDebug("cancelConnect", devicePath, &err);
+      } else {
+        logDbusDebug("cancelConnect", devicePath);
+      }
+      refreshAll();
+    });
+    Q_EMIT operationSucceeded(QString::fromUtf8("Connection canceled."));
   }
 
   void BluezDbusClient::setAudioProfile(const QString& devicePath, const QString& profile) {

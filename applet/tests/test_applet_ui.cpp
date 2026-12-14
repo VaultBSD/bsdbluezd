@@ -24,6 +24,8 @@
 #include <QPushButton>
 #include <QString>
 #include <QStyleHints>
+#include <QTemporaryDir>
+#include <QTimer>
 #include <QWidget>
 #include <array>
 #include <cstdio>
@@ -82,6 +84,7 @@ namespace {
     }
 
     void startDiscovery(const QString& adapterPath) override {
+      ++m_startDiscoveryCount;
       for (auto& ad : m_adapters) {
         if (ad.path == adapterPath.toStdString()) {
           ad.discovering = true;
@@ -92,6 +95,7 @@ namespace {
     }
 
     void stopDiscovery(const QString& adapterPath) override {
+      ++m_stopDiscoveryCount;
       for (auto& ad : m_adapters) {
         if (ad.path == adapterPath.toStdString()) {
           ad.discovering = false;
@@ -135,6 +139,12 @@ namespace {
     }
 
     void cancelPairing(const QString& /*devicePath*/) override { ++m_cancelCount; }
+
+    void cancelConnect(const QString& devicePath) override {
+      ++m_cancelCount;
+      m_cancelConnectCalls.push_back(devicePath);
+      Q_EMIT operationSucceeded(QString::fromUtf8("Connection canceled."));
+    }
 
     void setAudioProfile(const QString& devicePath, const QString& profile) override {
       m_audioProfileCalls.emplace_back(devicePath, profile);
@@ -185,14 +195,37 @@ namespace {
     bool m_deferConnect = false;
     int m_refreshCount = 0;
     int m_cancelCount = 0;
+    int m_startDiscoveryCount = 0;
+    int m_stopDiscoveryCount = 0;
     std::vector<AdapterSnapshot> m_adapters;
     std::vector<DeviceSnapshot> m_devices;
     std::vector<QString> m_connectCalls;
+    std::vector<QString> m_cancelConnectCalls;
     std::vector<QPair<QString, QString>> m_audioProfileCalls;
     std::vector<std::array<QString, 3>> m_audioCodecCalls;
   };
 
   void testIconRenderer() {
+    const auto isAchromaticImage = [](const QImage& img, bool* sawOpaque = nullptr) {
+      bool any = false;
+      for (int y = 0; y < img.height(); ++y) {
+        for (int x = 0; x < img.width(); ++x) {
+          const QColor c = img.pixelColor(x, y);
+          if (c.alpha() == 0) {
+            continue;
+          }
+          any = true;
+          if (c.red() != c.green() || c.green() != c.blue()) {
+            return false;
+          }
+        }
+      }
+      if (sawOpaque != nullptr) {
+        *sawOpaque = any;
+      }
+      return any;
+    };
+
     for (const TrayVisualState st : {
              TrayVisualState::Unavailable,
              TrayVisualState::Disabled,
@@ -200,17 +233,85 @@ namespace {
              TrayVisualState::Discovering,
              TrayVisualState::Connected,
          }) {
-      const QImage img = renderBluetoothImage(st, 22);
-      CHECK(img.width() == 22 && img.height() == 22);
-      const auto pixs = renderTraySniPixmaps(st);
-      CHECK(pixs.size() == 2);
-      CHECK(pixs[0].width == 22 && pixs[0].height == 22);
-      CHECK(pixs[0].data.size() == qsizetype{22} * qsizetype{22} * 4);
-      CHECK(pixs[1].width == 48 && pixs[1].height == 48);
-      CHECK(pixs[1].data.size() == qsizetype{48} * qsizetype{48} * 4);
-      const QIcon icon = buildWindowIcon(st);
-      CHECK(!icon.isNull());
+      for (const TrayIconStyle style : {
+               TrayIconStyle::Auto,
+               TrayIconStyle::Monochrome,
+               TrayIconStyle::MonochromeLight,
+               TrayIconStyle::MonochromeDark,
+               TrayIconStyle::Color,
+           }) {
+        const QImage img = renderBluetoothImage(st, 22, style, true);
+        CHECK(img.width() == 22 && img.height() == 22);
+        const auto pixs = renderTraySniPixmaps(st, style, style != TrayIconStyle::MonochromeDark);
+        CHECK(pixs.size() == 2);
+        CHECK(pixs[0].width == 22 && pixs[0].height == 22);
+        CHECK(pixs[0].data.size() == qsizetype{22} * qsizetype{22} * 4);
+        CHECK(pixs[1].width == 48 && pixs[1].height == 48);
+        CHECK(pixs[1].data.size() == qsizetype{48} * qsizetype{48} * 4);
+        const QIcon icon = buildWindowIcon(st, style, true);
+        CHECK(!icon.isNull());
+
+        if (style != TrayIconStyle::Color) {
+          CHECK(isAchromaticImage(img));
+        }
+      }
     }
+
+    // Light vs Dark monochrome luminance difference and Color non-achromatic check.
+    const QImage monoLight =
+        renderBluetoothImage(TrayVisualState::Connected, 22, TrayIconStyle::MonochromeLight, false);
+    const QImage monoDark = renderBluetoothImage(TrayVisualState::Connected, 22, TrayIconStyle::MonochromeDark, true);
+    CHECK(isAchromaticImage(monoLight));
+    CHECK(isAchromaticImage(monoDark));
+    bool foundLightPx = false;
+    bool foundDarkPx = false;
+    for (int y = 0; y < 22; ++y) {
+      for (int x = 0; x < 22; ++x) {
+        if (monoLight.pixelColor(x, y).alpha() > 200 && monoLight.pixelColor(x, y).red() >= 0xD0) {
+          foundLightPx = true;
+        }
+        if (monoDark.pixelColor(x, y).alpha() > 200 && monoDark.pixelColor(x, y).red() <= 0x40) {
+          foundDarkPx = true;
+        }
+      }
+    }
+    CHECK(foundLightPx && foundDarkPx);
+    CHECK(!isAchromaticImage(renderBluetoothImage(TrayVisualState::Connected, 22, TrayIconStyle::Color, true)));
+
+    // Verify SniService style/theme changes emit NewIcon and Monochrome sets empty IconName.
+    AppletStateModel sniModel;
+    const QDBusConnection sniNoBus(QString::fromUtf8("test-sni-style-nobus"));
+    SniService sni(&sniModel, sniNoBus);
+    sni.setIconStyle(TrayIconStyle::Color);
+    CHECK(sni.iconStyle() == TrayIconStyle::Color);
+    CHECK(sni.iconName() == QString::fromUtf8("bluetooth-offline"));
+    sni.setIconStyle(TrayIconStyle::Monochrome);
+    CHECK(sni.iconName().isEmpty());
+    sni.setDarkTheme(false);
+    CHECK(!sni.isDarkTheme());
+    sni.setIconStyle(TrayIconStyle::Auto);
+    CHECK(sni.iconName().isEmpty() || sni.iconName().contains(QString::fromUtf8("symbolic")));
+
+    // Verify QSettings persistence round-trip in isolated temporary INI file.
+    QTemporaryDir iniDir;
+    CHECK(iniDir.isValid());
+    const QString iniPath = iniDir.filePath(QString::fromUtf8("settings.ini"));
+    CHECK(loadTrayIconStyleSetting(iniPath) == TrayIconStyle::Auto);
+    saveTrayIconStyleSetting(TrayIconStyle::MonochromeLight, iniPath);
+    CHECK(loadTrayIconStyleSetting(iniPath) == TrayIconStyle::MonochromeLight);
+    saveTrayIconStyleSetting(TrayIconStyle::Color, iniPath);
+    CHECK(loadTrayIconStyleSetting(iniPath) == TrayIconStyle::Color);
+    const QByteArray prevXdgConfig = qgetenv("XDG_CONFIG_HOME");
+    const bool hadPrevXdg = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+    qputenv("XDG_CONFIG_HOME", iniDir.path().toUtf8());
+    saveTrayIconStyleSetting(TrayIconStyle::Monochrome);
+    CHECK(loadTrayIconStyleSetting() == TrayIconStyle::Monochrome);
+    if (hadPrevXdg) {
+      qputenv("XDG_CONFIG_HOME", prevXdgConfig);
+    } else {
+      qunsetenv("XDG_CONFIG_HOME");
+    }
+
     // Verify clamped minimum size & network byte order ARGB32 packing.
     QImage single(1, 1, QImage::Format_ARGB32);
     single.setPixelColor(0, 0, QColor(0x11, 0x22, 0x33, 0xAA));
@@ -389,8 +490,11 @@ namespace {
     CHECK(window.connectedRowCount() == 1);
     CHECK(window.availableRowCount() == 1);
 
-    // 2. Scan workflow via MainWindow Scan button + DBusMenu ToggleScan.
+    // 2. Scan workflow via MainWindow Scan button + DBusMenu ToggleScan (window open starts scanning).
+    CHECK(model.activeAdapter()->discovering);
     window.triggerScanToggle();
+    CHECK(!model.activeAdapter()->discovering);
+    controller.handleMenuAction(MenuActionKind::ToggleScan, {});
     CHECK(model.activeAdapter()->discovering);
     controller.handleMenuAction(MenuActionKind::ToggleScan, {});
     CHECK(!model.activeAdapter()->discovering);
@@ -559,8 +663,8 @@ namespace {
   }
 
   void testHideStopsScanning() {
-    // Scanning must stop whenever the window is hidden: Hide-to-Tray button, applet-mode Quit,
-    // window close, and tray toggle all funnel through MainWindow::hideEvent -> windowHidden.
+    // Requirement 1: Opening/activating the window starts periodic scanning; minimizing,
+    // hiding to tray, closing, or clicking Quit stops discovery immediately.
     registerAllDbusTypes();
     AppletStateModel model;
     FakeBluetoothClient client;
@@ -581,7 +685,15 @@ namespace {
     DbusMenuService menu(&model, noBus);
     BluezAgent agent(noBus);
     AppletController controller(&model, &client, &agent, &sni, &menu, &window, noBus);
+    controller.setPeriodicScanIntervalMs(25);
+    int persistedCount = 0;
+    TrayIconStyle lastPersisted = TrayIconStyle::Auto;
+    controller.setTrayIconStylePersister([&](TrayIconStyle st) {
+      ++persistedCount;
+      lastPersisted = st;
+    });
     controller.start(false);
+    CHECK(!model.activeAdapter()->discovering);
 
     const auto findButton = [](MainWindow& w, const char* text) -> QPushButton* {
       for (auto* btn : w.findChildren<QPushButton*>()) {
@@ -591,25 +703,27 @@ namespace {
       }
       return nullptr;
     };
-    const auto startScan = [&] {
+    const auto openExpectAutoScan = [&] {
       window.show();
-      window.triggerScanToggle();
+      QApplication::processEvents(QEventLoop::AllEvents, 20);
+      CHECK(window.isScanWindowActive());
       CHECK(model.activeAdapter()->discovering);
     };
 
-    // 1. Hide-to-Tray footer button stops discovery.
-    startScan();
+    // 1. Opening window starts discovery automatically; Hide-to-Tray stops discovery.
+    openExpectAutoScan();
     QPushButton* hideBtn = findButton(window, "Hide to Tray");
     CHECK(hideBtn != nullptr);
     hideBtn->click();
     CHECK(!window.isVisible());
+    CHECK(!window.isScanWindowActive());
     CHECK(!model.activeAdapter()->discovering);
 
     // 2. Applet-mode Quit hides to tray and stops discovery without quitting.
     int quits = 0;
     QObject::connect(&controller, &AppletController::quitRequested, &controller, [&] { ++quits; });
     window.setAppletMode(true);
-    startScan();
+    openExpectAutoScan();
     QPushButton* quitBtn = findButton(window, "Quit");
     CHECK(quitBtn != nullptr);
     quitBtn->click();
@@ -617,25 +731,105 @@ namespace {
     CHECK(!model.activeAdapter()->discovering);
     CHECK(quits == 0);
 
-    // 3. Window close hides to tray and stops discovery.
+    // 3. Minimizing window stops discovery; un-minimizing resumes discovery.
+    openExpectAutoScan();
+    window.setWindowState(Qt::WindowMinimized);
+    QEvent minEv(QEvent::WindowStateChange);
+    QApplication::sendEvent(&window, &minEv);
+    CHECK(!window.isScanWindowActive());
+    CHECK(!model.activeAdapter()->discovering);
+
+    window.setWindowState(Qt::WindowNoState);
+    QEvent restoreEv(QEvent::WindowStateChange);
+    QApplication::sendEvent(&window, &restoreEv);
+    CHECK(window.isScanWindowActive());
+    CHECK(model.activeAdapter()->discovering);
+
+    // 4. Periodic timer re-triggers scanning after an inquiry cycle completes while open.
+    const int startsBeforePeriodic = client.m_startDiscoveryCount;
+    client.m_adapters[0].discovering = false;
+    Q_EMIT client.adapterUpdated(client.m_adapters[0]);
+    CHECK(!model.activeAdapter()->discovering);
+    QElapsedTimer waitTimer;
+    waitTimer.start();
+    while (!model.activeAdapter()->discovering && waitTimer.elapsed() < 400) {
+      QApplication::processEvents(QEventLoop::AllEvents, 10);
+    }
+    CHECK(model.activeAdapter()->discovering);
+    CHECK(client.m_startDiscoveryCount > startsBeforePeriodic);
+
+    // 5. Window close hides to tray and stops discovery; no periodic restart while hidden.
     window.setAppletMode(false);
-    startScan();
     QCloseEvent closeEv;
     QApplication::sendEvent(&window, &closeEv);
     CHECK(!window.isVisible());
     CHECK(!model.activeAdapter()->discovering);
+    const int startsWhileHidden = client.m_startDiscoveryCount;
+    QElapsedTimer quietTimer;
+    quietTimer.start();
+    while (quietTimer.elapsed() < 75) {
+      QApplication::processEvents(QEventLoop::AllEvents, 10);
+    }
+    CHECK(client.m_startDiscoveryCount == startsWhileHidden);
 
-    // 4. Tray-icon toggle hiding the window stops discovery.
-    startScan();
+    // 6. Tray-icon toggle opens (starts scanning) and hides (stops discovery).
+    controller.toggleWindow();
+    QApplication::processEvents(QEventLoop::AllEvents, 20);
+    CHECK(window.isVisible());
+    CHECK(model.activeAdapter()->discovering);
     controller.toggleWindow();
     CHECK(!window.isVisible());
     CHECK(!model.activeAdapter()->discovering);
 
-    // Re-opening the window does not silently resume scanning.
-    controller.toggleWindow();
-    CHECK(window.isVisible());
+    // 7. Manual Stop/Scan toggle, OpenWindow/toggleWindow from minimized state, MenuActionKind coverage, and Quit.
+    openExpectAutoScan();
+    window.triggerScanToggle();
     CHECK(!model.activeAdapter()->discovering);
-    window.hide();
+    window.triggerScanToggle();
+    CHECK(model.activeAdapter()->discovering);
+
+    window.setWindowState(Qt::WindowMinimized);
+    QEvent minEv2(QEvent::WindowStateChange);
+    QApplication::sendEvent(&window, &minEv2);
+    controller.toggleWindow();
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    CHECK(!window.isMinimized());
+
+    window.setWindowState(Qt::WindowMinimized);
+    QEvent minEv3(QEvent::WindowStateChange);
+    QApplication::sendEvent(&window, &minEv3);
+    controller.handleMenuAction(MenuActionKind::OpenWindow, {});
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    CHECK(!window.isMinimized());
+
+    controller.handleMenuAction(MenuActionKind::None, {});
+    controller.handleMenuAction(
+        MenuActionKind::SetAudioCodec, QString::fromUtf8("/org/bluez/hci0/dev_11_22_33_44_55_66"),
+        QString::fromUtf8("aac:high")
+    );
+
+    auto* iconCombo = [&] -> QComboBox* {
+      const auto combos = window.findChildren<QComboBox*>();
+      return combos.size() >= 2 ? combos.at(1) : nullptr;
+    }();
+    CHECK(iconCombo != nullptr);
+    iconCombo->setCurrentIndex(iconCombo->findData(static_cast<int>(TrayIconStyle::Monochrome)));
+    CHECK(model.trayIconStyle() == TrayIconStyle::Monochrome);
+    CHECK(sni.iconStyle() == TrayIconStyle::Monochrome);
+    CHECK(persistedCount == 1);
+    CHECK(lastPersisted == TrayIconStyle::Monochrome);
+
+    controller.handleMenuAction(MenuActionKind::SetTrayIconStyle, {}, QString::fromUtf8("color"));
+    CHECK(model.trayIconStyle() == TrayIconStyle::Color);
+    CHECK(sni.iconStyle() == TrayIconStyle::Color);
+    CHECK(window.trayIconStyle() == TrayIconStyle::Color);
+    CHECK(persistedCount == 2);
+
+    quitBtn->click();
+    CHECK(!model.activeAdapter()->discovering);
+    CHECK(quits == 1);
+    controller.handleMenuAction(MenuActionKind::Quit, {});
+    CHECK(quits == 2);
   }
 
   void testCliBinaryHelpAndVersion() {
@@ -1132,15 +1326,51 @@ namespace {
 
     CHECK(client.m_connectCalls.size() == 1U);
     CHECK(client.m_connectCalls[0] == mousePath);
+    // Req 3 & 4: Connecting pauses discovery and turns Connect into an enabled Cancel button.
     CHECK(!model.activeAdapter()->discovering);
-    CHECK(rowBefore->primaryButtonText() == QString::fromUtf8("Connecting..."));
-    CHECK(!connectBtn->isEnabled());
+    CHECK(rowBefore->primaryButtonText() == QString::fromUtf8("Cancel"));
+    CHECK(connectBtn->isEnabled());
     CHECK(win.bannerText().contains(QString::fromUtf8("Connecting to Logi M650")));
 
-    // Unrelated "Bluetooth scan stopped." must not clear Connecting state, whereas connected=true does.
+    // Unrelated "Bluetooth scan stopped." must not clear connecting state.
     Q_EMIT client.operationSucceeded(QString::fromUtf8("Bluetooth scan stopped."));
     CHECK(win.connectingDevicePath() == mousePath);
+    CHECK(!model.activeAdapter()->discovering);
 
+    // Req 4: Clicking Cancel interrupts ongoing connection, restores Connect, and resumes scanning!
+    connectBtn->click();
+    QApplication::processEvents(QEventLoop::AllEvents, 20);
+    CHECK(client.m_cancelConnectCalls.size() == 1U);
+    CHECK(client.m_cancelConnectCalls[0] == mousePath);
+    CHECK(win.connectingDevicePath().isEmpty());
+    CHECK(rowBefore->primaryButtonText() == QString::fromUtf8("Connect"));
+    CHECK(win.bannerText().contains(QString::fromUtf8("Connection canceled.")));
+    CHECK(model.activeAdapter()->discovering);
+
+    // Req 2 in UI: Newly discovered device during scan appends at the bottom of Available Devices,
+    // leaving existing rows undisturbed at the top indices.
+    DeviceSnapshot lateAlphaDev{
+        .path = "/org/bluez/hci0/dev_00_11_22_33_44_55",
+        .adapterPath = "/org/bluez/hci0",
+        .address = "00:11:22:33:44:55",
+        .addressType = "random",
+        .name = "000 Late Discovered",
+        .alias = "000 Late Discovered",
+        .rssi = -50,
+    };
+    Q_EMIT client.deviceUpdated(lateAlphaDev);
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    CHECK(win.availableRowCount() == 3);
+    CHECK(model.availableDevices().size() == 3U);
+    CHECK(model.availableDevices()[0].path == mouseDev.path);
+    CHECK(model.availableDevices()[1].path == otherDev.path);
+    CHECK(model.availableDevices()[2].path == lateAlphaDev.path);
+    CHECK(win.findDeviceRow(QString::fromStdString(lateAlphaDev.path)) != nullptr);
+
+    // Start connect again -> pauses scan; completion (connected=true) resumes scanning while open.
+    connectBtn->click();
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    CHECK(!model.activeAdapter()->discovering);
     mouseDev.connected = true;
     mouseDev.paired = true;
     Q_EMIT client.deviceUpdated(mouseDev);
@@ -1148,18 +1378,39 @@ namespace {
     CHECK(win.connectingDevicePath().isEmpty());
     CHECK(win.connectedRowCount() == 1);
     CHECK(win.findDeviceRow(mousePath)->primaryButtonText() == QString::fromUtf8("Disconnect"));
+    CHECK(model.activeAdapter()->discovering);
 
-    // Verify failure clears Connecting state and re-enables Connect.
-    win.setConnectingDevicePath(QString::fromStdString(otherDev.path));
-    CHECK(
-        win.findDeviceRow(QString::fromStdString(otherDev.path))->primaryButtonText()
-        == QString::fromUtf8("Connecting...")
-    );
+    // Verify failure clears connecting state, re-enables Connect, and resumes scanning while open.
+    DeviceRowWidget* otherRow = win.findDeviceRow(QString::fromStdString(otherDev.path));
+    CHECK(otherRow != nullptr);
+    otherRow->clickPrimaryAction();
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    CHECK(!model.activeAdapter()->discovering);
+    CHECK(otherRow->primaryButtonText() == QString::fromUtf8("Cancel"));
     Q_EMIT client.operationFailed(QString::fromUtf8("Timed out"));
     CHECK(win.connectingDevicePath().isEmpty());
-    CHECK(
-        win.findDeviceRow(QString::fromStdString(otherDev.path))->primaryButtonText() == QString::fromUtf8("Connect")
-    );
+    CHECK(otherRow->primaryButtonText() == QString::fromUtf8("Connect"));
+    CHECK(model.activeAdapter()->discovering);
+
+    // Verify operationSucceeded("Device connected."), deviceRemoved, snapshotLoaded, and offline clear connecting
+    // state.
+    otherRow->clickPrimaryAction();
+    CHECK(win.connectingDevicePath() == QString::fromStdString(otherDev.path));
+    Q_EMIT client.operationSucceeded(QString::fromUtf8("Device connected."));
+    CHECK(win.connectingDevicePath().isEmpty());
+
+    otherRow->clickPrimaryAction();
+    CHECK(win.connectingDevicePath() == QString::fromStdString(otherDev.path));
+    Q_EMIT client.deviceRemoved(QString::fromStdString(otherDev.path));
+    CHECK(win.connectingDevicePath().isEmpty());
+
+    DeviceRowWidget* lateRow = win.findDeviceRow(QString::fromStdString(lateAlphaDev.path));
+    CHECK(lateRow != nullptr);
+    lateRow->clickPrimaryAction();
+    CHECK(win.connectingDevicePath() == QString::fromStdString(lateAlphaDev.path));
+    Q_EMIT client.snapshotLoaded(client.m_adapters, {});
+    CHECK(win.connectingDevicePath().isEmpty());
+
     win.hide();
   }
 

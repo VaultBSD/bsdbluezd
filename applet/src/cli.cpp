@@ -17,9 +17,16 @@ namespace bsdbluez::applet {
 
   namespace {
 
-    void configureAppletCli(CLI::App& app, AppletConfig& cfg, std::optional<std::string>& busOpt) {
+    void configureAppletCli(
+        CLI::App& app, AppletConfig& cfg, std::optional<std::string>& busOpt, std::optional<std::string>& iconStyleOpt,
+        bool& monochromeIcon
+    ) {
       app.set_help_flag();
       app.add_option("--bus", busOpt, "D-Bus bus hosting org.bluez: system|session (default: system)");
+      app.add_option(
+          "--icon-style", iconStyleOpt, "Tray icon style: auto|monochrome|monochrome-light|monochrome-dark|color"
+      );
+      app.add_flag("--monochrome-icon", monochromeIcon, "Force monochrome system tray icon");
       app.add_flag_function(
              "--window",
              [&](std::int64_t count) {
@@ -53,8 +60,10 @@ namespace bsdbluez::applet {
       try {
         AppletConfig unusedCfg{};
         std::optional<std::string> unusedBus;
+        std::optional<std::string> unusedIconStyle;
+        bool unusedMono = false;
         CLI::App app("Qt6 Bluetooth GUI and StatusNotifierItem tray applet", "bsdbluez-applet");
-        configureAppletCli(app, unusedCfg, unusedBus);
+        configureAppletCli(app, unusedCfg, unusedBus, unusedIconStyle, unusedMono);
         return app.help();
       } catch (...) {
         return std::string{};
@@ -79,8 +88,10 @@ namespace bsdbluez::applet {
 
     AppletConfig cfg{};
     std::optional<std::string> busOpt;
+    std::optional<std::string> iconStyleOpt;
+    bool monochromeIcon = false;
     CLI::App app("Qt6 Bluetooth GUI and StatusNotifierItem tray applet", "bsdbluez-applet");
-    configureAppletCli(app, cfg, busOpt);
+    configureAppletCli(app, cfg, busOpt, iconStyleOpt, monochromeIcon);
     try {
       app.parse(static_cast<int>(cleanArgv.size()), cleanArgv.data());
     } catch (const CLI::ParseError& ex) {
@@ -99,6 +110,15 @@ namespace bsdbluez::applet {
       } else {
         return std::unexpected(AppletError{"invalid --bus value: " + *busOpt});
       }
+    }
+    if (iconStyleOpt.has_value()) {
+      const auto parsedStyle = parseTrayIconStyle(*iconStyleOpt);
+      if (!parsedStyle.has_value()) {
+        return std::unexpected(AppletError{"invalid --icon-style value: " + *iconStyleOpt});
+      }
+      cfg.iconStyleOverride = parsedStyle;
+    } else if (monochromeIcon) {
+      cfg.iconStyleOverride = TrayIconStyle::Monochrome;
     }
     return cfg;
   }
