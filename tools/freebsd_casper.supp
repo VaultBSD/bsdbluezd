@@ -8,3 +8,13 @@
    fun:service_start
    fun:service_execute
 }
+
+# Upstream FreeBSD libnetgraph NgSendMsg leaves trailing padding bytes in
+# struct sockaddr_ng::sg_data uninitialized when calling sendto().
+{
+   freebsd_libnetgraph_ngsendmsg_sockaddr_padding
+   Memcheck:Param
+   socketcall.sendto(to.sa_data)
+   ...
+   fun:NgSendMsg
+}
