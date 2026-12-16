@@ -126,6 +126,18 @@ namespace bsdbluezd {
     /// @brief Parse `bta2dpd` state file content (`codec=...`, `sample_rate=...`, `channels=...`).
     [[nodiscard]] static std::optional<AudioRuntimeStatus> parseA2dpStateContent(std::string_view content);
 
+    /// @brief Netgraph hook specification for plumbing `<hciNode>:sco` to `btsock_sco:<ubtNode>sco`.
+    struct ScoNetgraphHookSpec {
+      std::string hciPath;  ///< Target HCI Netgraph node path (`<hciNode>:`).
+      std::string peerPath; ///< Peer Netgraph node path (`btsock_sco:`).
+      std::string ourHook;  ///< Hook name on the HCI node (`sco`).
+      std::string peerHook; ///< Hook name on `btsock_sco:` (`<ubtNode>sco`).
+    };
+
+    /// @brief Build a validated Netgraph SCO hook connection specification.
+    [[nodiscard]] static std::optional<ScoNetgraphHookSpec>
+    buildScoNetgraphHookSpec(std::string_view hciNode, std::string_view ubtNode);
+
     /// @brief Build argv vector for `/usr/local/sbin/bta2dpd` or `/usr/local/sbin/bthfpd`.
     [[nodiscard]] static std::vector<std::string> buildAudioDaemonArgs(
         std::string_view hciNode, std::string_view ubtNode, std::string_view addrStr,

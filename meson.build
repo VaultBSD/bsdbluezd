@@ -1,7 +1,7 @@
 project(
   'bsdbluezd',
   'cpp',
-  version: '0.3.2',
+  version: '0.3.3',
   license: 'BSD-3-Clause',
   meson_version: '>=1.1.0',
   default_options: [
@@ -121,6 +121,12 @@ if host_sys == 'freebsd'
   if libbluetooth.found() and libsdp.found() and cxx.has_header('bluetooth.h') and cxx.has_header('sdp.h')
     freebsd_deps += [libbluetooth, libsdp]
     common_cpp_args += ['-DBSDBLUEZD_HAVE_FREEBSD_BT=1']
+  endif
+
+  libnetgraph = cxx.find_library('netgraph', required: false)
+  if libnetgraph.found() and cxx.has_header('netgraph.h')
+    freebsd_deps += [libnetgraph]
+    common_cpp_args += ['-DBSDBLUEZD_HAVE_NETGRAPH=1']
   endif
 endif
 

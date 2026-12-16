@@ -1957,6 +1957,27 @@ namespace {
     ::unlink(sockPath.c_str());
   }
 
+  void testScoNetgraphHookSpec() {
+    const auto scoSpec = FreeBsdNetgraphBackend::buildScoNetgraphHookSpec("ubt0hci", "ubt0");
+    TEST_CHECK(scoSpec.has_value());
+    if (scoSpec.has_value()) {
+      TEST_CHECK(scoSpec->hciPath == "ubt0hci:");
+      TEST_CHECK(scoSpec->peerPath == "btsock_sco:");
+      TEST_CHECK(scoSpec->ourHook == "sco");
+      TEST_CHECK(scoSpec->peerHook == "ubt0sco");
+    }
+    const auto scoDerived = FreeBsdNetgraphBackend::buildScoNetgraphHookSpec("ubt1hci", "");
+    TEST_CHECK(scoDerived.has_value() && scoDerived->hciPath == "ubt1hci:" && scoDerived->peerHook == "ubt1sco");
+    const auto scoFallback = FreeBsdNetgraphBackend::buildScoNetgraphHookSpec("bt0", "");
+    TEST_CHECK(scoFallback.has_value() && scoFallback->hciPath == "bt0:" && scoFallback->peerHook == "bt0sco");
+    TEST_CHECK(!FreeBsdNetgraphBackend::buildScoNetgraphHookSpec("", "ubt0").has_value());
+    TEST_CHECK(!FreeBsdNetgraphBackend::buildScoNetgraphHookSpec("ubt0hci:", "ubt0").has_value());
+    TEST_CHECK(!FreeBsdNetgraphBackend::buildScoNetgraphHookSpec("ubt0hci", "ubt0:bad").has_value());
+    TEST_CHECK(!FreeBsdNetgraphBackend::buildScoNetgraphHookSpec("ubt 0hci", "ubt0").has_value());
+    TEST_CHECK(!FreeBsdNetgraphBackend::buildScoNetgraphHookSpec(std::string(30U, 'a'), "ubt0").has_value());
+    TEST_CHECK(!FreeBsdNetgraphBackend::buildScoNetgraphHookSpec("ubt0hci", std::string(29U, 'b')).has_value());
+  }
+
   void testAudioProfileAndCodecSwitching() {
     // 1. Verify FreeBsdNetgraphBackend::buildAudioDaemonArgs exact CLI flags for bta2dpd and bthfpd.
     {
@@ -4871,6 +4892,7 @@ int main(int argc, char** argv) {
   using namespace bsdbluezd;
   testNetgraphBackend();
   testBackendSdpListener();
+  testScoNetgraphHookSpec();
   testAudioProfileAndCodecSwitching();
   testMultiDeviceExclusiveAudio();
   testAudioArgsStateParsingAndReconciliation(selfExe);

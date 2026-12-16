@@ -37,6 +37,9 @@
 #include <dev/evdev/input.h>
 #include <dev/evdev/uinput.h>
 #include <map>
+#if defined(BSDBLUEZD_HAVE_NETGRAPH)
+#include <netgraph.h>
+#endif
 #include <poll.h>
 #include <sdp.h>
 #include <sys/event.h>
@@ -1363,6 +1366,57 @@ namespace bsdbluezd {
       return AudioRuntimeStatus{.running = false};
     }
 
+    [[nodiscard]] bool ensureScoNetgraphHook(
+        [[maybe_unused]] std::string_view hciNode, [[maybe_unused]] std::string_view ubtNode,
+        [[maybe_unused]] bool verbose
+    ) noexcept {
+      const auto spec = FreeBsdNetgraphBackend::buildScoNetgraphHookSpec(hciNode, ubtNode);
+      if (!spec.has_value()) {
+        return false;
+      }
+#if defined(BSDBLUEZD_HAVE_NETGRAPH)
+      int csock = -1;
+      if (::NgMkSockNode(nullptr, &csock, nullptr) < 0) {
+        if (verbose) {
+          const int err = errno;
+          (void)std::fprintf(stderr, "bsdbluezd: NgMkSockNode failed: %s\n", std::strerror(err));
+          (void)std::fflush(stderr);
+        }
+        return false;
+      }
+      struct ngm_connect ngc{};
+      (void)std::snprintf(ngc.path, sizeof(ngc.path), "%s", spec->peerPath.c_str());
+      (void)std::snprintf(ngc.ourhook, sizeof(ngc.ourhook), "%s", spec->ourHook.c_str());
+      (void)std::snprintf(ngc.peerhook, sizeof(ngc.peerhook), "%s", spec->peerHook.c_str());
+      const int rc = ::NgSendMsg(csock, spec->hciPath.c_str(), NGM_GENERIC_COOKIE, NGM_CONNECT, &ngc, sizeof(ngc));
+      const int err = errno;
+      (void)::close(csock);
+      if (rc >= 0) {
+        (void)std::fprintf(
+            stderr, "bsdbluezd: connected %s%s <-> %s%s\n", spec->hciPath.c_str(), spec->ourHook.c_str(),
+            spec->peerPath.c_str(), spec->peerHook.c_str()
+        );
+        (void)std::fflush(stderr);
+        struct timespec ts{.tv_sec = 0, .tv_nsec = 25000000L};
+        (void)::nanosleep(&ts, nullptr);
+        return true;
+      }
+      if (err == EISCONN || err == EEXIST) {
+        return true;
+      }
+      if (verbose) {
+        (void)std::fprintf(
+            stderr, "bsdbluezd: failed to connect %s%s <-> %s%s: %s\n", spec->hciPath.c_str(), spec->ourHook.c_str(),
+            spec->peerPath.c_str(), spec->peerHook.c_str(), std::strerror(err)
+        );
+        (void)std::fflush(stderr);
+      }
+      return false;
+#else
+      return false;
+#endif
+    }
+
     [[nodiscard]] bool ensureChildCtrlReady(HelperAudioChild& child, int timeoutMs);
 
     std::array<std::int32_t, 3> startChildAudioProcess(
@@ -1824,6 +1878,7 @@ namespace bsdbluezd {
           return;
         }
         if (!isChildAliveForTarget(session.hfpChild, adapterId, addrStr)) {
+          (void)ensureScoNetgraphHook(hciNode, ubtNode, verbose);
           AudioSessionRequest hfpReq{};
           hfpReq.profile = AudioProfile::HfpHf;
           hfpReq.codec = AudioCodec::None;
@@ -1908,6 +1963,7 @@ namespace bsdbluezd {
       }
 
       if (wantHfp && req.profile == AudioProfile::HfpHf) {
+        (void)ensureScoNetgraphHook(hciNode, ubtNode, verbose);
         if (!isChildAliveForTarget(session.hfpChild, adapterId, addrStr)) {
           AudioSessionRequest hfpReq{};
           hfpReq.profile = AudioProfile::HfpHf;
@@ -1971,6 +2027,7 @@ namespace bsdbluezd {
         );
       }
       if (req.profile == AudioProfile::HfpHf) {
+        (void)ensureScoNetgraphHook(hciNode, ubtNode, verbose);
         AudioSessionRequest hfpReq = req;
         hfpReq.profile = AudioProfile::HfpHf;
         return switchChildAudioCodec(session.hfpChild, adapterId, hciNode, ubtNode, addrStr, hfpReq, paths, verbose);
@@ -2775,6 +2832,44 @@ namespace bsdbluezd {
       return std::nullopt;
     }
     return out;
+  }
+
+  std::optional<FreeBsdNetgraphBackend::ScoNetgraphHookSpec>
+  FreeBsdNetgraphBackend::buildScoNetgraphHookSpec(std::string_view hciNode, std::string_view ubtNode) {
+    auto isValidNodeToken = [](std::string_view token) noexcept {
+      if (token.empty()) {
+        return false;
+      }
+      return std::ranges::all_of(token, [](char rawCh) noexcept {
+        const auto ch = static_cast<unsigned char>(rawCh);
+        return std::isalnum(ch) != 0 || rawCh == '_' || rawCh == '-';
+      });
+    };
+
+    // NG_NODESIZ / NG_HOOKSIZ on FreeBSD are 32 bytes (including NUL).
+    // "<hciNode>:" must fit in NG_PATHSIZ, and "<ubtNode>sco" must fit in NG_HOOKSIZ (<= 28 chars).
+    if (!isValidNodeToken(hciNode) || hciNode.size() >= 30U) {
+      return std::nullopt;
+    }
+
+    std::string_view effUbt = ubtNode;
+    if (effUbt.empty()) {
+      if (hciNode.ends_with("hci") && hciNode.size() > 3U) {
+        effUbt = hciNode.substr(0U, hciNode.size() - 3U);
+      } else {
+        effUbt = hciNode;
+      }
+    }
+    if (!isValidNodeToken(effUbt) || effUbt.size() > 28U) {
+      return std::nullopt;
+    }
+
+    return ScoNetgraphHookSpec{
+        .hciPath = std::string(hciNode) + ":",
+        .peerPath = "btsock_sco:",
+        .ourHook = "sco",
+        .peerHook = std::string(effUbt) + "sco",
+    };
   }
 
   std::vector<std::string> FreeBsdNetgraphBackend::buildAudioDaemonArgs(
